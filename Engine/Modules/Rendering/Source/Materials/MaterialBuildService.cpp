@@ -19,6 +19,7 @@
 #include "Rendering/ShaderCache/ShaderProgramIndex.h"
 #include "Shader/ShaderIncludeClosure.h"
 
+#include <algorithm>
 #include <atomic>
 
 namespace GameEngine::Rendering
@@ -69,19 +70,6 @@ static void DumpFailedComposedSource(const std::filesystem::path& cacheRoot,
     errors.push_back("Composed " + spec.stage + " source dumped to: " + target.string());
 }
 
-// The declared texture slots of the surface `doc` composes with, or nullopt when that surface does
-// not resolve, cannot be read or is rejected (the compose reports those by name).
-std::optional<TextureSlotResolution> ResolveDeclaredSurfaceSlots(const GameEngine::MaterialDocument& doc,
-                                                                 const std::filesystem::path& materialDir,
-                                                                 const MaterialBuildContext& context)
-{
-    const std::filesystem::path surfacePath =
-        ShaderComposer::ResolveSurfaceShaderPath(doc.surfaceShader, materialDir, context);
-    const std::shared_ptr<const TextureSlotResolution> slots = ShaderComposer::ResolveTextureSlotsOfFile(surfacePath);
-    if (!slots || slots->Rejected)
-        return std::nullopt;
-    return *slots;
-}
 // A shader reference as the program index keys it: a file generated under the cache root (a graph
 // material's surface) by its path under that root, which a relocated or shipped cache keeps; any
 // other reference as authored.
@@ -98,8 +86,9 @@ std::string IndexedShaderReference(const std::string& reference, const MaterialB
 }
 
 // The program index key of a build: the material's identity key (MaterialSourceIdentityKey), the
-// derived variant key, the custom vertex shader flag, and the references and user keywords as
-// authored. Bump kShaderProgramIndexVersion when an input changes.
+// derived variant key, the device defines it takes on this device (DeviceDefines: an entry serves only
+// a device that composes it the same), the custom vertex shader flag, and the references and user
+// keywords as authored. Bump kShaderProgramIndexVersion when an input changes.
 uint64_t ProgramIndexInputKey(const GameEngine::MaterialDocument& doc, const ShaderVariantKey& variantKey,
                               const std::filesystem::path& materialPath, const MaterialBuildContext& context)
 {
@@ -109,6 +98,8 @@ uint64_t ProgramIndexInputKey(const GameEngine::MaterialDocument& doc, const Sha
     h = HashShaderBytes(&variantKey.materialKeywords, sizeof(variantKey.materialKeywords), h);
     h = HashShaderBytes(&variantKey.lightingModel, sizeof(variantKey.lightingModel), h);
     h = HashShaderBytes(&variantKey.userKeywordHash, sizeof(variantKey.userKeywordHash), h);
+    for (const std::string_view define : DeviceDefines(variantKey))
+        h = HashShaderString(h, std::string(define));
     h = HashShaderString(h, IndexedShaderReference(doc.surfaceShader, context));
     h = HashShaderString(h, IndexedShaderReference(doc.vertexModifier, context));
     const uint8_t customVertexShader = doc.customVertexShader ? 1 : 0;
@@ -146,6 +137,117 @@ bool TryServeFromProgramIndex(const ShaderProgramIndex& index, const std::string
     out.generatedShaderPkgPath = served.shaderPkgPath.string();
     out.includeClosurePaths = std::move(served.includeClosurePaths);
     out.success = true;
+    return true;
+}
+
+// The variant key a build of `doc` composes with: the pipeline's keywords, then the decisions this
+// build is the authority on (the alpha mode, the vertex modifier's form, the relief march).
+ShaderVariantKey DeriveBuildVariantKey(const GameEngine::MaterialDocument& doc,
+                                       const std::filesystem::path& materialPath,
+                                       const MaterialBuildContext& context, MaterialKeyword pipelineKeywords,
+                                       VertexAttributeFlags meshVertexFlags)
+{
+    ShaderVariantKey variantKey{};
+    variantKey.vertexFlags = VertexAttributeFlags::StandardMesh;
+    if (meshVertexFlags != VertexAttributeFlags::None)
+        variantKey.vertexFlags = meshVertexFlags;
+    variantKey.materialKeywords = pipelineKeywords;
+    ApplyAlphaModeKeywords(variantKey, doc.alphaMode, doc.blend);
+    // Unconditional: pipelineKeywords arrive from a caller's key, which may already
+    // carry a modifier bit. This is the authority on the form, so it clears both and
+    // sets the one the resolved file actually implements rather than merging on top.
+    ApplyVertexModifierKeyword(variantKey, doc, materialPath.parent_path(), context);
+    // The same authority for the relief march: a cook of a height-mapped material composes
+    // the parallax variant of every row it is asked for, and a cache-driven compile's stand-in
+    // document carries the height binding exactly when registration derived the keyword.
+    // Reporting a refusal is the registration path's job.
+    const std::optional<TextureSlotResolution> surfaceSlots =
+        ShaderComposer::ResolveTextureSlotsOfSurface(doc.surfaceShader, materialPath.parent_path(), context);
+    ApplyParallaxKeyword(variantKey, doc, surfaceSlots ? &surfaceSlots->DeclaredSlots : nullptr);
+    // The relief's depth reaches only the program that marches or shades along the view ray, and never the
+    // compatibility profile, whichever row asked for it.
+    constexpr MaterialKeyword reliefDepth =
+        MaterialKeyword::ParallaxDepthOffset | MaterialKeyword::ParallaxDepthFromPrepass |
+        MaterialKeyword::ParallaxPrepassDepthMultisample | MaterialKeyword::ParallaxDepthTolerance;
+    variantKey.materialKeywords =
+        (variantKey.materialKeywords & ~reliefDepth)
+        | NarrowColorPassKeywords(variantKey.materialKeywords, variantKey.materialKeywords & reliefDepth);
+    if (doc.customVertexShader)
+        ApplyCustomVertexShaderClamp(variantKey);
+    variantKey.lightingModel = doc.lightingModel.empty()
+        ? LightingModel::kUnlit
+        : HashStringId(GameEngine::ToLowerAscii(doc.lightingModel));
+    return variantKey;
+}
+
+// Composes `doc` under `variantKey` and fills the request's include roots and stages, the program a
+// compile reads and a key folds. A surface that composes a tangent moves the key's vertex flags.
+bool ComposeProgramRequest(const GameEngine::MaterialDocument& doc, const std::filesystem::path& materialPath,
+                           const MaterialBuildContext& context, ShaderVariantKey& variantKey,
+                           ShaderProgramCompileRequest& creq, ComposedShaderSource& composed,
+                           std::vector<std::string>& errors)
+{
+    const auto& cacheRoot = context.CacheRoot;
+    const auto& adapterDir = context.AdapterShaderDir;
+    if (adapterDir.empty())
+    {
+        errors.push_back("Material build failed: MaterialBuildContext has empty AdapterShaderDir.");
+        return false;
+    }
+    const std::filesystem::path shaderLocalDir = ShaderComposer::ShaderLocalDirectory(
+        doc.surfaceShader, doc.vertexModifier, materialPath.parent_path());
+
+    std::vector<std::string> composeErrors;
+    composed = ShaderComposer::Compose(
+        doc, variantKey, materialPath.parent_path(), context, &composeErrors);
+
+    if (!composed.IsValid())
+    {
+        for (const auto& ce : composeErrors)
+            errors.push_back("ShaderComposer: " + ce);
+        errors.push_back("Material build failed: ShaderComposer could not produce source.");
+        return false;
+    }
+
+    // customVertexShader materials have no vertex buffer — never let a
+    // surface-graph HAS_TANGENT define drag the layout back off None.
+    if (!doc.customVertexShader)
+    {
+        for (const std::string& def : composed.defines)
+        {
+            if (def == "HAS_TANGENT")
+            {
+                variantKey.vertexFlags = VertexAttributeFlags::StandardMeshWithTangent;
+                break;
+            }
+        }
+    }
+
+    // The same roots ShaderComposer spelled its substituted #include
+    // literals against (BuildMaterialIncludeRoots is the single authority),
+    // so every literal it emitted resolves here.
+    creq.includeDirs = BuildMaterialIncludeRoots(context, shaderLocalDir);
+
+    // Compile the composed source in-memory. The path is the logical name only
+    // (diagnostics + #include search base); it is intentionally NOT written. Writing
+    // to a path keyed on materialPath alone — shared by every variant and by any
+    // concurrent build of the same material — let one thread read a half-written file
+    // while another rewrote it, feeding glslang truncated GLSL and corrupting the heap.
+    const std::filesystem::path vsGenPath = MakeGeneratedAdapterPath(cacheRoot, materialPath, "composed.vert");
+    ShaderStageCompileSpec vs{};
+    vs.stage = "vs";
+    vs.sourcePath = vsGenPath;
+    vs.inlineSource = composed.vertexSource;
+    vs.defines = composed.defines;
+    creq.stages.push_back(std::move(vs));
+
+    const std::filesystem::path fsGenPath = MakeGeneratedAdapterPath(cacheRoot, materialPath, "composed.frag");
+    ShaderStageCompileSpec fs{};
+    fs.stage = "fs";
+    fs.sourcePath = fsGenPath;
+    fs.inlineSource = composed.fragmentSource;
+    fs.defines = composed.defines;
+    creq.stages.push_back(std::move(fs));
     return true;
 }
 } // namespace
@@ -187,107 +289,24 @@ MaterialBuildResult BuildMaterialToShaderPackage(const GameEngine::MaterialDocum
         creq.readOnlyCacheRoots = context.ReadOnlyCacheRoots;
         creq.cacheRoot = cacheRoot;
 
-        ShaderVariantKey variantKey{};
-        variantKey.vertexFlags = VertexAttributeFlags::StandardMesh;
-        if (meshVertexFlags != VertexAttributeFlags::None)
-            variantKey.vertexFlags = meshVertexFlags;
-        variantKey.materialKeywords = pipelineKeywords;
-        ApplyAlphaModeKeywords(variantKey, doc.alphaMode, doc.blend);
-        // Unconditional: pipelineKeywords arrive from a caller's key, which may already
-        // carry a modifier bit. This is the authority on the form, so it clears both and
-        // sets the one the resolved file actually implements rather than merging on top.
-        ApplyVertexModifierKeyword(variantKey, doc.vertexModifier, materialPath.parent_path(),
-                                   context);
-        // The same authority for the relief march: a cook of a height-mapped material composes
-        // the parallax variant of every row it is asked for, and a cache-driven compile's stand-in
-        // document carries the height binding exactly when registration derived the keyword.
-        // Reporting a refusal is the registration path's job.
-        const std::optional<TextureSlotResolution> surfaceSlots =
-            ResolveDeclaredSurfaceSlots(doc, materialPath.parent_path(), context);
-        ApplyParallaxKeyword(variantKey, doc, surfaceSlots ? &surfaceSlots->DeclaredSlots : nullptr);
-        // The relief's depth reaches only the program that marches, and never the compatibility
-        // profile, whichever row asked for it.
-        constexpr MaterialKeyword reliefDepth =
-            MaterialKeyword::ParallaxDepthOffset | MaterialKeyword::ParallaxDepthFromPrepass |
-            MaterialKeyword::ParallaxPrepassDepthMultisample | MaterialKeyword::ParallaxDepthTolerance;
-        variantKey.materialKeywords =
-            (variantKey.materialKeywords & ~reliefDepth)
-            | NarrowColorPassKeywords(variantKey.materialKeywords, variantKey.materialKeywords & reliefDepth);
-        if (doc.customVertexShader)
-            ApplyCustomVertexShaderClamp(variantKey);
-        variantKey.lightingModel = doc.lightingModel.empty()
-            ? LightingModel::kUnlit
-            : HashStringId(GameEngine::ToLowerAscii(doc.lightingModel));
+        ShaderVariantKey variantKey =
+            DeriveBuildVariantKey(doc, materialPath, context, pipelineKeywords, meshVertexFlags);
 
         out.programIndexKey = ProgramIndexInputKey(doc, variantKey, materialPath, context);
+        out.programIndexDeviceInputs = DeviceShaderInputsReadBy(variantKey);
         if (context.ProgramIndex &&
             TryServeFromProgramIndex(*context.ProgramIndex, creq.debugName, kind, out))
             return out;
 
-        if (adapterDir.empty())
-        {
-            out.errors.push_back("Material build failed: MaterialBuildContext has empty AdapterShaderDir.");
+        ComposedShaderSource composed;
+        if (!ComposeProgramRequest(doc, materialPath, context, variantKey, creq, composed, out.errors))
             return out;
-        }
         const std::filesystem::path shaderLocalDir = ShaderComposer::ShaderLocalDirectory(
             doc.surfaceShader, doc.vertexModifier, materialPath.parent_path());
-
-        std::vector<std::string> composeErrors;
-        auto composed = ShaderComposer::Compose(
-            doc, variantKey, materialPath.parent_path(), context, &composeErrors);
-
-        if (!composed.IsValid())
-        {
-            for (const auto& ce : composeErrors)
-                out.errors.push_back("ShaderComposer: " + ce);
-            out.errors.push_back("Material build failed: ShaderComposer could not produce source.");
-            return out;
-        }
-
         out.composedVertexSource = composed.vertexSource;
         out.composedFragmentSource = composed.fragmentSource;
         out.composedDefines = composed.defines;
-
-        // customVertexShader materials have no vertex buffer — never let a
-        // surface-graph HAS_TANGENT define drag the layout back off None.
-        if (!doc.customVertexShader)
-        {
-            for (const std::string& def : composed.defines)
-            {
-                if (def == "HAS_TANGENT")
-                {
-                    variantKey.vertexFlags = VertexAttributeFlags::StandardMeshWithTangent;
-                    break;
-                }
-            }
-        }
-
-        // The same roots ShaderComposer spelled its substituted #include
-        // literals against (BuildMaterialIncludeRoots is the single authority),
-        // so every literal it emitted resolves here.
-        creq.includeDirs = BuildMaterialIncludeRoots(context, shaderLocalDir);
         out.composedIncludeRoots = creq.includeDirs;
-
-        // Compile the composed source in-memory. The path is the logical name only
-        // (diagnostics + #include search base); it is intentionally NOT written. Writing
-        // to a path keyed on materialPath alone — shared by every variant and by any
-        // concurrent build of the same material — let one thread read a half-written file
-        // while another rewrote it, feeding glslang truncated GLSL and corrupting the heap.
-        const std::filesystem::path vsGenPath = MakeGeneratedAdapterPath(cacheRoot, materialPath, "composed.vert");
-        ShaderStageCompileSpec vs{};
-        vs.stage = "vs";
-        vs.sourcePath = vsGenPath;
-        vs.inlineSource = std::move(composed.vertexSource);
-        vs.defines = composed.defines;
-        creq.stages.push_back(std::move(vs));
-
-        const std::filesystem::path fsGenPath = MakeGeneratedAdapterPath(cacheRoot, materialPath, "composed.frag");
-        ShaderStageCompileSpec fs{};
-        fs.stage = "fs";
-        fs.sourcePath = fsGenPath;
-        fs.inlineSource = std::move(composed.fragmentSource);
-        fs.defines = composed.defines;
-        creq.stages.push_back(std::move(fs));
 
         // Dependency record for the shader-edit invalidation trigger: the
         // adapter templates are inlined into the composed source (they never
@@ -380,5 +399,48 @@ MaterialBuildResult BuildMaterialToShaderPackage(const GameEngine::MaterialDocum
         return out;
     }
 }
-} // namespace GameEngine::Rendering
 
+bool ComputeMaterialProgramKey(const GameEngine::MaterialDocument& doc, const std::filesystem::path& materialPath,
+                               const MaterialBuildContext& context, MaterialKeyword pipelineKeywords,
+                               VertexAttributeFlags meshVertexFlags, std::span<const std::string_view> droppedDefines,
+                               std::string& outKey, std::vector<std::string>& errors)
+{
+    if (materialPath.empty())
+    {
+        errors.push_back("Material key failed: empty materialPath.");
+        return false;
+    }
+    ShaderVariantKey variantKey =
+        DeriveBuildVariantKey(doc, materialPath, context, pipelineKeywords, meshVertexFlags);
+    ShaderProgramCompileRequest creq{};
+    creq.baseDirectory = materialPath.parent_path();
+    creq.cacheRoot = context.CacheRoot;
+    ComposedShaderSource composed;
+    if (!ComposeProgramRequest(doc, materialPath, context, variantKey, creq, composed, errors))
+        return false;
+    // A define reaches a stage twice: in its define list and as a "#define <name>" line of the composed
+    // preamble (ShaderComposer::GenerateDefinePreamble). Both leave.
+    for (ShaderStageCompileSpec& stage : creq.stages)
+    {
+        std::erase_if(stage.defines, [&droppedDefines](const std::string& define)
+                      { return std::ranges::find(droppedDefines, define) != droppedDefines.end(); });
+        for (const std::string_view define : droppedDefines)
+        {
+            const std::string line = "#define " + std::string(define) + "\n";
+            for (std::size_t at = stage.inlineSource.find(line); at != std::string::npos;
+                 at = stage.inlineSource.find(line, at))
+            {
+                if (at == 0 || stage.inlineSource[at - 1] == '\n')
+                    stage.inlineSource.erase(at, line.size());
+                else
+                    at += line.size();
+            }
+        }
+    }
+    std::string error;
+    if (ShaderCompileService::ComputeProgramKey(creq, outKey, &error))
+        return true;
+    errors.push_back(error);
+    return false;
+}
+} // namespace GameEngine::Rendering

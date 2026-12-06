@@ -311,7 +311,7 @@ class ScriptManager
     // their baked package references and paths match the CURRENT session state.
     // The packaged build calls this before `dotnet build` — the project is the
     // only reference carrier on that path (live editor compiles pass
-    // references per compile-server request). No-op (false) in packaged mode,
+    // references per compile-server request). No-op (false) with prebuilt scripts only,
     // when auto-generation is off, or before Initialize.
     bool RefreshGeneratedProject();
 
@@ -348,7 +348,7 @@ class ScriptManager
     // a removed package's assembly would otherwise keep loading (and keep
     // registering its components) every session. Runs during Initialize (from
     // a fresh resolution, BEFORE the initial domain load) and on each
-    // package-set (re)mount; no-op in packaged mode.
+    // package-set (re)mount; no-op with prebuilt scripts only.
     void PrunePackageAssemblies();
     void PrunePackageAssemblies(const std::unordered_set<std::string>& expectedAssemblyNames);
 
@@ -427,10 +427,10 @@ class ScriptManager
     // compile. Failures never flip the overall compile result.
     void CompilePackageModules(const std::atomic<bool>* cancelRequested);
 
-    // Assert-level refusal for compile/generation entry points in packaged
-    // mode (a shipped game must never spawn dotnet or write csproj files).
+    // Assert-level refusal for compile/generation entry points with prebuilt
+    // scripts only (such a run never spawns dotnet or writes csproj files).
     // Returns true when the call must not proceed.
-    bool RefusePackagedModeCompile(const char* operation) const;
+    bool RefuseCompileWithPrebuiltScripts(const char* operation) const;
 
     // Delete a generated scripts project (+ its .lscache) left inside the scripts
     // root, unless the scripts root is the configured generated-project root;
@@ -492,14 +492,14 @@ class ScriptManager
     std::filesystem::path m_ScriptsDirectory;
     std::filesystem::path m_AssembliesDirectory;
     std::filesystem::path m_GeneratedProjectRoot;
-    // Packaged-game mode (ScriptsConfig::prebuiltAssemblyPath): load exactly
-    // this staged assembly; every compile path is disabled while set.
+    // ScriptsConfig::prebuiltAssemblyPath: a packaged game's staged assembly or the editor-built
+    // assembly of a development Player run. Load exactly this; every compile path is off while set.
     std::filesystem::path m_PrebuiltAssemblyPath;
-    // Positive packaged signal (ScriptsConfig::packagedMode, or a prebuilt
-    // assembly configured): compile/generation entry points refuse at
-    // assert-level while set — a shipped game must never spawn dotnet or
-    // write csproj files into the game directory.
-    bool m_PackagedMode = false;
+    // ScriptsConfig::packagedMode: the run is a packaged game. Selects the fix that failure lines state.
+    bool m_PackagedGame = false;
+    // A packaged game or a prebuilt assembly: compile and generation entry points refuse at
+    // assert level while set, so the run never spawns dotnet or writes csproj files.
+    bool m_PrebuiltScriptsOnly = false;
     std::filesystem::path m_EditorScriptsDirectory;      // EditorRoot/Assets
     std::filesystem::path m_EditorAssembliesDirectory;   // EditorRoot (next to Editor.exe)
     std::atomic<bool> m_ProjectScriptsOverlap{false};     // True when project dir overlaps editor dir

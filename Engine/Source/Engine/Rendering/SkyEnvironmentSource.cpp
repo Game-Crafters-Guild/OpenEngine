@@ -3,7 +3,9 @@
 #include "Engine/Rendering/ImageBasedLightingFeature.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/IrradianceReadbackFeature.h"
+#include "Engine/Rendering/SkyBackdrop.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
+#include "EnvironmentCubeFaces.h"
 
 #include "Components/Rendering/SkyEnvironment.h" // Components::SkyMode
 #include "Logger/Logger.h"
@@ -15,8 +17,11 @@
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/SpecializationConstants.h"
 #include "Rendering/Sky/SkySettings.h"
+#include "Rendering/Sky/SkyViewLutAltitude.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -33,23 +38,7 @@ namespace
 {
 constexpr uint32_t kGroup = 8; // convolve compute workgroup edge (matches the .comp files)
 
-// Per-cube-face camera basis fed to sky_capture_cube.frag. Engine-specific
-// (LH, Z+ forward, Y+ up) — reproduced componentwise from the proven demo; every
-// sign matters (a wrong one mirrors or rotates the captured environment).
-struct CubeFaceBasis
-{
-    float right[3];
-    float up[3];
-    float forward[3];
-};
-constexpr CubeFaceBasis kFaces[ImageBasedLightingFeature::kNumCaptureFaces] = {
-    {{0.0f, 0.0f, -1.0f}, {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 0.0f}},   // +X
-    {{0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}},   // -X
-    {{1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, {0.0f, 1.0f, 0.0f}},   // +Y
-    {{1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, -1.0f, 0.0f}},   // -Y
-    {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}},    // +Z
-    {{-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, -1.0f}},  // -Z
-};
+static_assert(kEnvironmentCubeFaces.size() == ImageBasedLightingFeature::kNumCaptureFaces);
 
 // CPU mirror of sky_capture_cube.frag's SkyUBO block (set 0, binding 0). std140:
 // every vec3 is immediately followed by a float, so each row is exactly 16 bytes.
@@ -73,20 +62,24 @@ struct CaptureSkyUbo
     float gradientSkyTop[4];      // .rgb scene-linear; .w >= 0.5 -> bake the gradient sky
     float gradientSkyHorizon[4];
     float gradientSkyBottom[4];
+    float bakeEyeUpWS[3];      float bakeEyePad;
 };
-static_assert(sizeof(CaptureSkyUbo) == 192, "CaptureSkyUbo must match the GLSL std140 layout");
-void FillCaptureUbo(const SkySettings& s, uint32_t face, CaptureSkyUbo& ubo)
+static_assert(sizeof(CaptureSkyUbo) == 208, "CaptureSkyUbo must match the GLSL std140 layout");
+// The cubes are on world axes. `bakeEyeUp` is the unit up of the eye whose sky they hold: the capture
+// reads the sky-view LUT on that eye's frame and lights its ground for the world sun as that eye sees it.
+void FillCaptureUbo(const SkySettings& s, const Mathematics::Vector3& bakeEyeUp, uint32_t face, CaptureSkyUbo& ubo)
 {
     ubo = CaptureSkyUbo{};
-    const CubeFaceBasis& f = kFaces[face];
+    const EnvironmentCubeFaceBasis& f = kEnvironmentCubeFaces[face];
     for (int i = 0; i < 3; ++i)
     {
         ubo.cameraPositionWS[i] = 0.0f;
-        ubo.cameraRightWS[i] = f.right[i];
-        ubo.cameraUpWS[i] = f.up[i];
-        ubo.cameraForwardWS[i] = f.forward[i];
+        ubo.cameraRightWS[i] = f.Right[i];
+        ubo.cameraUpWS[i] = f.Up[i];
+        ubo.cameraForwardWS[i] = f.Forward[i];
         ubo.sunDirectionWS[i] = s.scatteringSunDir[i];
         ubo.moonDirectionWS[i] = s.moonDirWS[i];
+        ubo.bakeEyeUpWS[i] = bakeEyeUp[i];
     }
     ubo.sunColor[0] = s.primarySunColor.r;
     ubo.sunColor[1] = s.primarySunColor.g;
@@ -150,6 +143,14 @@ void FillCaptureAtmosphere(const SkySettings& s, AtmosphereParametersGPU& atmo)
     atmo.groundHazeStrength = s.groundHazeStrength;
 }
 
+// The unit up of the sky the cubes hold: the lighting LUT's eye for a sphere's atmosphere, else +Y (a flat
+// planet, or a gradient or skybox, which the capture bakes by the world direction).
+Mathematics::Vector3 LightingCubeEyeUp(const SkySettings& s, const SkyRenderer& renderer)
+{
+    const bool eyeFrameSky = s.planet.Spherical && ClassifySkyBackdrop(s) == SkyBackdropKind::Atmosphere;
+    return eyeFrameSky ? renderer.LightingBakeEyeUp() : Mathematics::Vector3(0.0f, 1.0f, 0.0f);
+}
+
 // Set-0 descriptor layout for the capture graphics pass: SkyUBO (b0), the
 // atmospheric sky-view LUT (b1, sampled exactly like sky_render.frag), the
 // AtmosphereUBO (b2), and the transmittance LUT (b3). The capture still excludes
@@ -172,6 +173,17 @@ const DescriptorSetLayoutDesc& CaptureDSD()
     return d;
 }
 
+// Imports the sky-view LUT the capture samples (SkyRenderer::LightingSkyViewLut). The import lands
+// on SkyRenderNode's id for the same texture, by its handle.
+RenderGraph::RGTexture ImportLightingSkyViewLut(RenderGraph::RGFrame& frame, const SkyRenderer& renderer)
+{
+    if (renderer.LightingSkyViewLut() == SkyViewLut::Surface)
+        return renderer.ImportSurfaceSkyViewLut(frame);
+    const ResourceState state = renderer.SkyViewLutState(SkyViewLut::Camera).IsComputed() ? ResourceState::ShaderResource
+                                                                                          : ResourceState::Common;
+    return frame.ImportExternalTexture("Sky_View_LUT", renderer.GetSkyViewLutTexture(), state,
+                                       SkyRenderer::SkyViewLutFormat(renderer.GetDevice()->PreferredShaderSource()));
+}
 
 } // namespace
 
@@ -191,7 +203,8 @@ uint64_t SkyEnvironmentSource::MaterializedLutDigest() const
     auto* sky = GetSky();
     if (!sky || !sky->IsInitialized())
         return 0;
-    return sky->GetRenderer().GetSkyViewLutComputedDigest();
+    const SkyRenderer& renderer = sky->GetRenderer();
+    return renderer.SkyViewLutState(renderer.LightingSkyViewLut()).HeldDigest();
 }
 
 void SkyEnvironmentSource::SetProbeOverrides(const SkyEnvironmentProbeOverrides& overrides)
@@ -238,6 +251,44 @@ float SkyEnvironmentSource::LowerHemisphereDarkness() const
     return Math::Clamp01(GetEffectiveSettings().iblLowerHemisphereDarkness);
 }
 
+EnvironmentSkyLightScale SkyEnvironmentSource::SkyLightScale() const
+{
+    if (!HasActiveSky())
+        return {};
+    const SkyRenderFeature& sky = *GetSky();
+    const SkySettings& settings = sky.GetSettings();
+    if (ClassifySkyBackdrop(settings) != SkyBackdropKind::Atmosphere)
+        return {};
+    // A flat planet reads the cubes as they baked unless its sky light follows each point's height.
+    if (!settings.planet.Spherical && !settings.iblHeightCorrection)
+        return {};
+    const SkyRenderer& renderer = sky.GetRenderer();
+    const SkyIrradianceTable* table = renderer.LandedSkyIrradianceTable();
+    if (!table)
+        return {};
+    // The cubes hold the sky-view LUT's radiance (its sun term is the sun's own source) times the
+    // capture's exposure scale (sky_capture_cube.frag).
+    const float captureScale = std::exp2(GetEffectiveSettings().exposureEV);
+    const float sunScale = settings.sunSourceIntensity * captureScale;
+    EnvironmentSkyLightScale scale{};
+    scale.PlanetCenterWS = settings.planet.Center - Mathematics::WorldPosition{};
+    scale.PlanetRadius = settings.planet.Radius;
+    scale.Flat = !settings.planet.Spherical;
+    scale.SeaLevelY = static_cast<float>(settings.planet.Center.Y + settings.planet.Radius);
+    scale.SunDirectionWS = settings.scatteringSunDir.NormalizeOr(Mathematics::Vector3(0.0f, 1.0f, 0.0f));
+    scale.AtmosphereThickness = settings.planet.AtmosphereHeight;
+    if (!(scale.AtmosphereThickness > 0.0f))
+        return {};
+    scale.Irradiance = SkyLightIrradianceTable(*table, ColorLinear(settings.sunSourceColor.r * sunScale,
+                                                                   settings.sunSourceColor.g * sunScale,
+                                                                   settings.sunSourceColor.b * sunScale));
+    scale.CubeFloorLuminance = SkyLightCubeFloorLuminance(scale.Irradiance);
+    // Without the sun's light the table is dark: the cubes keep the moon's sky as they baked it.
+    if (!(scale.CubeFloorLuminance > 0.0f))
+        return {};
+    return scale;
+}
+
 EnvironmentAmbientGradientTint SkyEnvironmentSource::AmbientGradientTint() const
 {
     const SkySettings s = GetEffectiveSettings();
@@ -270,28 +321,11 @@ uint64_t SkyEnvironmentSource::InputDigest() const
         return h != 0 ? h : 1;
     }
 
-    // FNV-1a over exactly the inputs the capture's baked sky depends on: the
-    // sun + the atmosphere/composite block. Deliberately excludes per-frame
-    // animated fields (skyTimeSeconds, stars, the moon's disc, time-of-day) so a
-    // steady sky bakes once.
-    //
-    // The capture SAMPLES the atmospheric sky-view LUT, which is a function of
-    // the sun, the moon as its second source and the full atmosphere block (see ComputeSkyLutSettingsDigest in
-    // SkyRenderNode) and of the camera's altitude band, which reaches this
-    // digest through MaterializedLutDigest. Folding the same atmosphere fields here means the IBL
-    // re-bakes exactly once whenever the sky-view LUT (and therefore the sky the
-    // user sees) changes — sun motion, atmosphere edits, ground/night/horizon
-    // tweaks — and never on a frame where the sky is steady. nightSkyBlend +
-    // exposure are added because the capture's ground/night composite reads them.
-    uint64_t h = 14695981039346656037ull;
-    auto mix = [&h](const void* data, size_t bytes) {
-        const uint8_t* p = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < bytes; ++i)
-        {
-            h ^= p[i];
-            h *= 1099511628211ull;
-        }
-    };
+    // FNV-1a over the inputs of the baked sky: the sun, the moon, the atmosphere block, the night
+    // blend and the exposure. Animated fields (time, stars, the moon's disc) stay out, so a steady sky
+    // bakes once. The LUT's eye reaches the digest through MaterializedLutDigest.
+    uint64_t h = GameEngine::Hashing::kFnv1a64OffsetBasis;
+    auto mix = [&h](const void* data, size_t bytes) { h = GameEngine::Hashing::Fnv1a64(data, bytes, h); };
     // Gradient sky: the capture bakes ONLY the 3 gradient colors + exposure (its branch reads
     // nothing else), so hash exactly those and stop. Deliberately excludes the sun / atmosphere /
     // LUT below: an animated sun or time-of-day must NOT churn the digest and re-bake a
@@ -390,7 +424,7 @@ bool SkyEnvironmentSource::EnsurePipelines(IDevice& device,
     dd.DescriptorSetLayouts.push_back(convolveLayout);
     dd.DebugName = "IBL_DiffuseConvolve";
     SpecializationConstants diffuseSpecConstants;
-    diffuseSpecConstants.AddConstant<uint32_t>(0u, captureResolution, "kEnvCaptureSize");
+    diffuseSpecConstants.AddConstant<uint32_t>(0u, captureResolution);
     dd.Specialization = std::move(diffuseSpecConstants);
     m_DiffusePipelineId = device.InternComputePipeline(dd);
 
@@ -402,8 +436,8 @@ bool SkyEnvironmentSource::EnsurePipelines(IDevice& device,
     // spec constants 0/1 for its roughness->mip mapping, so the C++ constants here
     // and the dispatch loop can never drift from the GLSL.
     SpecializationConstants specConstants;
-    specConstants.AddConstant<uint32_t>(0u, feature.GetPrefilterSize(), "kSpecBaseSize");
-    specConstants.AddConstant<uint32_t>(1u, prefilterMipCount, "kSpecMipCount");
+    specConstants.AddConstant<uint32_t>(0u, feature.GetPrefilterSize());
+    specConstants.AddConstant<uint32_t>(1u, prefilterMipCount);
     sd.Specialization = std::move(specConstants);
     m_SpecularPipelineId = device.InternComputePipeline(sd);
 
@@ -418,7 +452,7 @@ bool SkyEnvironmentSource::EnsurePipelines(IDevice& device,
 }
 
 SkyEnvironmentSource::CaptureFaceUploads SkyEnvironmentSource::AllocCaptureFaceUploads(
-    RenderGraph::RGFrame& frame, uint32_t face) const
+    RenderGraph::RGFrame& frame, uint32_t face, const Mathematics::Vector3& eyeUp) const
 {
     CaptureFaceUploads out{};
     auto* sky = GetSky();
@@ -430,7 +464,7 @@ SkyEnvironmentSource::CaptureFaceUploads SkyEnvironmentSource::AllocCaptureFaceU
     auto atmoAlloc = frame.AllocUpload<AtmosphereParametersGPU>();
     if (!skyAlloc.Valid() || !atmoAlloc.Valid())
         return out;
-    FillCaptureUbo(settings, face, *skyAlloc.Ptr);
+    FillCaptureUbo(settings, eyeUp, face, *skyAlloc.Ptr);
     FillCaptureAtmosphere(settings, *atmoAlloc.Ptr);
 
     out.SkyBuffer = skyAlloc.Buffer;
@@ -442,7 +476,8 @@ SkyEnvironmentSource::CaptureFaceUploads SkyEnvironmentSource::AllocCaptureFaceU
 
 void SkyEnvironmentSource::RecordCaptureFace(RenderGraph::RGContext& ctx,
                                              ImageBasedLightingFeature& feature,
-                                             const CaptureFaceUploads& uploads) const
+                                             const CaptureFaceUploads& uploads,
+                                             RenderGraph::RGTexture skyViewLut) const
 {
     auto* cl = ctx.Cmd;
     auto* dev = ctx.GetDevice();
@@ -477,11 +512,11 @@ void SkyEnvironmentSource::RecordCaptureFace(RenderGraph::RGContext& ctx,
     DescriptorSetHandle ds = dev->CreateDescriptorSet(dsd);
     dev->UpdateBufferBinding(ds, 0, uploads.SkyBuffer, uploads.SkyOffset, sizeof(CaptureSkyUbo));
     // The source texture is either the active HDRI skybox or the atmospheric sky-view
-    // LUT. The capture shader uses the same HDRI lat-long path as the on-screen sky
-    // when an environment texture is present.
+    // LUT over the ground under the camera. The capture shader uses the same HDRI
+    // lat-long path as the on-screen sky when an environment texture is present.
     const TextureHandle skySourceTexture = settings.environmentTexture.IsValid()
         ? settings.environmentTexture
-        : renderer.GetSkyViewLutTexture();
+        : ctx.GetTexture(skyViewLut);
     dev->UpdateCombinedImageSamplerBinding(ds, 1, skySourceTexture, renderer.GetSkyViewSampler());
     dev->UpdateBufferBinding(ds, 2, uploads.AtmoBuffer, uploads.AtmoOffset,
                              sizeof(AtmosphereParametersGPU));
@@ -558,7 +593,8 @@ void SkyEnvironmentSource::RecordDiffuseConvolve(RenderGraph::RGContext& ctx,
 
 void SkyEnvironmentSource::RecordSpecularPrefilter(RenderGraph::RGContext& ctx,
                                                    ImageBasedLightingFeature& feature,
-                                                   uint64_t bakedDigest) const
+                                                   uint64_t bakedDigest, SkyViewLut bakedLut,
+                                                   uint64_t bakedLutDigest) const
 {
     auto* cl = ctx.Cmd;
     auto* dev = ctx.GetDevice();
@@ -592,9 +628,11 @@ void SkyEnvironmentSource::RecordSpecularPrefilter(RenderGraph::RGContext& ctx,
         cl->Dispatch(g, g, ImageBasedLightingFeature::kNumCaptureFaces);
     }
 
-    // Last bake stage: record the digest the bake was scheduled FOR (captured at
-    // declaration, not re-read here) so steady-state frames skip the rebake.
-    feature.SetLastBakedDigest(bakedDigest);
+    // Record the digest the bake was declared for, so a still sky does not bake again. A LUT pass that was declared
+    // and did not record leaves the faces sampling an old LUT: record 0, so the next bake the throttle allows runs.
+    const SkyRenderFeature* sky = GetSky();
+    const bool lutCurrent = sky && sky->GetRenderer().SkyViewLutState(bakedLut).ComputedDigest() == bakedLutDigest;
+    feature.SetLastBakedDigest(lutCurrent ? bakedDigest : 0);
     feature.MarkBaked();
 }
 
@@ -617,9 +655,8 @@ bool SkyEnvironmentSource::ScheduleCaptureFacesOnly(const EnvironmentBakeContext
         "IBL_EnvCapture", feature.GetEnvCaptureTex(), ResourceState::ShaderResource,
         TextureFormat::R16G16B16A16_FLOAT, feature.GetEnvCaptureMipCount(),
         ImageBasedLightingFeature::kNumCaptureFaces);
-    const RenderGraph::RGTexture skyView = frame.ImportExternalTexture(
-        "Sky_View_LUT", GetSky()->GetRenderer().GetSkyViewLutTexture(), ResourceState::ShaderResource,
-        Rendering::SkyRenderer::SkyViewLutFormat(GetSky()->GetRenderer().GetDevice()->PreferredShaderSource()));
+    const RenderGraph::RGTexture skyView = ImportLightingSkyViewLut(frame, GetSky()->GetRenderer());
+    const Mathematics::Vector3 eyeUp = LightingCubeEyeUp(GetSky()->GetSettings(), GetSky()->GetRenderer());
     // The capture's ground bounce samples the transmittance LUT. Dedup-by-handle lands
     // this on SkyRenderNode's id, so RG orders the captures after the transmittance
     // compute and inserts the StorageWrite->SampledRead barrier when it is recomputed.
@@ -638,10 +675,7 @@ bool SkyEnvironmentSource::ScheduleCaptureFacesOnly(const EnvironmentBakeContext
                 RenderGraph::RGAttachmentOps ops{};
                 ops.Load = RenderGraph::RGLoadOp::Clear;
                 ops.Store = RenderGraph::RGStoreOp::Store;
-                ops.Clear.Color[0] = 0.0f;
-                ops.Clear.Color[1] = 0.0f;
-                ops.Clear.Color[2] = 0.0f;
-                ops.Clear.Color[3] = 1.0f;
+                ops.Clear.Color = ColorLinear(0.0f, 0.0f, 0.0f, 1.0f);
                 RenderGraph::RGRange layer = RenderGraph::RGRange::All();
                 layer.BaseMip = 0;
                 layer.MipCount = 1;
@@ -652,9 +686,9 @@ bool SkyEnvironmentSource::ScheduleCaptureFacesOnly(const EnvironmentBakeContext
                 p.Read(transLut, RenderGraph::RGTextureRead::Sampled);
                 p.PreventCulling();
             },
-            [self, feature = &feature,
-             uploads = self->AllocCaptureFaceUploads(frame, face)](RenderGraph::RGContext& c) {
-                self->RecordCaptureFace(c, *feature, uploads);
+            [self, feature = &feature, skyView,
+             uploads = self->AllocCaptureFaceUploads(frame, face, eyeUp)](RenderGraph::RGContext& c) {
+                self->RecordCaptureFace(c, *feature, uploads, skyView);
             });
     }
 
@@ -707,6 +741,14 @@ void SkyEnvironmentSource::ScheduleBake(const EnvironmentBakeContext& ctx)
     // latches exactly this (the exec runs in Execute(), after declaration — re-reading
     // InputDigest() there would re-evaluate live SkySettings).
     const uint64_t bakedDigest = digest;
+    // The cubes, their height and their up are read here once and travel together: the face captures
+    // read the sky on this up's frame. The eye is published here, so the environment block and the fog
+    // that this frame writes after the declaration carry the eye of the cubes that this frame bakes.
+    const SkyRenderer& renderer = GetSky()->GetRenderer();
+    const Mathematics::Vector3 bakedEyeUp = LightingCubeEyeUp(GetSky()->GetSettings(), renderer);
+    feature.SetSkyBakeEye(bakedEyeUp, renderer.LightingBakeEyeAltitude());
+    const SkyViewLut bakedLut = renderer.LightingSkyViewLut();
+    const uint64_t bakedLutDigest = renderer.SkyViewLutState(bakedLut).HeldDigest();
 
     // Import each feature-owned cube ONCE per frame (dedup-by-handle fuses these
     // with the world-pass imports). Six layers / RGBA16F so per-face AttachColor
@@ -725,16 +767,9 @@ void SkyEnvironmentSource::ScheduleBake(const EnvironmentBakeContext& ctx)
         TextureFormat::R16G16B16A16_FLOAT, feature.GetPrefilterMipCount(),
         ImageBasedLightingFeature::kNumCaptureFaces);
 
-    // Import the renderer's atmospheric sky-view LUT — the SAME texture SkyRenderNode
-    // computes + the on-screen sky samples. Dedup-by-handle lands this on SkyRenderNode's
-    // "Sky_View_LUT" id, so the face captures' Read(Sampled) connects to the sky-view
-    // compute's Write(Storage): RG orders the captures AFTER the LUT compute and inserts
-    // the StorageWrite->SampledRead barrier. On a steady-sky frame the LUT compute isn't
-    // declared, the captures read the resting (ShaderResource) LUT, and nothing reorders.
-    // ShaderResource is the LUT's resting state (the convolves/world pass leave it sampled).
-    const RenderGraph::RGTexture skyView = frame.ImportExternalTexture(
-        "Sky_View_LUT", GetSky()->GetRenderer().GetSkyViewLutTexture(), ResourceState::ShaderResource,
-        Rendering::SkyRenderer::SkyViewLutFormat(GetSky()->GetRenderer().GetDevice()->PreferredShaderSource()));
+    // The import lands on SkyRenderNode's id for the same LUT, so the render graph orders the
+    // face captures after the LUT's compute and places the barrier between them.
+    const RenderGraph::RGTexture skyView = ImportLightingSkyViewLut(frame, GetSky()->GetRenderer());
     // Same dedup-by-handle reasoning as the sky-view LUT above: the capture's ground
     // bounce samples the transmittance LUT, so declaring the read orders these passes
     // after the transmittance compute and inserts its barrier.
@@ -755,10 +790,7 @@ void SkyEnvironmentSource::ScheduleBake(const EnvironmentBakeContext& ctx)
                 RenderGraph::RGAttachmentOps ops{};
                 ops.Load = RenderGraph::RGLoadOp::Clear;
                 ops.Store = RenderGraph::RGStoreOp::Store;
-                ops.Clear.Color[0] = 0.0f;
-                ops.Clear.Color[1] = 0.0f;
-                ops.Clear.Color[2] = 0.0f;
-                ops.Clear.Color[3] = 1.0f;
+                ops.Clear.Color = ColorLinear(0.0f, 0.0f, 0.0f, 1.0f);
                 // Attach exactly mip 0 of this face: the capture renders the base
                 // mip only (the downsample fills 1..N-1). The cube now carries a
                 // full mip chain, so MipCount must be 1 — a color attachment view
@@ -777,9 +809,9 @@ void SkyEnvironmentSource::ScheduleBake(const EnvironmentBakeContext& ctx)
                 // it), so its producers have no in-graph consumer to anchor cull.
                 p.PreventCulling();
             },
-            [self, feature = &feature,
-             uploads = self->AllocCaptureFaceUploads(frame, face)](RenderGraph::RGContext& c) {
-                self->RecordCaptureFace(c, *feature, uploads);
+            [self, feature = &feature, skyView,
+             uploads = self->AllocCaptureFaceUploads(frame, face, bakedEyeUp)](RenderGraph::RGContext& c) {
+                self->RecordCaptureFace(c, *feature, uploads, skyView);
             });
     }
 
@@ -823,7 +855,7 @@ void SkyEnvironmentSource::ScheduleBake(const EnvironmentBakeContext& ctx)
         });
     if (irradianceReadback)
         irradianceReadback->DeclareCopy(*device, frame, irrCube, ImageBasedLightingFeature::kIrradianceSize,
-                                        bakedDigest);
+                                        bakedEyeUp, bakedDigest);
 
     // GGX specular prefilter (env cube -> prefilter cube mip chain). One pass; the
     // per-mip loop runs INSIDE exec, binding the feature's per-mip storage views.
@@ -836,8 +868,8 @@ void SkyEnvironmentSource::ScheduleBake(const EnvironmentBakeContext& ctx)
             p.Write(prefCube, RenderGraph::RGTextureWrite::Storage);
             p.PreventCulling();
         },
-        [self, feature = &feature, bakedDigest](RenderGraph::RGContext& c) {
-            self->RecordSpecularPrefilter(c, *feature, bakedDigest);
+        [self, feature = &feature, bakedDigest, bakedLut, bakedLutDigest](RenderGraph::RGContext& c) {
+            self->RecordSpecularPrefilter(c, *feature, bakedDigest, bakedLut, bakedLutDigest);
         });
 
     // Resting-state contract: the convolves leave both cubes GENERAL on the

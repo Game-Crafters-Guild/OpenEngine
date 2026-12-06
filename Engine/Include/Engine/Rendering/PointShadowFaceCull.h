@@ -28,6 +28,7 @@
 // ONCE (design A10) and the headless unit tests exercise it directly.
 
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3Int.h"
 #include "Mathematics/Vector4.h"
 
 #include <array>
@@ -48,20 +49,19 @@ namespace Engine::Renderer
 // static_asserts the floor > this value so the two never drift apart.
 inline constexpr float kPointShadowNormalBias = 0.02f;
 
-// Camera-side inputs for the face-cull tests, all in full world space (the
-// space ResolveCameraData's view/proj live in — camera-relative rebasing lives
-// in separate CameraData fields and is irrelevant for local point lights).
-// Built once per view by RenderServices::MakePointShadowCullInputs and shared
-// by the declaration path and the GPU cull scheduler so both agree (no drift).
+// Camera-side inputs for the face-cull tests, relative to the origin of OriginSector, the camera's
+// render origin sector (the frame of viewRel). A light position goes into this frame before a test.
+// MakePointShadowCullInputs builds them once per view for the declaration path and the GPU cull.
 struct PointShadowCameraCull
 {
+    Mathematics::Vector3Int OriginSector{0, 0, 0};
     Mathematics::Vector3 CameraPosition{};
     // Inward-pointing, normalized (Rendering::ExtractFrustumPlanes order:
     // L, R, B, T, Near, Far). A point P is inside plane p when
     // p.x*P.x + p.y*P.y + p.z*P.z + p.w >= 0.
     std::array<Mathematics::Vector4, 6> FrustumPlanes{};
-    // World-space frustum corners (ExtractFrustumCornersWS order: 4 near then
-    // 4 far). Used for the face-plane half of the conservative SAT.
+    // Frustum corners (ExtractFrustumCornersWS order: 4 near then 4 far).
+    // Used for the face-plane half of the conservative SAT.
     std::array<Mathematics::Vector3, 8> FrustumCorners{};
 };
 
@@ -69,7 +69,7 @@ struct PointShadowCameraCull
 // frustum (keep-biased: the underlying TestSphereFrustum inflates the radius).
 // A false result means the whole light can be dropped — it stays lit, just
 // unshadowed.
-bool PointShadowLightVisible(const Mathematics::Vector3& lightPositionWS, float range,
+bool PointShadowLightVisible(const Mathematics::Vector3& lightPosition, float range,
                              const PointShadowCameraCull& cam);
 
 // 6-bit visibility mask (bit f set => face f must be rendered). Face order
@@ -78,7 +78,7 @@ bool PointShadowLightVisible(const Mathematics::Vector3& lightPositionWS, float 
 // the light's range volume (a nearby fragment can sample any face). The per-face
 // frustum spans from the light apex (near = 0) so a visible fragment arbitrarily
 // close to the light centre can never fall on a culled face.
-uint8_t ComputePointShadowFaceMask(const Mathematics::Vector3& lightPositionWS, float range,
+uint8_t ComputePointShadowFaceMask(const Mathematics::Vector3& lightPosition, float range,
                                    const PointShadowCameraCull& cam);
 
 } // namespace Engine::Renderer

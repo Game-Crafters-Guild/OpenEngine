@@ -62,7 +62,7 @@ void FootIKNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
     if (m_Weight <= 0.0f || m_Legs.empty() || outPose.BoneCount == 0)
         return;
 
-    // Compute world-space pose for reading foot positions; reuse persistent scratch.
+    // The pose in the skeleton's root space, with no bone scale: the space of the ground results. It reuses the scratch.
     PoseUtilities::ComputeWorldSpace(outPose, m_ParentIndices, m_ScratchWorld);
     WorldSpacePose& worldPose = m_ScratchWorld;
 
@@ -108,7 +108,7 @@ void FootIKNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
         if (m_Legs[i].FootBone >= worldPose.Positions.size())
             continue;
 
-        // Use current world-space foot position with vertical adjustment as the target.
+        // The target is the current root-space foot position, moved by its vertical adjustment.
         Mathematics::Vector3 currentFootWorld = worldPose.Positions[m_Legs[i].FootBone];
         Mathematics::Vector3 ikTarget = Mathematics::Vector3(
             currentFootWorld.x,

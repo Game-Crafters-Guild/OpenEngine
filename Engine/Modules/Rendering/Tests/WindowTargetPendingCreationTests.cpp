@@ -1,11 +1,13 @@
 // A dispatched CreateAndActivateWindowTarget returns before vkCreateSwapchainKHR ends; the
 // pending target is active with a valid format and size. The device adopts the swapchain at
 // BeginFrame or at a window-target change. Adoptions are counted from the "Created" log line.
+// The same hidden-window device also presents frames to two window targets in turn.
 
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
+#include "Tests/ScopedEnvVar.h"
 
 #include <gtest/gtest.h>
 
@@ -13,10 +15,12 @@
 #include <GLFW/glfw3.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -28,6 +32,7 @@ namespace
 constexpr uint32_t kWindowWidth = 320;
 constexpr uint32_t kWindowHeight = 200;
 constexpr int kFrames = 3;
+constexpr int kAttemptsPerFrame = 4;
 
 // Holds the job a CreateAndActivateWindowTarget dispatched, so the test decides when and where it runs.
 struct HeldJob
@@ -99,6 +104,45 @@ void RunFrames(IDevice& dev)
     EXPECT_EQ(presented, kFrames) << "the adopted swapchain did not present";
 }
 
+// Presents one frame on the active target. An acquire that times out under load skips
+// the frame, so the frame is tried again. Returns false when no frame began.
+bool PresentOneFrame(IDevice& dev)
+{
+    for (int attempt = 0; attempt < kAttemptsPerFrame; ++attempt)
+    {
+        if (!dev.BeginFrame())
+            continue;
+        SubmitEmptyGraphicsList(dev);
+        dev.Present();
+        return true;
+    }
+    return false;
+}
+
+// A window target and the frame index the test expects it to report.
+struct TargetFrameSlot
+{
+    WindowTargetHandle Target;
+    uint32_t ExpectedFrameIndex = 0;
+};
+
+// Presents one frame on the active target. The frame index of the active target moves one
+// slot, and every other target keeps its frame index.
+void PresentOnActiveTargetAndCheckFrameIndices(IDevice& dev, std::vector<TargetFrameSlot>& targets, const std::string& step)
+{
+    const uint64_t activeId = dev.GetActiveWindowTarget().id;
+    const auto active = std::find_if(targets.begin(), targets.end(),
+                                     [activeId](const TargetFrameSlot& slot) { return slot.Target.id == activeId; });
+    ASSERT_NE(active, targets.end()) << step << ": the active target is not a target of the test";
+    ASSERT_TRUE(PresentOneFrame(dev)) << step << ": no frame began on target " << activeId;
+    active->ExpectedFrameIndex = (active->ExpectedFrameIndex + 1) % dev.GetFramesInFlight();
+    for (const TargetFrameSlot& slot : targets)
+    {
+        EXPECT_EQ(dev.GetFrameIndexForWindowTarget(slot.Target), slot.ExpectedFrameIndex)
+            << step << ": target " << slot.Target.id << (slot.Target.id == activeId ? " (active)" : " (inactive)");
+    }
+}
+
 // One hidden window and one Vulkan device with the validation layer, and a log
 // capture of the swapchain adoptions.
 class PendingCreationFixture
@@ -124,11 +168,21 @@ class PendingCreationFixture
         m_Window = glfwCreateWindow((int)kWindowWidth, (int)kWindowHeight, "PendingCreation", nullptr, nullptr);
         if (!m_Window)
             return false;
+        // The window size is in screen points. The swapchain size is in pixels, so the tests use the framebuffer size,
+        // as the runtime host does. On a high-density display it is larger than the window size.
+        int fbWidth = 0;
+        int fbHeight = 0;
+        glfwGetFramebufferSize(m_Window, &fbWidth, &fbHeight);
+        if (fbWidth <= 0 || fbHeight <= 0)
+            return false;
+        m_Width = static_cast<uint32_t>(fbWidth);
+        m_Height = static_cast<uint32_t>(fbHeight);
 
         DeviceDesc desc{};
         desc.preferredAPI = GraphicsAPI::Vulkan;
         desc.enableDynamicRendering = true;
         desc.enableDebugLayer = true;
+        desc.allowFaultInjectionFromEnvironment = true;
         m_Device = DeviceFactory::CreateDevice(desc);
         if (!m_Device || !m_Device->Initialize(desc))
         {
@@ -153,6 +207,9 @@ class PendingCreationFixture
 
     IDevice& Device() { return *m_Device; }
     GLFWwindow* Window() const { return m_Window; }
+    // The window's framebuffer size in pixels.
+    uint32_t Width() const { return m_Width; }
+    uint32_t Height() const { return m_Height; }
     int Created() const { return CountCreatedLines(*m_Created); }
     bool ValidationActive() const { return m_Device->GetValidationStats().Enabled; }
 
@@ -161,6 +218,8 @@ class PendingCreationFixture
     Logger::CallbackSink* m_Sink = nullptr;
     uint64_t m_CallbackId = 0;
     GLFWwindow* m_Window = nullptr;
+    uint32_t m_Width = 0;
+    uint32_t m_Height = 0;
     std::unique_ptr<IDevice> m_Device;
 };
 #endif // HAVE_GLFW
@@ -178,7 +237,7 @@ TEST(WindowTargetPendingCreation, SwapchainIsCreatedOnTheDispatchedJobAndAdopted
 
     HeldJob held;
     WindowTargetHandle target{};
-    ASSERT_TRUE(dev.CreateAndActivateWindowTarget(fixture.Window(), kWindowWidth, kWindowHeight, &target, held.Dispatch()));
+    ASSERT_TRUE(dev.CreateAndActivateWindowTarget(fixture.Window(), fixture.Width(), fixture.Height(), &target, held.Dispatch()));
     ASSERT_TRUE(target.IsValid());
     ASSERT_TRUE(held.Job) << "CreateAndActivateWindowTarget created the swapchain on the calling thread, not on the dispatch";
     EXPECT_EQ(held.CallerThread, std::this_thread::get_id());
@@ -189,8 +248,8 @@ TEST(WindowTargetPendingCreation, SwapchainIsCreatedOnTheDispatchedJobAndAdopted
     uint32_t width = 0;
     uint32_t height = 0;
     EXPECT_TRUE(dev.GetWindowTargetSize(target, width, height));
-    EXPECT_EQ(width, kWindowWidth);
-    EXPECT_EQ(height, kWindowHeight);
+    EXPECT_EQ(width, fixture.Width());
+    EXPECT_EQ(height, fixture.Height());
     EXPECT_FALSE(dev.HasWindowTargetCreationFailed(target));
     EXPECT_EQ(fixture.Created(), 0) << "the swapchain was adopted before the job ran";
 
@@ -202,8 +261,9 @@ TEST(WindowTargetPendingCreation, SwapchainIsCreatedOnTheDispatchedJobAndAdopted
     RunFrames(dev);
     EXPECT_EQ(fixture.Created(), 1) << "the first frame did not adopt the swapchain exactly once";
     EXPECT_FALSE(dev.HasWindowTargetCreationFailed(target));
-    if (fixture.ValidationActive())
-        EXPECT_EQ(dev.GetValidationStats().ErrorCount, 0u);
+    if (!fixture.ValidationActive())
+        GTEST_SKIP() << "validation layer not present: the frames are asserted, the validation error check is unavailable";
+    EXPECT_EQ(dev.GetValidationStats().ErrorCount, 0u);
 #endif
 }
 
@@ -221,20 +281,21 @@ TEST(WindowTargetPendingCreation, RecreateDuringThePendingCreationAdoptsFirstThe
 
     HeldJob held;
     WindowTargetHandle target{};
-    ASSERT_TRUE(dev.CreateAndActivateWindowTarget(fixture.Window(), kWindowWidth, kWindowHeight, &target, held.Dispatch()));
+    ASSERT_TRUE(dev.CreateAndActivateWindowTarget(fixture.Window(), fixture.Width(), fixture.Height(), &target, held.Dispatch()));
     ASSERT_TRUE(target.IsValid());
     ASSERT_TRUE(held.Job) << "CreateAndActivateWindowTarget created the swapchain on the calling thread, not on the dispatch";
 
     // The recreate waits for the job without a limit, so the job runs on its worker first.
     std::thread worker = held.RunOnWorker();
-    EXPECT_TRUE(dev.RecreateWindowTargetSwapchain(target, kWindowWidth, kWindowHeight));
+    EXPECT_TRUE(dev.RecreateWindowTargetSwapchain(target, fixture.Width(), fixture.Height()));
     worker.join();
     EXPECT_EQ(fixture.Created(), 2) << "the recreate did not adopt the pending swapchain and then recreate it";
 
     RunFrames(dev);
     EXPECT_EQ(fixture.Created(), 2) << "a frame after the recreate created another swapchain";
-    if (fixture.ValidationActive())
-        EXPECT_EQ(dev.GetValidationStats().ErrorCount, 0u);
+    if (!fixture.ValidationActive())
+        GTEST_SKIP() << "validation layer not present: the frames are asserted, the validation error check is unavailable";
+    EXPECT_EQ(dev.GetValidationStats().ErrorCount, 0u);
 #endif
 }
 
@@ -257,7 +318,7 @@ TEST(WindowTargetPendingCreation, BeginFrameSkipsTheFrameWhenTheJobRunsPastTheBo
 
     HeldJob held;
     WindowTargetHandle target{};
-    ASSERT_TRUE(dev.CreateAndActivateWindowTarget(fixture.Window(), kWindowWidth, kWindowHeight, &target, held.Dispatch()));
+    ASSERT_TRUE(dev.CreateAndActivateWindowTarget(fixture.Window(), fixture.Width(), fixture.Height(), &target, held.Dispatch()));
     ASSERT_TRUE(held.Job) << "CreateAndActivateWindowTarget created the swapchain on the calling thread, not on the dispatch";
 
     std::atomic<bool> release{false};
@@ -283,18 +344,21 @@ TEST(WindowTargetPendingCreation, BeginFrameSkipsTheFrameWhenTheJobRunsPastTheBo
 
     RunFrames(dev);
     EXPECT_EQ(fixture.Created(), 1) << "the frames after the job did not adopt the swapchain exactly once";
-    if (fixture.ValidationActive())
-        EXPECT_EQ(dev.GetValidationStats().ErrorCount, 0u);
+    if (!fixture.ValidationActive())
+        GTEST_SKIP() << "validation layer not present: the frames are asserted, the validation error check is unavailable";
+    EXPECT_EQ(dev.GetValidationStats().ErrorCount, 0u);
 #endif
 }
 
-// A second device takes the window while the job is held, so the driver call fails with
-// VK_ERROR_NATIVE_WINDOW_IN_USE_KHR. BeginFrame stops the start and destroys the target.
+// The fault injection fails the job's swapchain create on every driver. BeginFrame stops the
+// start, destroys the target and records it as failed.
 TEST(WindowTargetPendingCreation, FailedJobMakesBeginFrameFailAndMarksTheTarget)
 {
 #if !defined(HAVE_GLFW)
     GTEST_SKIP() << "GLFW not available on this build agent";
 #else
+    // The device reads the fault injection once, at Initialize.
+    const Tests::ScopedEnvVar failSwapchainCreate("GE_VK_FORCE_SWAPCHAIN_CREATE_FAILURE", "1");
     PendingCreationFixture fixture;
     if (!fixture.Start())
         GTEST_SKIP() << "No window or Vulkan device available on this agent";
@@ -302,16 +366,8 @@ TEST(WindowTargetPendingCreation, FailedJobMakesBeginFrameFailAndMarksTheTarget)
 
     HeldJob held;
     WindowTargetHandle target{};
-    ASSERT_TRUE(dev.CreateAndActivateWindowTarget(fixture.Window(), kWindowWidth, kWindowHeight, &target, held.Dispatch()));
+    ASSERT_TRUE(dev.CreateAndActivateWindowTarget(fixture.Window(), fixture.Width(), fixture.Height(), &target, held.Dispatch()));
     ASSERT_TRUE(held.Job) << "CreateAndActivateWindowTarget created the swapchain on the calling thread, not on the dispatch";
-
-    DeviceDesc otherDesc{};
-    otherDesc.preferredAPI = GraphicsAPI::Vulkan;
-    otherDesc.enableDynamicRendering = true;
-    std::unique_ptr<IDevice> other = DeviceFactory::CreateDevice(otherDesc);
-    ASSERT_TRUE(other && other->Initialize(otherDesc)) << "a second Vulkan device did not initialize";
-    ASSERT_TRUE(other->CreateAndActivateWindowTarget(fixture.Window(), kWindowWidth, kWindowHeight))
-        << "the second device did not take the window, so the job cannot fail";
 
     std::thread worker = held.RunOnWorker();
     worker.join();
@@ -319,7 +375,96 @@ TEST(WindowTargetPendingCreation, FailedJobMakesBeginFrameFailAndMarksTheTarget)
     EXPECT_FALSE(dev.BeginFrame()) << "BeginFrame acquired after the swapchain job failed";
     EXPECT_TRUE(dev.HasWindowTargetCreationFailed(target));
     EXPECT_FALSE(dev.GetActiveWindowTarget().IsValid()) << "the failed target is still active";
-    if (fixture.ValidationActive())
-        EXPECT_EQ(dev.GetValidationStats().ErrorCount, 0u);
+    EXPECT_EQ(fixture.Created(), 0) << "the failed job adopted a swapchain";
+    // At device destruction the validation layer reports each object the failure arm did not destroy.
+    dev.Shutdown();
+    if (!fixture.ValidationActive())
+        GTEST_SKIP() << "validation layer not present: the failure arm is asserted, the leak check is unavailable";
+    EXPECT_EQ(dev.GetValidationStats().ErrorCount, 0u);
+#endif
+}
+
+// The fault injection fails the synchronous swapchain create too: without a dispatch the create returns false.
+TEST(WindowTargetPendingCreation, ForcedFailureFailsTheSynchronousCreate)
+{
+#if !defined(HAVE_GLFW)
+    GTEST_SKIP() << "GLFW not available on this build agent";
+#else
+    const Tests::ScopedEnvVar failSwapchainCreate("GE_VK_FORCE_SWAPCHAIN_CREATE_FAILURE", "1");
+    PendingCreationFixture fixture;
+    if (!fixture.Start())
+        GTEST_SKIP() << "No window or Vulkan device available on this agent";
+    IDevice& dev = fixture.Device();
+
+    EXPECT_FALSE(dev.CreateAndActivateWindowTarget(fixture.Window(), fixture.Width(), fixture.Height()));
+    EXPECT_FALSE(dev.GetActiveWindowTarget().IsValid()) << "the failed target is still active";
+    EXPECT_EQ(fixture.Created(), 0) << "the forced failure created a swapchain";
+    dev.Shutdown();
+    if (!fixture.ValidationActive())
+        GTEST_SKIP() << "validation layer not present: the failed create is asserted, the leak check is unavailable";
+    EXPECT_EQ(dev.GetValidationStats().ErrorCount, 0u);
+#endif
+}
+
+// An editor with two windows activates each window target in turn, begins a frame and presents.
+// A present moves the frame index of the active target only. Each target keeps its index across
+// the switches and across a destroy of the active target, which activates the remaining target.
+TEST(WindowTargetPresentInTurn, EachTargetKeepsItsOwnFrameIndexAcrossSwitchesAndADestroy)
+{
+#if !defined(HAVE_GLFW)
+    GTEST_SKIP() << "GLFW not available on this build agent";
+#else
+    constexpr int kRounds = 3;
+
+    PendingCreationFixture fixture;
+    if (!fixture.Start())
+        GTEST_SKIP() << "No window or Vulkan device available on this agent";
+    IDevice& dev = fixture.Device();
+
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    // The second window has the size of the first, so the fixture's framebuffer size is the size of both.
+    GLFWwindow* secondWindow = glfwCreateWindow((int)kWindowWidth, (int)kWindowHeight, "PresentInTurn", nullptr, nullptr);
+    ASSERT_NE(secondWindow, nullptr);
+
+    std::vector<TargetFrameSlot> targets(1);
+    ASSERT_TRUE(dev.CreateAndActivateWindowTarget(fixture.Window(), fixture.Width(), fixture.Height(), &targets[0].Target));
+    targets[0].ExpectedFrameIndex = dev.GetFrameIndexForWindowTarget(targets[0].Target);
+    // The first target presents one frame before the second exists. With three frame slots, its index then stays one or
+    // two slots ahead of the index of the second target, so an index stored in the wrong target's entry is seen.
+    ASSERT_NO_FATAL_FAILURE(PresentOnActiveTargetAndCheckFrameIndices(dev, targets, "first target alone"));
+
+    TargetFrameSlot& second = targets.emplace_back();
+    ASSERT_TRUE(dev.CreateAndActivateWindowTarget(secondWindow, fixture.Width(), fixture.Height(), &second.Target));
+    second.ExpectedFrameIndex = dev.GetFrameIndexForWindowTarget(second.Target);
+    ASSERT_NE(targets[0].ExpectedFrameIndex, second.ExpectedFrameIndex)
+        << "the two targets report the same frame index, so the checks below cannot tell their entries apart";
+    const WindowTargetHandle firstTarget = targets[0].Target;
+    const WindowTargetHandle secondTarget = second.Target;
+
+    for (int round = 0; round < kRounds; ++round)
+    {
+        const std::string step = "round " + std::to_string(round);
+        ASSERT_TRUE(dev.SetActiveWindowTarget(firstTarget));
+        ASSERT_NO_FATAL_FAILURE(PresentOnActiveTargetAndCheckFrameIndices(dev, targets, step + ", first target"));
+        ASSERT_TRUE(dev.SetActiveWindowTarget(secondTarget));
+        ASSERT_NO_FATAL_FAILURE(PresentOnActiveTargetAndCheckFrameIndices(dev, targets, step + ", second target"));
+    }
+
+    ASSERT_TRUE(dev.SetActiveWindowTarget(firstTarget));
+    ASSERT_NO_FATAL_FAILURE(PresentOnActiveTargetAndCheckFrameIndices(dev, targets, "after a switch"));
+
+    ASSERT_TRUE(dev.DestroyWindowTarget(firstTarget));
+    targets.erase(targets.begin());
+    ASSERT_EQ(dev.GetActiveWindowTarget().id, secondTarget.id) << "the destroy did not activate the remaining target";
+    ASSERT_NO_FATAL_FAILURE(PresentOnActiveTargetAndCheckFrameIndices(dev, targets, "after the destroy"));
+
+    EXPECT_TRUE(dev.DestroyWindowTarget(secondTarget));
+    // At device destruction the validation layer reports each object that a target did not destroy.
+    dev.Shutdown();
+    glfwDestroyWindow(secondWindow);
+    if (!fixture.ValidationActive())
+        GTEST_SKIP() << "validation layer not present: the frame indices are asserted, the validation error check is unavailable";
+    EXPECT_EQ(dev.GetValidationStats().ErrorCount, 0u);
 #endif
 }

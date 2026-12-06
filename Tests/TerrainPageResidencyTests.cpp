@@ -20,7 +20,9 @@
 #include "TerrainPagedField.h"
 
 #include <array>
+#include <bit>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -41,10 +43,14 @@ using namespace GameEngine::TerrainECS::Test;
 namespace
 {
 
+// The Updates of 1/60 s that PageStreaming::kPageReleaseHold lasts.
+constexpr uint32 kHoldFramesAt60 =
+    static_cast<uint32>(PageStreaming::kPageReleaseHold * 60 / std::chrono::seconds(1));
+
 // A camera at `position` that looks every way.
 std::array<PageRequestCamera, 1> DiscCamera(const Mathematics::Vector3& position)
 {
-    return {PageRequestCamera{position, {}, 0.0f, false}};
+    return {PageRequestCamera{Mathematics::WorldPosition::FromVector3(position), {}, 0.0f, false}};
 }
 
 // The design note's measured viewport: 900 rows, 60 degree vertical field, TargetPixelError 11.
@@ -57,8 +63,8 @@ PageLevelView NoteView()
 PageRequestTerrain UserTerrain()
 {
     PageRequestTerrain terrain;
-    terrain.Level0TexelX = 0.25f;
-    terrain.Level0TexelZ = 0.25f;
+    terrain.LatticeSizeX = 59999.75f; // 240,000 samples 0.25 m apart
+    terrain.LatticeSizeZ = 14999.75f;
     terrain.SamplesX = 240000;
     terrain.SamplesZ = 60000;
     terrain.MinHeight = 171.6f;
@@ -108,23 +114,23 @@ bool BearingWedgeHolds(const PageRequestTerrain& terrain, const PageAddress& add
     if (!camera.HasDirection || std::hypot(camera.Forward.x, camera.Forward.z) < 1e-3f || reach >= kPi)
         return true;
     const float32 span = static_cast<float32>(PageStreaming::kPageOwnedSamples << address.Level);
-    const float32 minX = terrain.OriginX + static_cast<float32>(address.X) * span * terrain.Level0TexelX;
-    const float32 minZ = terrain.OriginZ + static_cast<float32>(address.Z) * span * terrain.Level0TexelZ;
-    const float32 maxX = minX + span * terrain.Level0TexelX;
-    const float32 maxZ = minZ + span * terrain.Level0TexelZ;
-    const float32 dx = std::max({minX - camera.Position.x, 0.0f, camera.Position.x - maxX});
-    const float32 dz = std::max({minZ - camera.Position.z, 0.0f, camera.Position.z - maxZ});
+    const float32 minX = terrain.Corner.Float32X() + static_cast<float32>(address.X) * span * terrain.Level0TexelX();
+    const float32 minZ = terrain.Corner.Float32Z() + static_cast<float32>(address.Z) * span * terrain.Level0TexelZ();
+    const float32 maxX = minX + span * terrain.Level0TexelX();
+    const float32 maxZ = minZ + span * terrain.Level0TexelZ();
+    const Mathematics::Vector3 eye = camera.Position - Mathematics::WorldPosition{};
+    const float32 dx = std::max({minX - eye.x, 0.0f, eye.x - maxX});
+    const float32 dz = std::max({minZ - eye.z, 0.0f, eye.z - maxZ});
     if (std::hypot(dx, dz) <= kPageWedgeFootPages * std::max(maxX - minX, maxZ - minZ))
         return true;
     const auto wrap = [](float32 angle) { return std::remainder(angle, 2.0f * kPi); };
-    const float32 center =
-        std::atan2(0.5f * (minX + maxX) - camera.Position.x, 0.5f * (minZ + maxZ) - camera.Position.z);
+    const float32 center = std::atan2(0.5f * (minX + maxX) - eye.x, 0.5f * (minZ + maxZ) - eye.z);
     float32 low = kPi;
     float32 high = -kPi;
     for (const float32 x : {minX, maxX})
         for (const float32 z : {minZ, maxZ})
         {
-            const float32 corner = wrap(std::atan2(x - camera.Position.x, z - camera.Position.z) - center);
+            const float32 corner = wrap(std::atan2(x - eye.x, z - eye.z) - center);
             low = std::min(low, corner);
             high = std::max(high, corner);
         }
@@ -143,13 +149,13 @@ bool BearingModelRequests(const PageRequestTerrain& terrain, std::span<const Pag
                           std::set<std::tuple<uint32, uint32, uint32>>& keys)
 {
     const auto levels = PageStreaming::BuildPageStoreLevels(terrain.SamplesX, terrain.SamplesZ);
-    const uint32 firstPinned = FirstPinnedPageLevel(levels, 1u, terrain.Level0TexelX, cacheSlots);
+    const uint32 firstPinned = FirstPinnedPageLevel(levels, 1u, terrain.Level0TexelX(), cacheSlots);
     bool clear = true;
     const auto distance = [&](const PageAddress& address, bool wedge) {
         const float32 span =
-            static_cast<float32>(PageStreaming::kPageOwnedSamples << address.Level) * terrain.Level0TexelX;
-        const float32 minX = terrain.OriginX + static_cast<float32>(address.X) * span;
-        const float32 minZ = terrain.OriginZ + static_cast<float32>(address.Z) * span;
+            static_cast<float32>(PageStreaming::kPageOwnedSamples << address.Level) * terrain.Level0TexelX();
+        const float32 minX = terrain.Corner.Float32X() + static_cast<float32>(address.X) * span;
+        const float32 minZ = terrain.Corner.Float32Z() + static_cast<float32>(address.Z) * span;
         float32 nearest = std::numeric_limits<float32>::max();
         for (const PageRequestCamera& camera : cameras)
         {
@@ -158,10 +164,10 @@ bool BearingModelRequests(const PageRequestTerrain& terrain, std::span<const Pag
             clear = clear && margin > 1e-5f;
             if (!holds)
                 continue;
-            const float32 dx = std::max({minX - camera.Position.x, 0.0f, camera.Position.x - (minX + span)});
-            const float32 dz = std::max({minZ - camera.Position.z, 0.0f, camera.Position.z - (minZ + span)});
-            const float32 dy =
-                std::max({terrain.MinHeight - camera.Position.y, 0.0f, camera.Position.y - terrain.MaxHeight});
+            const Mathematics::Vector3 eye = camera.Position - Mathematics::WorldPosition{};
+            const float32 dx = std::max({minX - eye.x, 0.0f, eye.x - (minX + span)});
+            const float32 dz = std::max({minZ - eye.z, 0.0f, eye.z - (minZ + span)});
+            const float32 dy = std::max({terrain.MinHeight - eye.y, 0.0f, eye.y - terrain.MaxHeight});
             nearest = std::min(nearest, std::sqrt(dx * dx + dy * dy + dz * dz));
         }
         return nearest;
@@ -179,14 +185,14 @@ bool BearingModelRequests(const PageRequestTerrain& terrain, std::span<const Pag
     {
         const PageAddress page = frontier.back();
         frontier.pop_back();
-        if (page.Level == 0 || GeometryPageLevel(distance(page, true), terrain.Level0TexelX, view) >= page.Level)
+        if (page.Level == 0 || GeometryPageLevel(distance(page, true), terrain.Level0TexelX(), view) >= page.Level)
             continue;
         for (uint32 child = 0; child < 4u; ++child)
         {
             const PageAddress next{0, uint8(page.Level - 1u), 2u * page.X + (child & 1u),
                                    2u * page.Z + (child >> 1u)};
             if (next.X >= levels[next.Level].PagesX || next.Z >= levels[next.Level].PagesZ ||
-                GeometryPageLevel(distance(next, true), terrain.Level0TexelX, view) >= page.Level)
+                GeometryPageLevel(distance(next, true), terrain.Level0TexelX(), view) >= page.Level)
                 continue;
             keys.insert(Key(next));
             frontier.push_back(next);
@@ -212,15 +218,16 @@ TEST(PageLevelRule, TheWedgeRefinesInTheViewAndAtTheFootOnly)
     const PageRequestCamera camera{{30000.0f, 289.0f, 7500.0f}, {1.0f, 0.0f, 0.0f}, 0.8f, true};
     const auto wedge = SurfaceRequests(PageRequestArea::Wedge, camera);
     const auto disc = SurfaceRequests(PageRequestArea::Disc, camera);
-    const float32 page = static_cast<float32>(PageStreaming::kPageOwnedSamples) * terrain.Level0TexelX;
+    const float32 page = static_cast<float32>(PageStreaming::kPageOwnedSamples) * terrain.Level0TexelX();
+    const Mathematics::Vector3 eye = camera.Position - Mathematics::WorldPosition{};
     uint32 behind = 0;
     for (const auto& key : disc)
     {
         const auto [level, x, z] = key;
         if (level != 0u)
             continue;
-        const float32 centerX = terrain.OriginX + (static_cast<float32>(x) + 0.5f) * page - camera.Position.x;
-        const float32 centerZ = terrain.OriginZ + (static_cast<float32>(z) + 0.5f) * page - camera.Position.z;
+        const float32 centerX = terrain.Corner.Float32X() + (static_cast<float32>(x) + 0.5f) * page - eye.x;
+        const float32 centerZ = terrain.Corner.Float32Z() + (static_cast<float32>(z) + 0.5f) * page - eye.z;
         if (centerX + 0.5f * page < -kPageWedgeFootPages * page)
         {
             ++behind;
@@ -315,7 +322,7 @@ TEST(PageLevelRule, PinnedLevelsAreTheCoarsestWithinAQuarterOfTheSlotsAndNeverFi
     // The 60 x 15 km terrain at 0.25 m: levels 11 to 6 hold 1, 2, 4, 16, 60 and 240 pages; level 6 is
     // the first 16 m texel.
     const PageRequestTerrain terrain = UserTerrain();
-    const float32 texel = std::max(terrain.Level0TexelX, terrain.Level0TexelZ);
+    const float32 texel = std::max(terrain.Level0TexelX(), terrain.Level0TexelZ());
     const std::vector<PageStreaming::PageStoreLevel> levels = PageStreaming::BuildPageStoreLevels(240000, 60000);
     const auto pinnedPages = [&levels](uint32 first) {
         uint32 pages = 0;
@@ -406,7 +413,7 @@ TEST(PageLevelRule, ASmallPyramidIsPinnedWholeWithinAQuarterOfTheCache)
                           Case{2001, 0.5f, 512, false}, Case{2001, 0.5f, 2048, true}, Case{4001, 0.25f, 2048, false}})
     {
         terrain.SamplesX = terrain.SamplesZ = c.Samples;
-        terrain.Level0TexelX = terrain.Level0TexelZ = c.Texel;
+        terrain.LatticeSizeX = terrain.LatticeSizeZ = c.Texel * static_cast<float32>(c.Samples - 1u);
         terrain.CacheSlots = c.Slots;
         PageRequester requester;
         requester.Configure(terrain, PageRequestArea::Disc);
@@ -501,6 +508,66 @@ TEST(PageLevelRule, AParkedCameraBuildsItsRequestOnce)
     EXPECT_TRUE(requester.Build(std::span(&turned, 1), coarser, again));
     requester.Configure(terrain, PageRequestArea::Wedge);
     EXPECT_TRUE(requester.Build(std::span(&turned, 1), coarser, again));
+}
+
+// A move smaller than one 32-bit step of the center keeps the 32-bit corner and moves the exact corner. It is
+// a new placement, so the stored shape that the paged height query reads takes the new exact corner.
+TEST(PageLevelRule, AMoveThatKeepsThe32BitCornerIsANewPagePlacement)
+{
+    PageRequestTerrain placed = UserTerrain();
+    placed.Corner = TerrainCorner(Mathematics::WorldPosition{522.3, 0.0, 0.0}, 1024.0f, 1024.0f);
+    PageRequestTerrain moved = placed;
+    moved.Corner = TerrainCorner(Mathematics::WorldPosition{522.3 + 1.0e-5, 0.0, 0.0}, 1024.0f, 1024.0f);
+    ASSERT_EQ(moved.Corner.Float32X(), placed.Corner.Float32X()) << "the move is not smaller than a 32-bit step";
+    EXPECT_TRUE(SamePagePlacement(placed, placed));
+    EXPECT_FALSE(SamePagePlacement(placed, moved)) << "the placement kept the old exact corner";
+}
+
+namespace
+{
+
+// The disc's wants of the user's terrain with its corner at (corner, corner), a 32-bit value, for an
+// eye (30,000.012, 289, 7,500.012) m from the corner. 300 km out the eye rounded to 32 bits is 12 mm off
+// on X and on Z.
+std::vector<PageStreaming::PageWant> DiscWantsFromCorner(float64 corner)
+{
+    PageRequestTerrain terrain = UserTerrain();
+    terrain.Corner = TerrainCorner(Mathematics::WorldPosition{corner + 0.5 * terrain.LatticeSizeX, 0.0,
+                                                              corner + 0.5 * terrain.LatticeSizeZ},
+                                   terrain.LatticeSizeX, terrain.LatticeSizeZ);
+    PageRequester requester;
+    requester.Configure(terrain, PageRequestArea::Disc);
+    const PageRequestCamera eye{Mathematics::WorldPosition{corner + 30000.012, 289.0, corner + 7500.012}, {}, 0.0f,
+                                false};
+    std::vector<PageStreaming::PageWant> wants;
+    requester.Build(std::span(&eye, 1), NoteView(), wants);
+    return wants;
+}
+
+// The distance within which a want's 32-bit distance resolves a millimeter.
+constexpr float32 kMillimeterDistanceReach = 2000.0f;
+
+} // namespace
+
+// 300 km out the requester measures each page from the exact eye: it wants the pages, and gives them
+// the distances, that the same layout gets at the origin.
+TEST(PageLevelRule, TheDiscWants300KilometersOutThePagesAndDistancesItWantsAtTheOrigin)
+{
+    const std::vector<PageStreaming::PageWant> origin = DiscWantsFromCorner(0.0);
+    const std::vector<PageStreaming::PageWant> far = DiscWantsFromCorner(299008.0);
+    ASSERT_EQ(far.size(), origin.size());
+    uint32 offTheEye = 0;
+    for (std::size_t want = 0; want < origin.size(); ++want)
+    {
+        const PageAddress& address = origin[want].Address;
+        ASSERT_EQ(far[want].Address, address) << "want " << want;
+        if (origin[want].Distance > kMillimeterDistanceReach)
+            continue;
+        offTheEye += origin[want].Distance > 0.0f ? 1u : 0u;
+        EXPECT_NEAR(far[want].Distance, origin[want].Distance, 1.0e-3f)
+            << "level " << uint32(address.Level) << " page " << address.X << ", " << address.Z;
+    }
+    EXPECT_GT(offTheEye, 0u) << "no near page lies off the eye: the test proves nothing";
 }
 
 // ---- The page cache and the paged resolve -------------------------------------------------------
@@ -659,11 +726,31 @@ TEST(PageCacheResidency, PagesArriveParentFirstAndAFullCacheDegradesByLevel)
             EXPECT_NE(field.Cache.SlotOf(PagedField::Page(page)), PageStreaming::kNoResidentSlot) << "a coarse page left out";
         }
     EXPECT_GT(field.Cache.DeferredThisFrame(), 0u);
+
+    // The pages past the five slots go without: those under a resident parent for a slot, the others for the parent.
+    const PageStreaming::PagePoolCounts& counts = field.Cache.Counts();
+    const uint32 noFreeSlot = counts.WentWithoutThisFrame(PageStreaming::PageWentWithout::NoFreeSlot);
+    const uint32 parentNotPlaced = counts.WentWithoutThisFrame(PageStreaming::PageWentWithout::ParentNotPlaced);
+    EXPECT_EQ(counts.Wanted, all.size());
+    EXPECT_EQ(counts.Held, 5u);
+    EXPECT_EQ(noFreeSlot + parentNotPlaced, all.size() - 5u);
+    EXPECT_EQ(noFreeSlot, 12u);
+    EXPECT_EQ(parentNotPlaced, 12u);
+    EXPECT_EQ(counts.WentWithoutThisFrame(PageStreaming::PageWentWithout::UploadBudget), 0u);
+
+    // Without the finest level, each level-1 page past the slots waits for a slot: its parent is resident.
+    std::vector<PageAddress> coarse;
+    for (const PageAddress& page : all)
+        if (page.Level >= 1)
+            coarse.push_back(page);
+    field.Step(coarse);
+    EXPECT_EQ(counts.WentWithoutThisFrame(PageStreaming::PageWentWithout::NoFreeSlot), coarse.size() - 5u);
+    EXPECT_EQ(counts.WentWithoutThisFrame(PageStreaming::PageWentWithout::ParentNotPlaced), 0u);
 }
 
-// ---- Review fold (PR #3072): parent first on release, hysteresis, pressure, page corners ---------------
+// ---- Parent first on release, hold, pressure, page corners ---------------
 
-TEST(PageCacheResidency, AParentIsNeverReleasedUnderAResidentChildPastTheHysteresis)
+TEST(PageCacheResidency, AParentIsNeverReleasedUnderAResidentChildPastTheHold)
 {
     PagedField field(64);
     const std::vector<PageAddress> all = field.AllPages();
@@ -673,8 +760,8 @@ TEST(PageCacheResidency, AParentIsNeverReleasedUnderAResidentChildPastTheHystere
     for (const PageAddress& page : all)
         if (!(page.Level == 1 && page.X == 0 && page.Z == 0))
             withoutParent.push_back(page);
-    // Past the release hysteresis, so only the resident-child rule keeps the parent.
-    for (int frame = 0; frame < 2 * int(PageStreaming::kPageReleaseHysteresisFrames); ++frame)
+    // Past the release hold, so only the resident-child rule keeps the parent.
+    for (int frame = 0; frame < 2 * int(kHoldFramesAt60); ++frame)
         field.Step(withoutParent);
     const bool childResident = field.Cache.SlotOf(PagedField::Page(PageAddress{0, 0, 0, 0})) != PageStreaming::kNoResidentSlot;
     const bool parentResident = field.Cache.SlotOf(PagedField::Page(PageAddress{0, 1, 0, 0})) != PageStreaming::kNoResidentSlot;
@@ -724,12 +811,145 @@ TEST(PageCacheResidency, AFullCacheGivesANearerWantedPageASlotOverAFartherOne)
         << "the farthest settled page is the one that gives its slot up";
 }
 
+namespace
+{
+
+PageStreaming::PageWant TopPageWant(uint32 pageX, float32 distance)
+{
+    constexpr uint8 kTopLevel = 3u;
+    return PageStreaming::PageWant{PageAddress{0u, kTopLevel, pageX, 0u}, distance, false, 0u, true};
+}
+
+} // namespace
+
+TEST(PageCacheResidency, AFullCacheEvictsOnlyOnePageForOneNearerPageWhileQuarantined)
+{
+    constexpr uint32 kSlots = 3u;
+    constexpr float32 kFrameDeltaSeconds = 1.0f / 60.0f;
+    constexpr uint32 kMaxAssigns = 64u;
+    for (const uint32 framesInFlight : {2u, 3u})
+    {
+        SCOPED_TRACE("framesInFlight=" + std::to_string(framesInFlight));
+        PageStreaming::PageCache cache;
+        cache.Configure(kSlots, framesInFlight, 0.0f);
+        std::vector<PageStreaming::PageWant> wants = {
+            TopPageWant(0u, 1.0f), TopPageWant(1u, 2.0f), TopPageWant(2u, 3.0f)};
+        uint64 frame = 0u;
+        for (uint32 step = 0u; step < 3u; ++step)
+            cache.Update(++frame, kFrameDeltaSeconds, wants, kMaxAssigns);
+        ASSERT_EQ(cache.ResidentCount(), kSlots);
+
+        const uint64 placedBefore = cache.Counts().PlacedTotal;
+        const uint64 releasedBefore = cache.Counts().ReleasedTotal;
+        wants.push_back(TopPageWant(3u, 0.5f));
+        for (uint32 step = 0u; step < 8u; ++step)
+        {
+            cache.Update(++frame, kFrameDeltaSeconds, wants, kMaxAssigns);
+            EXPECT_NE(cache.SlotOf(wants[0].Page()), PageStreaming::kNoResidentSlot)
+                << "the 1 m page lost its slot on step " << step;
+            EXPECT_NE(cache.SlotOf(wants[1].Page()), PageStreaming::kNoResidentSlot)
+                << "the 2 m page lost its slot on step " << step;
+        }
+        EXPECT_EQ(cache.Counts().ReleasedTotal - releasedBefore, 1u);
+        EXPECT_EQ(cache.Counts().PlacedTotal - placedBefore, 1u);
+        EXPECT_NE(cache.SlotOf(wants[3].Page()), PageStreaming::kNoResidentSlot);
+        EXPECT_EQ(cache.SlotOf(wants[2].Page()), PageStreaming::kNoResidentSlot);
+    }
+}
+
+TEST(PageCacheResidency, AFullCacheEvictsOnlyAsManyPagesAsNearerWantsUnderUploadBudget)
+{
+    constexpr uint32 kSlots = 3u;
+    constexpr float32 kFrameDeltaSeconds = 1.0f / 60.0f;
+    constexpr uint32 kMaxAssigns = 64u;
+    for (const uint32 framesInFlight : {2u, 3u})
+    {
+        for (const uint32 maxAssigns : {1u, 2u})
+        {
+            SCOPED_TRACE("framesInFlight=" + std::to_string(framesInFlight) +
+                         ", maxAssigns=" + std::to_string(maxAssigns));
+            PageStreaming::PageCache cache;
+            cache.Configure(kSlots, framesInFlight, 0.0f);
+            std::vector<PageStreaming::PageWant> wants = {
+                TopPageWant(0u, 1.0f), TopPageWant(1u, 2.0f), TopPageWant(2u, 3.0f)};
+            uint64 frame = 0u;
+            for (uint32 step = 0u; step < 4u; ++step)
+                cache.Update(++frame, kFrameDeltaSeconds, wants, kMaxAssigns);
+            ASSERT_EQ(cache.ResidentCount(), kSlots);
+
+            const uint64 placedBefore = cache.Counts().PlacedTotal;
+            const uint64 releasedBefore = cache.Counts().ReleasedTotal;
+            wants.push_back(TopPageWant(3u, 0.4f));
+            wants.push_back(TopPageWant(4u, 0.5f));
+            for (uint32 step = 0u; step < 10u; ++step)
+            {
+                cache.Update(++frame, kFrameDeltaSeconds, wants, maxAssigns);
+                EXPECT_NE(cache.SlotOf(wants[0].Page()), PageStreaming::kNoResidentSlot)
+                    << "the 1 m page lost its slot on step " << step;
+                // Under a 1-assign budget, the second want still evicts on step 1 while the first slot waits.
+                if (maxAssigns == 1u && step == 1u)
+                    EXPECT_EQ(cache.SlotOf(wants[1].Page()), PageStreaming::kNoResidentSlot)
+                        << "the second want stalled behind the first want's quarantined slot";
+            }
+            EXPECT_EQ(cache.Counts().ReleasedTotal - releasedBefore, 2u);
+            EXPECT_EQ(cache.Counts().PlacedTotal - placedBefore, 2u);
+            EXPECT_NE(cache.SlotOf(wants[3].Page()), PageStreaming::kNoResidentSlot);
+            EXPECT_NE(cache.SlotOf(wants[4].Page()), PageStreaming::kNoResidentSlot);
+            EXPECT_EQ(cache.SlotOf(wants[1].Page()), PageStreaming::kNoResidentSlot);
+            EXPECT_EQ(cache.SlotOf(wants[2].Page()), PageStreaming::kNoResidentSlot);
+        }
+    }
+}
+
+TEST(PageCacheResidency, AStaleReleaseInQuarantineCoversANearerPageWithoutExtraEviction)
+{
+    constexpr uint32 kSlots = 3u;
+    constexpr uint32 kFramesInFlight = 2u;
+    constexpr uint32 kMaxAssigns = 64u;
+    constexpr float32 kHoldStepSeconds = 0.25f;
+    PageStreaming::PageCache cache;
+    cache.Configure(kSlots, kFramesInFlight, 0.0f);
+
+    const PageStreaming::PageWant pageNear = TopPageWant(0u, 1.0f);
+    const PageStreaming::PageWant pageMid = TopPageWant(1u, 2.0f);
+    const PageStreaming::PageWant pageStale = TopPageWant(2u, 3.0f);
+    const PageStreaming::PageWant pageIncoming = TopPageWant(3u, 0.5f);
+
+    uint64 frame = 0u;
+    const std::vector<PageStreaming::PageWant> initialWants = {pageNear, pageMid, pageStale};
+    cache.Update(++frame, kHoldStepSeconds, initialWants, kMaxAssigns);
+    ASSERT_EQ(cache.ResidentCount(), kSlots);
+
+    // Drop pageStale and advance to the edge of kPageReleaseHold (0.5 s) while it is still held.
+    const std::vector<PageStreaming::PageWant> heldWants = {pageNear, pageMid};
+    cache.Update(++frame, kHoldStepSeconds, heldWants, kMaxAssigns);
+    cache.Update(++frame, kHoldStepSeconds, heldWants, kMaxAssigns);
+    ASSERT_NE(cache.SlotOf(pageStale.Page()), PageStreaming::kNoResidentSlot);
+
+    const uint64 placedBefore = cache.Counts().PlacedTotal;
+    const uint64 releasedBefore = cache.Counts().ReleasedTotal;
+    // The next step releases pageStale into quarantine; pageIncoming waits for that slot.
+    const std::vector<PageStreaming::PageWant> nextWants = {pageIncoming, pageNear, pageMid};
+    for (uint32 step = 0u; step < 6u; ++step)
+    {
+        cache.Update(++frame, kHoldStepSeconds, nextWants, kMaxAssigns);
+        EXPECT_NE(cache.SlotOf(pageNear.Page()), PageStreaming::kNoResidentSlot)
+            << "the 1 m page lost its slot on step " << step;
+        EXPECT_NE(cache.SlotOf(pageMid.Page()), PageStreaming::kNoResidentSlot)
+            << "the 2 m page lost its slot on step " << step;
+    }
+    EXPECT_EQ(cache.Counts().ReleasedTotal - releasedBefore, 1u);
+    EXPECT_EQ(cache.Counts().PlacedTotal - placedBefore, 1u);
+    EXPECT_NE(cache.SlotOf(pageIncoming.Page()), PageStreaming::kNoResidentSlot);
+    EXPECT_EQ(cache.SlotOf(pageStale.Page()), PageStreaming::kNoResidentSlot);
+}
+
 TEST(PageCacheResidency, ACameraHoveringAtARingBoundaryDoesNotChurnTheCache)
 {
     const PageRequestTerrain terrain = UserTerrain();
     const PageLevelView view = NoteView();
     // Directly above the field's top at the height where level-0 pages stop being wanted.
-    const float32 boundary = 2.0f * view.FocalPixels * terrain.Level0TexelX / view.TargetPixels;
+    const float32 boundary = 2.0f * view.FocalPixels * terrain.Level0TexelX() / view.TargetPixels;
     const uint32 top = static_cast<uint32>(PageStreaming::BuildPageStoreLevels(240000, 60000).size()) - 1u;
     PageStreaming::PageCache cache;
     cache.Configure(4096, 2, 0.4f);
@@ -756,8 +976,8 @@ TEST(PageCacheResidency, ACameraHoveringAtARingBoundaryDoesNotChurnTheCache)
     }
     EXPECT_EQ(releases, 0u) << "assigns " << assigns << " over 20 frames of a 10 cm bob at " << boundary << " m";
 
-    // Leaving for good, the pages do go once the hysteresis has run out.
-    for (int i = 0; i < 2 * int(PageStreaming::kPageReleaseHysteresisFrames); ++i)
+    // Leaving for good, the pages do go once the hold has run out.
+    for (int i = 0; i < 2 * int(kHoldFramesAt60); ++i)
         step(4.0f * boundary);
     EXPECT_EQ(cache.SlotOf(PageStreaming::CachedPage{0u, PageAddress{0, 0, 30000u * 4u / 128u, 7500u * 4u / 128u}}),
               PageStreaming::kNoResidentSlot);
@@ -870,6 +1090,40 @@ uint32 Entry(const PageTable& table, const PageAddress& page)
 }
 
 } // namespace PageResolveGlsl
+
+// Each shipped GLSL constant, compiled above as C++, must equal its C++ definition (PageTableEntry.h,
+// PageTable.h, PageStoreFormat.h), and CBTLayout.h's level bound must equal PageStoreFormat.h's; else
+// this file does not compile.
+static_assert(PageResolveGlsl::CBT_PAGE_NO_PAGE == PageStreaming::kNoPage);
+static_assert(PageResolveGlsl::CBT_PAGE_SLOT_MASK == PageStreaming::kPageSlotMask);
+static_assert(PageResolveGlsl::CBT_PAGE_NO_BLOCK == kNoPageBlock);
+static_assert(PageResolveGlsl::CBT_PAGE_TIER_WORDS == kPageTableTierWords);
+static_assert(PageResolveGlsl::CBT_PAGE_OWNED == PageStreaming::kPageOwnedSamples);
+static_assert((1u << PageResolveGlsl::CBT_PAGE_OWNED_SHIFT) == PageStreaming::kPageOwnedSamples);
+static_assert(PageResolveGlsl::CBT_PAGE_APRON == PageStreaming::kPageApronSamples);
+static_assert(PageResolveGlsl::CBT_PAGE_STRIDE == PageStreaming::kPageStrideSamples);
+static_assert(PageResolveGlsl::CBT_PAGE_BLOCK_APRON == PageStreaming::kPageBlockTexels);
+static_assert(PageResolveGlsl::CBT_PAGE_BLOCK_STRIDE ==
+              PageStreaming::kPageOwnedSamples + 2u * PageStreaming::kPageBlockTexels);
+static_assert(CBTTerrain::kCBTPageMaxLevels == PageStreaming::kPageStoreMaxLevels);
+
+TEST(PagedHeightResolve, TheGlslReadsTheSlotOfAnEntryAtEachFieldsExtremes)
+{
+    // cbt_page.glsl reads an entry this way: kNoPage first, then the slot bits.
+    struct EntryFields
+    {
+        uint32 Slot;
+        uint32 Level;
+    };
+    constexpr std::array<EntryFields, 5> kEntries{
+        {{0u, 0u}, {0x00FFFFFFu, 0u}, {0u, 254u}, {0x00FFFFFFu, 254u}, {0x00ABCDEFu, 7u}}};
+    for (const EntryFields& entry : kEntries)
+    {
+        const uint32 packed = PageStreaming::PackPageEntry(entry.Slot, entry.Level);
+        EXPECT_NE(packed, PageResolveGlsl::CBT_PAGE_NO_PAGE) << "slot " << entry.Slot << ", level " << entry.Level;
+        EXPECT_EQ(packed & PageResolveGlsl::CBT_PAGE_SLOT_MASK, entry.Slot);
+    }
+}
 
 TEST(PagedHeightResolve, TheGlslResolveIsTheMirrorBitForBit)
 {
@@ -1039,6 +1293,147 @@ TEST(PagedSurfaceResolve, TheLocateWeighsThePagesTheHeightResolveReads)
                             mirror.Sample(u, v, level), kLocateTolerance)
                     << "uv " << u << "," << v << " level " << level;
             }
+}
+
+namespace
+{
+
+// Makes the pages under `points` resident and settled at every level of `field`.
+void SettlePagesUnder(PagedField& field, std::span<const PagePoint> points)
+{
+    std::vector<PageAddress> wanted;
+    for (const PagePoint& point : points)
+        for (uint32 level = 0; level < field.Table.Levels().size(); ++level)
+        {
+            const PageTexel texel = LocatePageTexel(field.Table.Levels(), level, point);
+            const PageAddress page{0, static_cast<uint8>(level), texel.PageX, texel.PageZ};
+            if (std::find(wanted.begin(), wanted.end(), page) == wanted.end())
+                wanted.push_back(page);
+        }
+    for (int frame = 0; frame < 40; ++frame)
+        field.Step(wanted, 1.0f);
+}
+
+// At every level of `field`: the CPU locate of `point` (LocatePageTexel) gives the page, the slot texel and
+// the sample that the shipped locate (CBT_PageIndex, CBT_PageLocate, CBT_PageOwnedAt, CBT_PageSlotTexelX/Z)
+// and the shipped slot sample (CBT_PageSampleSlot) give, bit for bit.
+void ExpectTheCpuLocateIsTheShaders(const PagedField& field, const PagePoint& point, const char* what)
+{
+    using namespace PageResolveGlsl;
+    s_Bound = Bound{&field.Table, field.Texels.data(), field.Geometry.CacheDim};
+    CBTPageField shape{};
+    shape.Level0SamplesX = field.Table.Levels().front().SamplesX;
+    shape.Level0SamplesZ = field.Table.Levels().front().SamplesZ;
+    shape.LevelCount = uint32(field.Table.Levels().size());
+    shape.SlotsPerRow = field.Geometry.SlotsPerRow;
+    shape.FloorLevel = field.Table.FloorLevel();
+    shape.TierCount = field.Table.TierCount();
+    shape.DirectoryOffset = field.Table.DirectoryOffset();
+    const CBTPagePoint shaderPoint{0u, point.TexelX, point.TexelZ, point.FractionX, point.FractionZ};
+    const uint32 dim = field.Geometry.CacheDim;
+    for (uint32 level = 0; level < shape.LevelCount; ++level)
+    {
+        const PageTexel texel = LocatePageTexel(field.Table.Levels(), level, point);
+        const CBTPageLevel levelShape = CBT_PageLevelShape(level);
+        ASSERT_EQ(texel.PageX, CBT_PageIndex(point.TexelX, level, levelShape.PagesX)) << what << " level " << level;
+        ASSERT_EQ(texel.PageZ, CBT_PageIndex(point.TexelZ, level, levelShape.PagesZ)) << what << " level " << level;
+        const uint32 entry = field.Table.Entry(PageAddress{0, static_cast<uint8>(level), texel.PageX, texel.PageZ});
+        ASSERT_NE(entry, PageStreaming::kNoPage) << what << ": the page under the point is not resident, level " << level;
+        const uint32 slot = PageStreaming::PageEntrySlot(entry);
+        const CBTPageLocation location = CBT_PageLocate(shaderPoint, float32(level), shape);
+        ASSERT_EQ(location.Count, 1u) << what << " level " << level;
+        ASSERT_EQ(location.Level0, level) << what;
+        ASSERT_EQ(location.Slot0, slot) << what << " level " << level;
+
+        const float32 cpuX = float32(field.Geometry.TexelX(slot, 0)) + texel.StrideX;
+        const float32 cpuZ = float32(field.Geometry.TexelZ(slot, 0)) + texel.StrideZ;
+        const CBTPageOwned owned = CBT_PageOwnedAt(shaderPoint, level);
+        ASSERT_EQ(std::bit_cast<uint32>(cpuX),
+                  std::bit_cast<uint32>(CBT_PageSlotTexelX(owned, slot, CBT_PAGE_STRIDE, CBT_PAGE_APRON, shape)))
+            << what << " level " << level << ": slot texel X " << cpuX;
+        ASSERT_EQ(std::bit_cast<uint32>(cpuZ),
+                  std::bit_cast<uint32>(CBT_PageSlotTexelZ(owned, slot, CBT_PAGE_STRIDE, CBT_PAGE_APRON, shape)))
+            << what << " level " << level << ": slot texel Z " << cpuZ;
+        ASSERT_EQ(std::bit_cast<uint32>(SampleGridBilinearTexel(field.Texels.data(), dim, dim, cpuX, cpuZ)),
+                  std::bit_cast<uint32>(CBT_PageSampleSlot(shaderPoint, level, slot, shape)))
+            << what << " level " << level;
+    }
+}
+
+// The lattice coordinates of the cases on an axis of `samples`: the far edge (on the last page of every
+// level), inside the last page, both sides of a level-0 page edge, and texels above 2^19, where the 32-bit
+// sum of a texel and a fraction rounds.
+std::vector<float64> LargeCoordinateCases(uint32 samples)
+{
+    const float64 last = float64(samples - 1u);
+    return {last, last - 1.0000001, 127999.74, 128000.26, 524289.7431, last - 3.123456};
+}
+
+} // namespace
+
+TEST(PagedHeightResolve, TheCpuLocateIsTheShadersBitForBitAtLargeLatticeCoordinates)
+{
+    // 2^20 + 1 samples, 600,001 samples, and 533,921 samples over 536,482 m. Each point comes from a world
+    // offset as the height query makes it: the offset times (samples - 1) / size, in double.
+    struct Lattice
+    {
+        uint32 Samples;
+        float64 Size;
+    };
+    for (const Lattice& lattice : {Lattice{(1u << 20) + 1u, 1048576.0}, Lattice{600001u, 600000.0},
+                                   Lattice{533921u, 536482.0}})
+        for (const bool alongX : {true, false})
+        {
+            const float64 texelsPerMeter = float64(lattice.Samples - 1u) / lattice.Size;
+            std::vector<PagePoint> points;
+            for (const float64 texelCoordinate : LargeCoordinateCases(lattice.Samples))
+            {
+                const float64 coordinate = (texelCoordinate / texelsPerMeter) * texelsPerMeter;
+                points.push_back(alongX ? PagePointAtCoordinate(coordinate, 0.5, lattice.Samples, 2u)
+                                        : PagePointAtCoordinate(0.5, coordinate, 2u, lattice.Samples));
+            }
+            // A thin field: the lattice along one axis and 2 samples along the other.
+            PagedField field(128, 0.4f, alongX ? lattice.Samples : 2u, alongX ? 2u : lattice.Samples);
+            SettlePagesUnder(field, points);
+            ASSERT_GE(field.Table.Levels().size(), 13u) << "the test needs pages of 2^19 texels and more";
+            for (const PagePoint& point : points)
+                ExpectTheCpuLocateIsTheShaders(field, point, alongX ? "along X" : "along Z");
+        }
+}
+
+TEST(PagedHeightResolve, TheSplitCarriesAFractionThatRoundsToOneAndKeepsItsTexelSigned)
+{
+    // The far edge of 335,523.0625 m with 361,414 samples, as the height query computes it.
+    constexpr float64 kSize = 335523.0625;
+    constexpr uint32 kSamples = 361414u;
+    const float64 farEdge = kSize * (float64(kSamples - 1u) / kSize);
+    ASSERT_LT(farEdge, 361413.0) << "the premise: the coordinate lies just below the last sample";
+    ASSERT_EQ(static_cast<float32>(farEdge - std::floor(farEdge)), 1.0f) << "the premise: its 32-bit fraction is 1";
+    const LatticeSplit edge = SplitLatticeCoordinate(farEdge);
+    EXPECT_EQ(edge.Texel, 361413);
+    EXPECT_EQ(edge.Fraction, 0.0f);
+
+    // A planet anchor below its face keeps its signed texel, and carries the same way.
+    const LatticeSplit below = SplitLatticeCoordinate(-241.743609);
+    EXPECT_EQ(below.Texel, -242);
+    EXPECT_NEAR(below.Fraction, 0.256391f, 1e-6f);
+    const LatticeSplit carried = SplitLatticeCoordinate(-237.00000000001);
+    EXPECT_EQ(carried.Texel, -237);
+    EXPECT_EQ(carried.Fraction, 0.0f);
+}
+
+TEST(PagedHeightResolve, AQueryPointAtOrPastTheLastSampleIsTheLastSampleWithFractionZero)
+{
+    const PagePoint past = PagePointAtCoordinate(600000.25, 1.0000000001, 600001u, 2u);
+    EXPECT_EQ(past.TexelX, 600000u);
+    EXPECT_EQ(past.FractionX, 0.0f);
+    EXPECT_EQ(past.TexelZ, 1u);
+    EXPECT_EQ(past.FractionZ, 0.0f);
+    const PagePoint inside = PagePointAtCoordinate(599999.5, 0.25, 600001u, 2u);
+    EXPECT_EQ(inside.TexelX, 599999u);
+    EXPECT_EQ(inside.FractionX, 0.5f);
+    EXPECT_EQ(inside.TexelZ, 0u);
+    EXPECT_EQ(inside.FractionZ, 0.25f);
 }
 
 TEST(PagedHeightResolve, AWalkThatFindsNoResidentPageUpToTheTopCountsOneUnresolvedSample)
@@ -1504,11 +1899,12 @@ bool ModelPageInWedge(const PageRequestTerrain& terrain, uint32 level, uint32 x,
                       const PageRequestCamera& camera)
 {
     constexpr uint32 kEdgeSamples = 32;
-    const float32 span = float32(PageStreaming::kPageOwnedSamples << level) * terrain.Level0TexelX;
-    const float32 minX = terrain.OriginX + float32(x) * span;
-    const float32 minZ = terrain.OriginZ + float32(z) * span;
-    const float32 dx = std::max({minX - camera.Position.x, 0.0f, camera.Position.x - minX - span});
-    const float32 dz = std::max({minZ - camera.Position.z, 0.0f, camera.Position.z - minZ - span});
+    const float32 span = float32(PageStreaming::kPageOwnedSamples << level) * terrain.Level0TexelX();
+    const float32 minX = terrain.Corner.Float32X() + float32(x) * span;
+    const float32 minZ = terrain.Corner.Float32Z() + float32(z) * span;
+    const Mathematics::Vector3 eye = camera.Position - Mathematics::WorldPosition{};
+    const float32 dx = std::max({minX - eye.x, 0.0f, eye.x - minX - span});
+    const float32 dz = std::max({minZ - eye.z, 0.0f, eye.z - minZ - span});
     if (std::sqrt(dx * dx + dz * dz) <= kPageWedgeFootPages * span)
         return true;
     const float32 forward = std::atan2(camera.Forward.x, camera.Forward.z);
@@ -1522,7 +1918,7 @@ bool ModelPageInWedge(const PageRequestTerrain& terrain, uint32 level, uint32 x,
                                                                  {minX + span, minZ + along}}};
         for (const auto& [px, pz] : points)
         {
-            const float32 off = std::atan2(px - camera.Position.x, pz - camera.Position.z) - forward;
+            const float32 off = std::atan2(px - eye.x, pz - eye.z) - forward;
             if (std::abs(std::remainder(off, 2.0f * std::numbers::pi_v<float32>)) <= limit)
                 return true;
         }
@@ -1544,11 +1940,11 @@ std::size_t NeededPlusParents(const PageRequestTerrain& terrain, uint32 firstPin
         for (uint32 z = 0; z < levels[level].PagesZ; ++z)
             for (uint32 x = 0; x < levels[level].PagesX; ++x)
             {
-                const float32 span = float32(PageStreaming::kPageOwnedSamples << level) * terrain.Level0TexelX;
+                const float32 span = float32(PageStreaming::kPageOwnedSamples << level) * terrain.Level0TexelX();
                 const float32 dx = std::max({float32(x) * span - camera.x, 0.0f, camera.x - float32(x + 1u) * span});
                 const float32 dz = std::max({float32(z) * span - camera.z, 0.0f, camera.z - float32(z + 1u) * span});
                 const float32 dy = std::max({terrain.MinHeight - camera.y, 0.0f, camera.y - terrain.MaxHeight});
-                const float32 lambda = GeometryPageLevel(std::sqrt(dx * dx + dy * dy + dz * dz), terrain.Level0TexelX, view);
+                const float32 lambda = GeometryPageLevel(std::sqrt(dx * dx + dy * dy + dz * dz), terrain.Level0TexelX(), view);
                 const uint32 wants = std::min(uint32(std::max(0.0f, std::floor(lambda))), top);
                 const bool inArea = wedge == nullptr || ModelPageInWedge(terrain, level, x, z, *wedge);
                 if (level < firstPinned && (wants != level || !inArea))
@@ -1568,7 +1964,8 @@ TEST(PageLevelRule, TheRequestAtTheThreeDemPosesIsTheNeededPagesWithTheirParents
     // and 3 km up.
     // The relief's lowest point (236 m) is assumed. The measured viewport: f 779 px, t 9.17 px.
     PageRequestTerrain terrain;
-    terrain.Level0TexelX = terrain.Level0TexelZ = 1.0f;
+    terrain.LatticeSizeX = 8192.0f;
+    terrain.LatticeSizeZ = 2048.0f;
     terrain.SamplesX = 8193u;
     terrain.SamplesZ = 2049u;
     terrain.MinHeight = 236.0f;
@@ -1595,7 +1992,8 @@ TEST(PageLevelRule, TheSurfaceRequestAtTheDemEyePoseIsTheNeededPagesInTheWedgeWi
     // The near terrain and viewport of the three-pose test, the surface's rule (one texel a pixel) and
     // the surface field's desktop slots. The eye looks along +X (yaw 0); a 16:9 view is assumed.
     PageRequestTerrain terrain;
-    terrain.Level0TexelX = terrain.Level0TexelZ = 1.0f;
+    terrain.LatticeSizeX = 8192.0f;
+    terrain.LatticeSizeZ = 2048.0f;
     terrain.SamplesX = 8193u;
     terrain.SamplesZ = 2049u;
     terrain.MinHeight = 236.0f;
@@ -1609,7 +2007,8 @@ TEST(PageLevelRule, TheSurfaceRequestAtTheDemEyePoseIsTheNeededPagesInTheWedgeWi
     wedge.Configure(terrain, PageRequestArea::Wedge);
     std::vector<PageStreaming::PageWant> wants;
     wedge.Build(std::span(&camera, 1), view, wants);
-    const std::size_t model = NeededPlusParents(terrain, wedge.FirstPinnedLevel(), camera.Position, view, &camera);
+    const std::size_t model = NeededPlusParents(terrain, wedge.FirstPinnedLevel(),
+                                                camera.Position - Mathematics::WorldPosition{}, view, &camera);
     EXPECT_LE(std::fabs(float64(wants.size()) - float64(model)), 0.25 * float64(model))
         << "requested " << wants.size() << ", needed in the wedge with parents " << model;
 

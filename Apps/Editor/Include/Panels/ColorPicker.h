@@ -69,6 +69,10 @@ public:
     // coalesce a whole drag into a single committed edit: OnChange previews each
     // tick, OnChangeEnd commits once.
     void SetOnChangeEnd(std::function<void()> fn) { m_OnChangeEnd = std::move(fn); }
+    /** Runs in place of OnChangeEnd when a drag ends as a cancel, after the wheel has its hue and saturation
+        from the press back; the host puts back what its previews wrote. Without it, OnChange previews the
+        color from the press once. */
+    void SetOnCancel(std::function<void()> fn) { m_OnCancel = std::move(fn); }
     // Opt in to the grading-trackball paint (hollow hue annulus: transparent
     // center, thin saturated rim) instead of the default full-saturation
     // color-picker disc. The color-grade band wheels set this; the picker popup
@@ -83,8 +87,12 @@ private:
     void UpdateMarkerPosition();
     float m_Hue = 0.0f;
     float m_Saturation = 1.0f;
+    // The color from before the press; a cancelled drag puts it back.
+    float m_PressHue = 0.0f;
+    float m_PressSaturation = 1.0f;
     std::function<void(float h, float s)> m_OnChange;
     std::function<void()> m_OnChangeEnd;
+    std::function<void()> m_OnCancel;
     bool m_Dragging = false;
     bool m_GradingStyle = false;
     UIElement* m_Marker = nullptr;
@@ -210,8 +218,6 @@ private:
     void RebuildPaletteUI();
     void BindPaletteSwatchHandler(UIElement* swatch);
     uint32_t FindPaletteIndexForSwatch(const UIElement* swatch);
-    static void HsvToRgb(float h, float s, float v, float& r, float& g, float& b);
-    static void RgbToHsv(float r, float g, float b, float& h, float& s, float& v);
 
     ColorPickerMode m_Mode = ColorPickerMode::WheelTriangle; // Default to wheel mode
     ColorPickerValue m_Value;

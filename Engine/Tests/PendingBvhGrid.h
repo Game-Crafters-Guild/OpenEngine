@@ -12,6 +12,9 @@
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "Mathematics/Ray.h"
+#include "Mathematics/WorldPosition.h"
+#include "Mathematics/WorldRay.h"
 #include "MeshPicking/MeshBvh.h"
 #include "Scene/MeshBvhCache.h"
 #include "Scene/SceneRaycast.h"
@@ -33,6 +36,8 @@ using GameEngine::Mesh;
 using GameEngine::ECS::World;
 using GameEngine::Mathematics::Ray3D;
 using GameEngine::Mathematics::Vector3;
+using GameEngine::Mathematics::WorldPosition;
+using GameEngine::Mathematics::WorldRay;
 using GameEngine::Scene::MeshBvhCache;
 using GameEngine::Scene::PickOptions;
 namespace Components = GameEngine::Components;
@@ -92,13 +97,23 @@ inline double MillisecondsSince(std::chrono::steady_clock::time_point start)
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
-// Straight down onto the grid.
+inline constexpr float kRayHeight = 50.0f;
+inline const Vector3 kDown(0.0f, -1.0f, 0.0f);
+
+// A ray straight down onto the grid as a 32-bit world ray.
 inline Ray3D DownAt(float x, float z)
 {
     Ray3D ray;
-    ray.origin = Vector3(x, 50.0f, z);
-    ray.direction = Vector3(0.0f, -1.0f, 0.0f);
+    ray.origin = Vector3(x, kRayHeight, z);
+    ray.direction = kDown;
     return ray;
+}
+
+// The same ray with an exact origin, the form of the scene raycast.
+inline WorldRay WorldRayDownAt(float x, float z)
+{
+    const Ray3D ray = DownAt(x, z);
+    return WorldRay{WorldPosition::FromVector3(ray.origin), ray.direction};
 }
 
 // One grid model registered with the engine's asset manager and one entity rendering it. The

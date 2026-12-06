@@ -117,7 +117,6 @@ TEST(WebExportContent, AnAlwaysFolderShipsAndANeverChainFailsTheExport)
                   "\n"
                   "[entity id=\"e_1\"]\n"
                   "MeshRenderer.material = #rock\n");
-    WriteTextFile(projectAssets / "Data" / ".assetfolder", R"({"ship": "always"})");
     WriteTextFile(projectAssets / "Data" / "units.json", "{}");
     WriteTextFile(editorAssets / GameUIHost::kDefaultFontPath, "TTFDATA");
     WriteTextFile(editorAssets / kRuntimeHumanoidProfilePath, "{}");
@@ -132,6 +131,7 @@ TEST(WebExportContent, AnAlwaysFolderShipsAndANeverChainFailsTheExport)
     ASSERT_TRUE(assets.RegisterSource(editorSource));
     assets.WaitForStartupScan(std::string(kAssetSourceAliasEditor));
     assets.WaitForStartupScan();
+    ASSERT_TRUE(assets.GetRegistry().SetSourceFolderShipRule(kAssetSourceAliasProject, "Data", "always"));
 
     BuildSettings settings;
     settings.scenes = {"Scenes/Main.scene"};
@@ -148,7 +148,7 @@ TEST(WebExportContent, AnAlwaysFolderShipsAndANeverChainFailsTheExport)
     }
     EXPECT_EQ(staged.count("Assets/Data/units.json"), 1u) << testing::PrintToString(staged);
 
-    WriteTextFile(projectAssets / "Textures" / ".assetfolder", R"({"ship": "never"})");
+    ASSERT_TRUE(assets.GetRegistry().SetSourceFolderShipRule(kAssetSourceAliasProject, "Textures", "never"));
     EXPECT_FALSE(StageWebExportContent(assets, settings, projectAssets, scratch, warnings, error));
     EXPECT_EQ(error, "Textures/Rock.png is set to Never ship (from its folder Textures/), but a shipped asset "
                      "uses it: Scenes/Main.scene → Textures/Rock.png. Remove the reference, or change the rule.");

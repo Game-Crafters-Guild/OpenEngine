@@ -51,19 +51,19 @@ bool OceanFootprintFrustum::Intersects(float minX, float minY, float minZ, float
                                       Mathematics::Vector3(maxX, maxY, maxZ), m_Planes.data());
 }
 
-bool OceanFootprintFrustum::IntersectsPolygon(const float* xs, const float* zs, uint32 count,
+bool OceanFootprintFrustum::IntersectsPolygon(std::span<const Mathematics::Vector2> pointsXZ,
                                               float minY, float maxY,
                                               float horizontalMargin) const
 {
-    if (count == 0u)
+    if (pointsXZ.empty())
         return false;
-    float minX = xs[0], maxX = xs[0], minZ = zs[0], maxZ = zs[0];
-    for (uint32 i = 1u; i < count; ++i)
+    float minX = pointsXZ[0].x, maxX = pointsXZ[0].x, minZ = pointsXZ[0].y, maxZ = pointsXZ[0].y;
+    for (const Mathematics::Vector2& point : pointsXZ.subspan(1))
     {
-        minX = std::min(minX, xs[i]);
-        maxX = std::max(maxX, xs[i]);
-        minZ = std::min(minZ, zs[i]);
-        maxZ = std::max(maxZ, zs[i]);
+        minX = std::min(minX, point.x);
+        maxX = std::max(maxX, point.x);
+        minZ = std::min(minZ, point.y);
+        maxZ = std::max(maxZ, point.y);
     }
     return Intersects(minX - horizontalMargin, minY, minZ - horizontalMargin,
                       maxX + horizontalMargin, maxY, maxZ + horizontalMargin);

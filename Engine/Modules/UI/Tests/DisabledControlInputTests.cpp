@@ -676,3 +676,132 @@ TEST(DisabledControlInputTests, AScrollViewInsideADisabledGroupStillScrollsOnThe
     ui.OnScroll(0.0f, -1.0f);
     EXPECT_GT(scroll->GetScrollY(), 0.0f) << "a scroll view inside a disabled group did not scroll on the wheel";
 }
+
+// Style follows the same rule as input: an element inside a disabled container matches
+// :disabled, both as the rule's subject (#group) and as an ancestor in a selector
+// (#group:disabled #leaf). SetEnabled marks the container's whole subtree for a new style
+// resolve, so one update after the change restyles everything inside it.
+TEST(DisabledControlInputTests, ElementsInsideADisabledContainerMatchDisabledInTheSameUpdate)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    UiRgHarness rg(dev);
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto panel = std::make_unique<UIElement>();
+    panel->SetId("panel");
+    auto group = std::make_unique<UIElement>();
+    group->SetId("group");
+    auto leaf = std::make_unique<UIElement>();
+    leaf->SetId("leaf");
+    UIElement* panelRaw = panel.get();
+    UIElement* groupRaw = group.get();
+    UIElement* leafRaw = leaf.get();
+    auto tip = std::make_unique<UIElement>();
+    tip->SetId("tip");
+    UIElement* tipRaw = tip.get();
+    leaf->AddChild(std::move(tip));
+    group->AddChild(std::move(leaf));
+    panel->AddChild(std::move(group));
+    root->AddChild(std::move(panel));
+
+    const std::filesystem::path css =
+        std::filesystem::temp_directory_path() / "ui_disabled_container_style.css";
+    {
+        std::ofstream file(css);
+        file << "#group:enabled { opacity: 0.75; }\n"
+             << "#group:disabled { opacity: 0.25; }\n"
+             << "#leaf:enabled { opacity: 0.75; }\n"
+             << "#leaf:disabled { opacity: 0.25; }\n"
+             << "#group:disabled #leaf { opacity: 0.5; }\n"
+             << "#tip:enabled { opacity: 0.75; }\n"
+             << "#tip:disabled { opacity: 0.25; }\n";
+    }
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+    auto frame = [&]
+    {
+        ui.Update(0.0f, /*interactive=*/false);
+        DriveUiRender(ui, rg);
+    };
+    frame();
+    EXPECT_FLOAT_EQ(groupRaw->GetResolvedStyle().Visual.LocalOpacity, 0.75f);
+    EXPECT_FLOAT_EQ(leafRaw->GetResolvedStyle().Visual.LocalOpacity, 0.75f);
+    EXPECT_FLOAT_EQ(tipRaw->GetResolvedStyle().Visual.LocalOpacity, 0.75f);
+
+    panelRaw->SetEnabled(false);
+    frame();
+    EXPECT_FLOAT_EQ(groupRaw->GetResolvedStyle().Visual.LocalOpacity, 0.25f) << "#group:disabled missed a disabled parent";
+    EXPECT_FLOAT_EQ(leafRaw->GetResolvedStyle().Visual.LocalOpacity, 0.5f) << "#group:disabled #leaf missed a disabled grandparent";
+    EXPECT_FLOAT_EQ(tipRaw->GetResolvedStyle().Visual.LocalOpacity, 0.25f) << "#tip:disabled missed a disabled great-grandparent";
+
+    panelRaw->SetEnabled(true);
+    frame();
+    EXPECT_FLOAT_EQ(groupRaw->GetResolvedStyle().Visual.LocalOpacity, 0.75f);
+    EXPECT_FLOAT_EQ(leafRaw->GetResolvedStyle().Visual.LocalOpacity, 0.75f);
+    EXPECT_FLOAT_EQ(tipRaw->GetResolvedStyle().Visual.LocalOpacity, 0.75f);
+}
+
+// :disabled crosses the Mount edge: disabling an ancestor of a Mount restyles the tree mounted
+// into it, the target and its children, in the next update.
+TEST(DisabledControlInputTests, DisablingAnAncestorOfAMountRestylesTheMountedTreeInTheSameUpdate)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    UiRgHarness rg(dev);
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto panel = std::make_unique<UIElement>();
+    panel->SetId("panel");
+    UIElement* panelRaw = panel.get();
+    auto mountOwned = std::make_unique<Mount>();
+    Mount* mount = mountOwned.get();
+    panel->AddChild(std::move(mountOwned));
+    root->AddChild(std::move(panel));
+
+    const std::filesystem::path css =
+        std::filesystem::temp_directory_path() / "ui_disabled_mount_style.css";
+    {
+        std::ofstream file(css);
+        file << "#t:enabled { opacity: 0.75; }\n"
+             << "#t:disabled { opacity: 0.25; }\n"
+             << "#tc:enabled { opacity: 0.75; }\n"
+             << "#tc:disabled { opacity: 0.25; }\n";
+    }
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+    // Externally owned, like a docked panel: the Mount does not own its target.
+    auto target = std::make_unique<UIElement>();
+    target->SetId("t");
+    auto targetChild = std::make_unique<UIElement>();
+    targetChild->SetId("tc");
+    UIElement* targetChildRaw = targetChild.get();
+    target->AddChild(std::move(targetChild));
+    mount->SetTarget(target.get());
+    auto frame = [&]
+    {
+        ui.Update(0.0f, /*interactive=*/false);
+        DriveUiRender(ui, rg);
+    };
+    frame();
+    frame();
+    EXPECT_FLOAT_EQ(target->GetResolvedStyle().Visual.LocalOpacity, 0.75f);
+    EXPECT_FLOAT_EQ(targetChildRaw->GetResolvedStyle().Visual.LocalOpacity, 0.75f);
+
+    panelRaw->SetEnabled(false);
+    frame();
+    EXPECT_FLOAT_EQ(target->GetResolvedStyle().Visual.LocalOpacity, 0.25f) << "the Mount target kept its enabled style";
+    EXPECT_FLOAT_EQ(targetChildRaw->GetResolvedStyle().Visual.LocalOpacity, 0.25f) << "the target's child kept its enabled style";
+
+    panelRaw->SetEnabled(true);
+    frame();
+    EXPECT_FLOAT_EQ(target->GetResolvedStyle().Visual.LocalOpacity, 0.75f);
+    EXPECT_FLOAT_EQ(targetChildRaw->GetResolvedStyle().Visual.LocalOpacity, 0.75f);
+    mount->SetTarget(nullptr);
+}

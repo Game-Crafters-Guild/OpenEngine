@@ -1,7 +1,5 @@
-/* --prompt_text_scale: the conversation's text size over its 14 px default. Each conversation
-   font size is its 1.0 size times this; the input and the status line keep their sizes.
-   PromptPanel::ApplyTextSize sets it on the panel from the size slider's value; without it
-   every use falls back to 1. */
+/* --prompt_text_scale: the conversation's text size over 14 px. Every conversation font size, the
+   prompt's and its hint's included, is its 1.0 size times this; PromptPanel::ApplyTextSize sets it. */
 .prompt-panel-root {
 	display: flex;
 	flex-direction: column;
@@ -659,6 +657,8 @@
 	flex-shrink: 1;
 	min-width: 0;
 	gap: 0 4px;
+	/* The status selects as text (UI::TextRunSelection). */
+	cursor: text;
 }
 
 .agent-row-status-part {
@@ -710,6 +710,14 @@
 	flex-wrap: wrap;
 	gap: 6px;
 	margin: 4px 12px 4px 12px;
+}
+
+/* The files a prompt was sent with, on one line under its mark-ups, inset as the text is. */
+.agent-row-files {
+	margin: 0 12px 4px 12px;
+	font-size: calc(12px * var(--prompt_text_scale, 1));
+	color: var(--ui_color_text_secondary);
+	white-space: normal;
 }
 
 .agent-row-retried {
@@ -804,6 +812,62 @@
 	background-color: var(--ui_color_bg_plate);
 	border: 1px solid var(--ui_color_border_subtle);
 	border-radius: 8px;
+}
+
+/* A drag of files that can be dropped is over the prompt area (a PromptFileDropZone: the input
+   row or the file strip); after the row's own rule, so that it wins. */
+.prompt-files-drop-allowed {
+	border-color: var(--ui_color_accent_blue);
+}
+
+/* The + button that picks files for the prompt; the first of the prompt's controls. */
+.prompt-panel-attach-button {
+	flex-shrink: 0;
+	align-self: center;
+	margin: 0 2px 0 4px;
+}
+
+/* The file strip's scroller as a second drop zone of the prompt area: it takes the height of the
+   scroller, none while the strip is hidden. */
+.prompt-file-drop-area {
+	display: flex;
+	flex-direction: column;
+	flex-shrink: 0;
+}
+
+/* The connection's setup is not ready: the editor's warning notice (InspectorNotice) with the
+   failed step's finding and Set up..., just above the prompt. */
+.prompt-panel-setup-notice {
+	display: flex;
+	flex-direction: column;
+	flex-shrink: 0;
+	min-width: 0;
+	margin: 4px 12px 4px 12px;
+}
+
+/* The file strip's scroller, as tall as the strip's rows and hidden while the strip is empty
+   (PromptFileStrip::Bind). The strip caps it at three whole rows at every text size
+   (PromptFileStrip::CapScrollerAtWholeRows). Its top line runs over the full width, over the scroll bar too. */
+.prompt-file-scroll {
+	border-top: 1px solid var(--ui_color_border_subtle);
+}
+
+/* The files picked for the next prompt (PromptFileStrip), under the conversation and over the
+   prompt: their items in rows that wrap. */
+.prompt-file-strip {
+	display: flex;
+	flex-direction: row;
+	flex-wrap: wrap;
+	flex-shrink: 0;
+	gap: 6px;
+	padding: 6px 12px 6px 12px;
+}
+
+/* A drag that can be dropped is over the prompt area: the strip shows the input row's frame. The border and
+   the padding keep the strip's size: 1 + 5 px at the top and the bottom, 1 + 11 px at each side. */
+.prompt-file-strip-drop-allowed {
+	border: 1px solid var(--ui_color_accent_blue);
+	padding: 5px 11px 5px 11px;
 }
 
 /* The prompt field with its clear button and placeholder; it takes the row's free width. */
@@ -979,7 +1043,7 @@
 	align-items: center;
 	min-width: 0;
 	font-family: var(--ui_font_script);
-	font-size: 14px;
+	font-size: calc(14px * var(--prompt_text_scale, 1));
 	line-height: var(--script_line_height, 1.0);
 	/* Instructions: the dimmest text tier that reads as text (6.8:1 on the plate),
 	   still below the typed text. */
@@ -998,7 +1062,7 @@
 .prompt-panel-input {
 	text-align: left;
 	font-family: var(--ui_font_script);
-	font-size: 16px;
+	font-size: calc(16px * var(--prompt_text_scale, 1));
 	line-height: var(--script_line_height, 1.0);
 	padding: 10px 12px;
 	min-height: 100%;
@@ -1239,6 +1303,14 @@
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
+}
+
+/* The connection's name (AgentConnectionDropdown) keeps its start and its end: the end, "(Subscription)"
+   or "(API key)", tells two connections of one assistant apart. */
+.agent-connection-label {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis-middle;
 }
 
 .prompt-panel-input-task-header {

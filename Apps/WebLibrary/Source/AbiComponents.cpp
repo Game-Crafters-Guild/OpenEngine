@@ -24,7 +24,7 @@ namespace
 
 // The world, the entity and the component a component call names; false, with the last
 // error set, when any of them is not there.
-bool ResolveTarget(std::string_view call, uint32_t entityId, uint64_t typeId, ECS::World*& outWorld,
+bool ResolveTarget(std::string_view call, uint64_t entityId, uint64_t typeId, ECS::World*& outWorld,
                    ECS::EntityHandle& outEntity, const PageComponent*& outComponent)
 {
     outWorld = WorldForCall(call);
@@ -50,7 +50,7 @@ std::vector<uint8_t>& ComponentScratch()
 
 // The field `fieldId` of a component the entity has, with the component's current bytes in
 // ComponentScratch() (its first `outSize` bytes).
-bool ReadComponentField(std::string_view call, uint32_t entityId, uint64_t typeId, uint32_t fieldId,
+bool ReadComponentField(std::string_view call, uint64_t entityId, uint64_t typeId, uint32_t fieldId,
                         ECS::World*& outWorld, ECS::EntityHandle& outEntity, const ECS::FieldInfo*& outField,
                         std::size_t& outSize)
 {
@@ -72,7 +72,7 @@ bool ReadComponentField(std::string_view call, uint32_t entityId, uint64_t typeI
     }
     if (!read)
     {
-        SetLastError("{}: entity {} has no {}.", call, entityId, component->Name);
+        SetLastError("{}: entity {} has no {}.", call, outEntity.ToString(), component->Name);
         return false;
     }
     outField = component->Fields[fieldId];
@@ -95,7 +95,7 @@ extern "C"
 {
 
 /// Adds the component with its defaults; fails when the entity already has it.
-EMSCRIPTEN_KEEPALIVE int32_t ge_component_add(uint32_t entityId, uint64_t typeId)
+EMSCRIPTEN_KEEPALIVE int32_t ge_component_add(uint64_t entityId, uint64_t typeId)
 {
     const AbiCallScope scope("ge_component_add");
     if (scope.Refused())
@@ -109,12 +109,10 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_component_add(uint32_t entityId, uint64_t typeId
         return kFailed;
     if (world->HasComponent(entity, typeId))
     {
-        SetLastError("ge_component_add: entity {} already has a {}.", entityId, component->Name);
+        SetLastError("ge_component_add: entity {} already has a {}.", entity.ToString(), component->Name);
         return kFailed;
     }
-    // The factory reports success for a creator that adds nothing: a component the ECS has no
-    // handler for (none until its first typed use) cannot be added by type id.
-    if (!ECS::ComponentFactory::Create(*world, entity, typeId) || !world->HasComponent(entity, typeId))
+    if (!ECS::ComponentFactory::Create(*world, entity, typeId))
     {
         SetLastError("ge_component_add: {} cannot be added by its type id in this engine build.", component->Name);
         return kFailed;
@@ -123,7 +121,7 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_component_add(uint32_t entityId, uint64_t typeId
 }
 
 /// Removes the component; fails when the entity does not have it.
-EMSCRIPTEN_KEEPALIVE int32_t ge_component_remove(uint32_t entityId, uint64_t typeId)
+EMSCRIPTEN_KEEPALIVE int32_t ge_component_remove(uint64_t entityId, uint64_t typeId)
 {
     const AbiCallScope scope("ge_component_remove");
     if (scope.Refused())
@@ -137,19 +135,19 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_component_remove(uint32_t entityId, uint64_t typ
         return kFailed;
     if (!world->HasComponent(entity, typeId))
     {
-        SetLastError("ge_component_remove: entity {} has no {}.", entityId, component->Name);
+        SetLastError("ge_component_remove: entity {} has no {}.", entity.ToString(), component->Name);
         return kFailed;
     }
     if (!world->RemoveComponentByTypeIdImmediate(entity, typeId))
     {
-        SetLastError("ge_component_remove: {} could not be removed from entity {}.", component->Name, entityId);
+        SetLastError("ge_component_remove: {} could not be removed from entity {}.", component->Name, entity.ToString());
         return kFailed;
     }
     return kOk;
 }
 
 /// 1 when the entity has the component, 0 when not, kFailed on failure.
-EMSCRIPTEN_KEEPALIVE int32_t ge_component_has(uint32_t entityId, uint64_t typeId)
+EMSCRIPTEN_KEEPALIVE int32_t ge_component_has(uint64_t entityId, uint64_t typeId)
 {
     const AbiCallScope scope("ge_component_has");
     if (scope.Refused())
@@ -163,7 +161,7 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_component_has(uint32_t entityId, uint64_t typeId
 }
 
 /// Copies the field's bytes to `out`.
-EMSCRIPTEN_KEEPALIVE int32_t ge_field_get(uint32_t entityId, uint64_t typeId, uint32_t fieldId, uint8_t* out)
+EMSCRIPTEN_KEEPALIVE int32_t ge_field_get(uint64_t entityId, uint64_t typeId, uint32_t fieldId, uint8_t* out)
 {
     const AbiCallScope scope("ge_field_get");
     if (scope.Refused())
@@ -185,7 +183,7 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_field_get(uint32_t entityId, uint64_t typeId, ui
 
 /// Copies the field's bytes from `value`. A read-only field refuses, and so does a String
 /// value with no NUL in its bytes.
-EMSCRIPTEN_KEEPALIVE int32_t ge_field_set(uint32_t entityId, uint64_t typeId, uint32_t fieldId, const uint8_t* value)
+EMSCRIPTEN_KEEPALIVE int32_t ge_field_set(uint64_t entityId, uint64_t typeId, uint32_t fieldId, const uint8_t* value)
 {
     const AbiCallScope scope("ge_field_set");
     if (scope.Refused())

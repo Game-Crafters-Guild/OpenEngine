@@ -1,7 +1,7 @@
 #include "Panels/Animation/AnimationWindowPanel.h"
 #include "Mathematics/Interpolation.h"
 #include "Panels/Animation/CurveReduction.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "EditorPanelIds.h"
 #include "Panels/TimelineBarElement.h"
 #include "Panels/ColorPicker.h"
@@ -19,10 +19,11 @@
 #include "AssetCore/GUID.h"
 #include "Platform/Shell.h"
 #include "Assets/AnimationClip.h"
-#include "Assets/TimelineAsset.h"
+#include "Serialization/JsonRead.h"
 #include "Assets/ClipSetAsset.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "Scene/AssetManagerSceneResolver.h"
 #include "AssetCore/AssetTypes.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
@@ -44,6 +45,7 @@
 #include "Logger/Logger.h"
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"
 #include "UndoRedo/IEditorCommand.h"
+#include "UndoRedo/SelectionStepCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Checkbox.h"
@@ -52,6 +54,7 @@
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/IntField.h"
 #include "UI/Controls/Label.h"
+#include "UI/Controls/SearchFieldWithFilter.h"
 #include "UI/Controls/Slider.h"
 #include "UI/Controls/TextField.h"
 #include "UI/Controls/TreeView.h"
@@ -73,7 +76,6 @@
 #include <functional>
 #include <limits>
 #include <string>
-#include <unordered_set>
 
 #if defined(GE_HAVE_UFBX)
   #include <ufbx.h>
@@ -286,7 +288,7 @@ class AnimationChannelTreeProvider final : public TreeChangeTrackingProvider
 
     std::vector<AnimationTreeNode> m_Nodes;
     std::vector<TreeId> m_RootIds;
-    std::unordered_map<TreeId, size_t> m_IndexById;
+    FastHashMap<TreeId, size_t> m_IndexById;
 };
 
 class AnimationSeekCommand final : public Editor::IEditorCommand
@@ -386,7 +388,7 @@ class AnimationPanelSnapshotCommand final : public Editor::IEditorCommand
                                   AnimationWindowPanel::PanelEditSnapshot afterSnapshot,
                                   bool mergeable)
         : m_Name(std::move(name))
-        , m_Panel(panel)
+        , m_Panel(UIElement::MakeWeakRef(panel))
         , m_BeforeSnapshot(std::move(beforeSnapshot))
         , m_AfterSnapshot(std::move(afterSnapshot))
         , m_Mergeable(mergeable)
@@ -396,31 +398,26 @@ class AnimationPanelSnapshotCommand final : public Editor::IEditorCommand
     const char* GetName() const override { return m_Name.c_str(); }
     void Do() override {}
 
-    void Undo() override
-    {
-        if (m_Panel)
-            m_Panel->ApplyPanelEditSnapshot(m_BeforeSnapshot);
-    }
+    void Undo() override { TryUndo(); }
+    void Redo() override { TryRedo(); }
+    Editor::ReplayResult TryUndo() override { return Apply(m_BeforeSnapshot); }
+    Editor::ReplayResult TryRedo() override { return Apply(m_AfterSnapshot); }
 
-    void Redo() override
-    {
-        if (m_Panel)
-            m_Panel->ApplyPanelEditSnapshot(m_AfterSnapshot);
-    }
+    bool IsContinuous() const override { return m_Mergeable; }
 
     bool CanMergeWith(const Editor::IEditorCommand& other) const override
     {
         if (!m_Mergeable)
             return false;
         const auto* otherCommand = dynamic_cast<const AnimationPanelSnapshotCommand*>(&other);
-        return otherCommand && otherCommand->m_Mergeable && otherCommand->m_Panel == m_Panel &&
+        return otherCommand && otherCommand->m_Mergeable && otherCommand->m_Panel.Get() == m_Panel.Get() &&
                otherCommand->m_Name == m_Name;
     }
 
     bool MergeWith(const Editor::IEditorCommand& other) override
     {
         const auto* otherCommand = dynamic_cast<const AnimationPanelSnapshotCommand*>(&other);
-        if (!otherCommand || !m_Mergeable || !otherCommand->m_Mergeable || otherCommand->m_Panel != m_Panel ||
+        if (!otherCommand || !m_Mergeable || !otherCommand->m_Mergeable || otherCommand->m_Panel.Get() != m_Panel.Get() ||
             otherCommand->m_Name != m_Name)
         {
             return false;
@@ -431,8 +428,18 @@ class AnimationPanelSnapshotCommand final : public Editor::IEditorCommand
     }
 
   private:
+    // A closed panel takes no write, and the step is passed over.
+    Editor::ReplayResult Apply(const AnimationWindowPanel::PanelEditSnapshot& snapshot)
+    {
+        auto* panel = m_Panel.Get();
+        if (!panel)
+            return Editor::ReplayResult::PassedOver;
+        panel->ApplyPanelEditSnapshot(snapshot);
+        return Editor::ReplayResult::Written;
+    }
+
     std::string m_Name;
-    AnimationWindowPanel* m_Panel = nullptr; // not owned
+    UIElement::WeakRef<AnimationWindowPanel> m_Panel;
     AnimationWindowPanel::PanelEditSnapshot m_BeforeSnapshot;
     AnimationWindowPanel::PanelEditSnapshot m_AfterSnapshot;
     bool m_Mergeable = false;
@@ -656,7 +663,7 @@ struct SourceHierarchyNode
 struct SourceHierarchyData
 {
     std::vector<SourceHierarchyNode> Nodes;
-    std::unordered_map<int, std::string> ChannelParentKeys;
+    FastHashMap<int, std::string> ChannelParentKeys;
 };
 
 bool BuildHierarchyFromGltf(const std::filesystem::path& path,
@@ -718,7 +725,7 @@ bool BuildHierarchyFromFbx(const std::filesystem::path& path,
 
     // Walk depth-first from the root node so the resulting hierarchy
     // matches what the user sees in DCC tools.
-    std::unordered_map<std::string, std::string> nodeKeyByName;
+    FastHashMap<std::string, std::string> nodeKeyByName;
     std::function<void(const ufbx_node*, const std::string&)> visitNode =
         [&](const ufbx_node* node, const std::string& parentKey)
     {
@@ -1742,7 +1749,7 @@ bool AnimationWindowPanel::MoveTimelineTrackInTime(size_t trackIdx, float deltaS
         if (!applyMove())
             return false;
 
-        if (m_ActiveView == ActiveView::TimeComposite && m_CurrentTimelineAsset)
+        if (m_ActiveView == ActiveView::TimeComposite && !m_CurrentTimelinePath.empty())
             m_TimelineDirty = true;
         else
             m_Dirty = true;
@@ -1898,7 +1905,7 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
     {
         if (!m_CompositeModel || m_CompositeModel->tracks.empty())
         {
-            if (m_CurrentTimelineAsset)
+            if (!m_CurrentTimelinePath.empty())
                 AddSidebarButton(m_SequencerSidebar, "+ Add Track", false, showAddTrackMenu);
             else
                 AddSidebarLabel(m_TimeCompositeView, "Create a new timeline or open an existing one to get started.", "animationwindow-sequencer-empty");
@@ -2142,7 +2149,7 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
                                       });
                                   });
         }
-        if (m_CurrentTimelineAsset)
+        if (!m_CurrentTimelinePath.empty())
             AddSidebarButton(m_SequencerSidebar, "+ Add Track", false, showAddTrackMenu);
         return;
     }
@@ -2966,7 +2973,6 @@ AnimationWindowPanel::~AnimationWindowPanel()
     if (m_PanelStyleLoadHandle)
         m_PanelStyleLoadHandle->Cancel();
 
-    EditorSearchBars::UnregisterFocusTarget(m_RegisteredSearchRow);
     ModelThumbnailHandler::ClearExternalAnimationPreview();
 }
 
@@ -3098,7 +3104,7 @@ void AnimationWindowPanel::SetTangentTypeOnSelectedKeys(AnimTangentType type)
         (void)ExecuteClipEditWithUndo("Set Tangent Type", [this, targets, type]()
         {
             bool changed = false;
-            std::unordered_set<size_t> affectedChannels;
+            FastHashSet<size_t> affectedChannels;
             for (const auto& [chIdx, t] : targets)
             {
                 const auto& chs = m_CurrentClipAsset->GetChannels();
@@ -3777,7 +3783,6 @@ void AnimationWindowPanel::ResolveElementPointers()
     m_ContentArea = FindById("AnimationWindowContentArea"_sid);
     m_PropertiesPane = FindById("AnimationWindowPropertiesPane"_sid);
     m_PropertiesHeader = FindById("AnimationWindowPropertiesHeader"_sid);
-    m_PropertiesSearchField = FindById<TextField>("AnimationWindowPropertiesSearch"_sid);
     m_FilterAnimatedButton = dynamic_cast<Button*>(FindById("AnimationWindowFilterAnimated"_sid));
     m_FilterHierarchyButton = dynamic_cast<Button*>(FindById("AnimationWindowFilterHierarchy"_sid));
     m_FilterChannelsOnlyButton = dynamic_cast<Button*>(FindById("AnimationWindowFilterChannelsOnly"_sid));
@@ -3983,7 +3988,7 @@ void AnimationWindowPanel::ConfigureElements()
             m_SelectedTreeId = id;
 
             // Collect channels for the entire multi-selection, not just the last clicked item.
-            std::unordered_set<int> allChannels;
+            FastHashSet<int> allChannels;
             if (m_PropertiesTreeSelection)
             {
                 for (UI::Interaction::ItemId selId : m_PropertiesTreeSelection->GetSelection())
@@ -4522,7 +4527,7 @@ void AnimationWindowPanel::ConfigureElements()
                                                                             : AnimInterp::CubicSpline;
                         const char* name = (cmd == kCmdInterpLinear) ? "Set Linear"
                                          : (cmd == kCmdInterpStep)   ? "Set Step" : "Set Spline";
-                        std::unordered_set<size_t> channels;
+                        FastHashSet<size_t> channels;
                         for (const auto& [ch, t] : targets) channels.insert(ch);
                         (void)ExecuteClipEditWithUndo(name, [this, channels, interp]() {
                             bool changed = false;
@@ -4610,7 +4615,7 @@ void AnimationWindowPanel::ConfigureElements()
 
             // Batch is pre-sorted by CurvesGraphView so SetKeyframeTime walks
             // in a direction that doesn't trample siblings mid-loop.
-            std::unordered_set<size_t> touched;
+            FastHashSet<size_t> touched;
             touched.reserve(batch.size());
             for (const auto& change : batch)
             {
@@ -4619,8 +4624,7 @@ void AnimationWindowPanel::ConfigureElements()
                 if (m_CurrentClipAsset->SetKeyframeTime(ch, change.originalTime, change.newTime))
                     touched.insert(ch);
             }
-            // Recompute tangents once per touched channel — the previous per-key
-            // path did this O(N²) in the number of keys past the pivot.
+            // Recompute the tangents once for each touched channel.
             for (size_t ch : touched)
                 RecomputeAutoTangents(ch);
             if (!touched.empty())
@@ -5197,7 +5201,7 @@ void AnimationWindowPanel::ConfigureElements()
                 if (trackIdx >= m_CompositeModel->tracks.size()) return false;
                 auto& markers = m_CompositeModel->tracks[trackIdx].markers;
                 if (markerIdx >= markers.size()) return false;
-                markers[markerIdx].time = newTime;
+                markers[markerIdx].time = std::max(0.0f, newTime);
                 if (m_TimeCompositeView) m_TimeCompositeView->MarkDirty(VisualDirty);
                 return true;
             }, true);
@@ -6792,7 +6796,7 @@ void AnimationWindowPanel::WireAnimationControls()
 
                                 if (m_ActiveView == ActiveView::TimeComposite)
                                 {
-                                    if (!m_CurrentTimelineAsset)
+                                    if (m_CurrentTimelinePath.empty())
                                     {
                                         std::filesystem::path savePath = Platform::SaveFile(
                                             assets / "NewTimeline.timeline", "Timeline", "*.timeline");
@@ -7216,7 +7220,7 @@ void AnimationWindowPanel::WireAnimationControls()
 
         // Collect channels from the active view's selected keys only.
         // Mixing both views risks applying to channels the user never intended to touch.
-        std::unordered_set<int> targetChannels;
+        FastHashSet<int> targetChannels;
         const bool curvesActive = (m_ActiveView == ActiveView::Curves);
         if (curvesActive && m_CurvesGraphView)
         {
@@ -7247,7 +7251,7 @@ void AnimationWindowPanel::WireAnimationControls()
 
         // Collect per-channel selected key times so we can do per-keyframe interp.
         // Use the same logic as targetChannels to ensure they match.
-        std::unordered_map<int, std::unordered_set<float>> selectedKeysByChannel;
+        FastHashMap<int, FastHashSet<float>> selectedKeysByChannel;
         auto collectKeys = [&](const auto& selKeys)
         {
             for (const auto& sk : selKeys)
@@ -7646,7 +7650,7 @@ void AnimationWindowPanel::WireAnimationControls()
         {
             if (!EnsureEditableClip() || !m_CurrentClipAsset) return;
 
-            std::unordered_map<int, std::unordered_set<float>> selByChannel;
+            FastHashMap<int, FastHashSet<float>> selByChannel;
             auto collectSel = [&](const auto& selKeys) {
                 for (const auto& sk : selKeys)
                     if (sk.Channel >= 0) selByChannel[sk.Channel].insert(sk.KeyTime);
@@ -7663,7 +7667,7 @@ void AnimationWindowPanel::WireAnimationControls()
                     bool changed = false;
                     const auto& channels = m_CurrentClipAsset->GetChannels();
 
-                    auto applyFilter = [&](size_t chIdx, const std::unordered_set<float>* filter) {
+                    auto applyFilter = [&](size_t chIdx, const FastHashSet<float>* filter) {
                         if (chIdx >= channels.size()) return;
                         const AnimChannel& ch = channels[chIdx];
                         if (ch.path != AnimPath::Rotation || ch.keys.size() < 2) return;
@@ -8052,57 +8056,18 @@ void AnimationWindowPanel::WireAnimationControls()
                                    });
     }
 
-    if (TextField* searchField = m_PropertiesSearchField.Get())
+    // The shared search field owns its icon, its clear button and their states; the panel
+    // takes only the query. The clear button sends an empty query. A search that a reconcile
+    // creates shows the query that still filters the tree.
+    if (auto* search = dynamic_cast<SearchFieldWithFilter*>(FindUnwired("AnimationWindowPropertiesSearch"_sid)))
     {
-        UIElement* searchRow = searchField->GetParent();
-        EditorSearchBars::UnregisterFocusTarget(m_RegisteredSearchRow);
-        EditorSearchBars::RegisterFocusTarget(searchRow);
-        m_RegisteredSearchRow = searchRow;
-        auto* searchClear = dynamic_cast<Button*>(FindById("AnimationWindowPropertiesSearchClear"_sid));
-        if (searchClear)
+        EditorSearchBars::RegisterFocusTarget(search);
+        search->SetValue(m_PropertiesSearchQuery);
+        search->SetOnQueryChanging([this](const std::string& query)
         {
-            searchClear->SetFocusable(false);
-            searchClear->SetTooltip("Clear search");
-        }
-        // Held weakly: the field keeps this callback across a reconcile that may
-        // replace the row or the clear button.
-        auto updateSearchVisualState =
-            [row = MakeWeakRef(searchRow), clear = MakeWeakRef(searchClear)](const std::string& value)
-        {
-            UIElement* const rowElement = row.Get();
-            Button* const clearButton = clear.Get();
-            if (!rowElement || !clearButton)
-                return;
-            if (value.empty())
-            {
-                rowElement->RemoveClass("has-query");
-                clearButton->AddClass("hidden");
-            }
-            else
-            {
-                rowElement->AddClass("has-query");
-                clearButton->RemoveClass("hidden");
-            }
-        };
-        searchField->SetOnValueChanging([this, updateSearchVisualState](const std::string& v)
-        {
-            m_PropertiesSearchQuery = v;
-            updateSearchVisualState(v);
+            m_PropertiesSearchQuery = query;
             RefreshPropertyTree();
         });
-        if (m_WiredElements.ClaimNew(searchClear))
-        {
-            searchClear->RegisterEventHandler(kEventButtonClick, [this, updateSearchVisualState](UIEvent&)
-            {
-                TextField* const field = m_PropertiesSearchField.Get();
-                if (!field || field->GetValue().empty())
-                    return;
-                field->SetValue("");
-                m_PropertiesSearchQuery.clear();
-                updateSearchVisualState("");
-                RefreshPropertyTree();
-            });
-        }
     }
     auto syncFilterButtons = [this]()
     {
@@ -8399,7 +8364,7 @@ void AnimationWindowPanel::WireAnimationControls()
         { "AnimationWindowPaste",              "Paste keyframes at current time" },
         { "AnimationWindowOpenAnimation",      "Open animation file (.anim, .fbx, .glb, .gltf)" },
         { "AnimationWindowFolderOpen",         "Reveal animation file in explorer" },
-        { "AnimationWindowPropertiesSearch",   "Filter animated properties and hierarchy rows" },
+        { "AnimationWindowPropertiesSearchField", "Filter animated properties and hierarchy rows" },
         { "AnimationWindowPropertiesTree",     "Animated property hierarchy; select rows to edit curves and keys" },
         { "AnimationWindowFrameAll",           "Frame all keyframes (A)" },
         { "AnimationWindowFrameSelectedCurves","Frame selected keyframes" },
@@ -8877,7 +8842,7 @@ void AnimationWindowPanel::BuildDopeSheetTrackRows()
     // Dimming should only affect unselected component leaves of channels that have a
     // selected component leaf. Selecting a channel root or other tree node should not
     // restrict interaction with unrelated channels in the dope sheet.
-    std::unordered_set<int> selectedComponentLeafChannels;
+    FastHashSet<int> selectedComponentLeafChannels;
     bool hasSelectedComponentLeaf = false;
     if (!noSelection)
     {
@@ -9451,8 +9416,6 @@ std::filesystem::path AnimationWindowPanel::GetCurrentMenuAnimationAssetPath() c
     {
         if (!m_CurrentTimelinePath.empty())
             return m_CurrentTimelinePath;
-        if (m_CurrentTimelineAsset)
-            return m_CurrentTimelineAsset->GetPath();
     }
     if (m_ActiveView == ActiveView::ClipEditor)
     {
@@ -9465,8 +9428,6 @@ std::filesystem::path AnimationWindowPanel::GetCurrentMenuAnimationAssetPath() c
         return m_CurrentClipPath;
     if (!m_CurrentTimelinePath.empty())
         return m_CurrentTimelinePath;
-    if (m_CurrentTimelineAsset)
-        return m_CurrentTimelineAsset->GetPath();
     if (!m_CurrentClipSetPath.empty())
         return m_CurrentClipSetPath;
     if (m_CurrentClipSetAsset)
@@ -9538,8 +9499,8 @@ void AnimationWindowPanel::DuplicateCurrentAnimationAsset()
 
     std::filesystem::path destination = Editor::MakeUniqueFilePath(
         source.parent_path(),
-        source.stem().string() + " Copy",
-        source.extension().string());
+        PathToUtf8(source.stem()) + " Copy",
+        PathToUtf8(source.extension()));
     if (destination.empty())
         return;
 
@@ -9680,7 +9641,6 @@ void AnimationWindowPanel::RemoveCurrentAnimationAsset()
                 }
                 if (m_CurrentTimelinePath == source)
                 {
-                    m_CurrentTimelineAsset.reset();
                     m_CurrentTimelinePath.clear();
                     m_TimelineDirty = false;
                 }
@@ -9838,7 +9798,9 @@ void AnimationWindowPanel::ShowAnimationTransitionsInspector()
                 "Create Animation Controller",
                 m_UndoRedo,
                 assets);
-            if (!result.path.empty() && m_OnRevealInAssetsPanel)
+            if (result.path.empty())
+                Editor::ReportFailedCreate("Animation Controller", dir);
+            else if (m_OnRevealInAssetsPanel)
                 m_OnRevealInAssetsPanel(result.path);
         });
         parent->AddChild(std::move(create));
@@ -9850,17 +9812,32 @@ bool AnimationWindowPanel::OpenTimeline(const std::filesystem::path& path)
     if (path.empty())
         return false;
 
-    auto asset = std::make_shared<TimelineAsset>(GUID::Null(), path);
-    if (!asset->Load())
+    // The editor reads the file itself: it also edits the editorOnly block, which the run-time
+    // timeline asset does not keep.
+    std::string text;
+    if (!ReadFileTextShared(path, text))
+    {
+        Logger::Log::Error(
+            "Timeline: '{}' does not open: the file cannot be read; check that it exists and that no other program holds it open",
+            path.generic_string());
         return false;
+    }
+    nlohmann::json document;
+    std::string loadError;
+    if (!Serialization::ParseJson(text, document, loadError))
+    {
+        Logger::Log::Error("Timeline: '{}' does not open: {}", path.generic_string(), loadError);
+        return false;
+    }
 
     if (!m_CompositeModel)
         m_CompositeModel = std::make_unique<TimeCompositeModel>();
-    std::string loadError;
-    if (!Editor::LoadCompositeModelFromTimelineDocument(asset->GetDocument(), *m_CompositeModel, &loadError))
+    if (!Editor::LoadCompositeModelFromTimelineDocument(document, *m_CompositeModel, &loadError))
+    {
+        Logger::Log::Error("Timeline: '{}' does not open: {}", path.generic_string(), loadError);
         return false;
+    }
 
-    m_CurrentTimelineAsset = asset;
     m_CurrentTimelinePath  = path;
     m_TimelineDirty        = false;
 
@@ -9939,12 +9916,17 @@ bool AnimationWindowPanel::DoOpenAnimation(const std::filesystem::path& path, ui
     const std::string clipExtension = LowerCaseExtension(clipPath);
     if (clipExtension != ".anim" && clipExtension != ".animation")
     {
-        clip->SetSourceInfo(clipPath, selectedAnimationIndex);
+        clip->SetSource(ClipSourceOfModelFile(EngineCore::GetInstance().GetAssetManager().GetRegistry(), clipPath),
+                        selectedAnimationIndex);
         m_PreviewModelPath = clipPath;
     }
-    else if (!clip->GetSourcePath().empty())
+    else if (clip->NamesSourceModel())
     {
-        m_PreviewModelPath = clip->GetSourcePath();
+        AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+        // A lookup through the resolver's const queries: the unknown-file mode has no effect.
+        const Scene::AssetManagerSceneResolver lookup(assets, assets.GetAssetRoot(),
+                                                      Scene::AssetManagerSceneResolver::UnknownFile::AssignGuid);
+        m_PreviewModelPath = PathFromUtf8(ResolveClipSourceModel(lookup, *clip).path);
     }
     else
     {
@@ -9993,21 +9975,13 @@ bool WriteJsonFile(const std::filesystem::path& path, const nlohmann::json& doc)
 
 bool AnimationWindowPanel::SaveCurrentTimeline()
 {
-    if (!m_CurrentTimelineAsset || !m_CompositeModel)
-        return false;
-
-    std::filesystem::path savePath = m_CurrentTimelinePath;
-    if (savePath.empty())
-        savePath = m_CurrentTimelineAsset->GetPath();
-    if (savePath.empty())
+    if (m_CurrentTimelinePath.empty() || !m_CompositeModel)
         return false;
 
     const nlohmann::json doc = Editor::SaveTimelineDocumentFromCompositeModel(*m_CompositeModel);
-    if (!WriteJsonFile(savePath, doc))
+    if (!WriteJsonFile(m_CurrentTimelinePath, doc))
         return false;
 
-    m_CurrentTimelinePath = savePath;
-    m_CurrentTimelineAsset->SetDocument(doc);
     m_TimelineDirty = false;
     if (!HasUnsavedChanges())
         ClearDirty();
@@ -10047,10 +10021,6 @@ void AnimationWindowPanel::UpdateTitle()
     if (m_PanelKind == PanelKind::Timeline && !m_CurrentTimelinePath.empty())
     {
         title += ": " + m_CurrentTimelinePath.filename().string();
-    }
-    else if (m_PanelKind == PanelKind::Timeline && m_CurrentTimelineAsset)
-    {
-        title += ": Untitled.timeline";
     }
     else if (m_PanelKind == PanelKind::ClipEditor && !m_CurrentClipSetPath.empty())
     {
@@ -10106,7 +10076,6 @@ bool AnimationWindowPanel::EnsureEditableClip()
 
     m_NewClip = std::make_shared<AnimationClip>(GUID::Null(), std::filesystem::path());
     m_NewClip->CopyFrom(*m_CurrentClipAsset);
-    m_NewClip->SetSourceInfo(m_CurrentClipPath, m_CurrentClipAsset->GetSelectedAnimationIndex());
     m_CurrentClipAsset = m_NewClip;
     m_CurrentClipPath = GetSuggestedEditablePath();
     SetCurrentClip(m_CurrentClipAsset.get());
@@ -10155,9 +10124,6 @@ void AnimationWindowPanel::CreateNewTimelineAtPath(const std::filesystem::path& 
     nlohmann::json doc = SerializeTimeCompositeModel(*m_CompositeModel);
     if (!WriteJsonFile(path, doc)) return;
 
-    auto asset = std::make_shared<TimelineAsset>(GUID::Null(), path);
-    asset->SetDocument(doc);
-    m_CurrentTimelineAsset = asset;
     m_CurrentTimelinePath  = path;
     m_TimelineDirty        = false;
 
@@ -10272,17 +10238,18 @@ void AnimationWindowPanel::RefreshPropertyTree()
         String objectLabel = "Object";
         const std::filesystem::path objectPath = !m_PreviewModelPath.empty()
             ? m_PreviewModelPath
-            : (!m_CurrentClip->GetSourcePath().empty() ? m_CurrentClip->GetSourcePath() : m_CurrentClipPath);
-        if (!objectPath.empty() && !objectPath.stem().string().empty())
-            objectLabel = objectPath.stem().string();
+            : (m_CurrentClip->NamesSourceModel() ? PathFromUtf8(m_CurrentClip->GetSourceModel().path)
+                                                 : m_CurrentClipPath);
+        if (!objectPath.stem().empty())
+            objectLabel = PathToUtf8(objectPath.stem());
 
         SourceHierarchyData sourceHierarchy;
         bool hasSourceHierarchy = false;
         std::vector<std::filesystem::path> hierarchySourceCandidates;
         if (!m_PreviewModelPath.empty())
             hierarchySourceCandidates.push_back(m_PreviewModelPath);
-        if (!m_CurrentClip->GetSourcePath().empty())
-            hierarchySourceCandidates.push_back(m_CurrentClip->GetSourcePath());
+        if (!m_CurrentClip->GetSourceModel().path.empty())
+            hierarchySourceCandidates.push_back(PathFromUtf8(m_CurrentClip->GetSourceModel().path));
         if (!m_CurrentClipPath.empty())
             hierarchySourceCandidates.push_back(m_CurrentClipPath);
 
@@ -10331,10 +10298,10 @@ void AnimationWindowPanel::RefreshPropertyTree()
 
         if (hasSourceHierarchy)
         {
-            std::unordered_map<std::string, const SourceHierarchyNode*> sourceNodeByKey;
-            std::unordered_map<std::string, std::vector<std::string>> sourceChildren;
-            std::unordered_map<std::string, std::vector<int>> ownChannelsByKey;
-            std::unordered_set<std::string> includedKeys;
+            FastHashMap<std::string, const SourceHierarchyNode*> sourceNodeByKey;
+            FastHashMap<std::string, std::vector<std::string>> sourceChildren;
+            FastHashMap<std::string, std::vector<int>> ownChannelsByKey;
+            FastHashSet<std::string> includedKeys;
             for (const SourceHierarchyNode& node : sourceHierarchy.Nodes)
             {
                 sourceNodeByKey.emplace(node.Key, &node);
@@ -10405,7 +10372,7 @@ void AnimationWindowPanel::RefreshPropertyTree()
 
         if (nodes.empty())
         {
-            std::unordered_map<uint32, TreeId> targetNodes;
+            FastHashMap<uint32, TreeId> targetNodes;
             for (size_t channelIndex = 0; channelIndex < channels.size(); ++channelIndex)
             {
                 const AnimChannel& channel = channels[channelIndex];
@@ -10461,7 +10428,7 @@ void AnimationWindowPanel::RefreshPropertyTree()
         }
         if (objectRootId != 0)
         {
-            std::unordered_set<TreeId> keep{objectRootId};
+            FastHashSet<TreeId> keep{objectRootId};
             for (const auto& kv : m_ChannelBindings)
                 keep.insert(kv.first);
             for (const AnimationTreeNode& n : nodes)
@@ -10567,15 +10534,15 @@ void AnimationWindowPanel::RefreshPropertyTree()
         auto labelMatches = [&](const std::string& label) -> bool
         { return ToLowerAscii(label).find(needle) != std::string::npos; };
 
-        std::unordered_map<TreeId, size_t> indexById;
+        FastHashMap<TreeId, size_t> indexById;
         for (size_t i = 0; i < nodes.size(); ++i) indexById[nodes[i].Id] = i;
 
-        std::unordered_set<TreeId> matched;
+        FastHashSet<TreeId> matched;
         for (const AnimationTreeNode& n : nodes)
             if (labelMatches(n.Label)) matched.insert(n.Id);
 
         // Mark all ancestors of matched nodes as kept; also keep matched-node descendants.
-        std::unordered_set<TreeId> keep = matched;
+        FastHashSet<TreeId> keep = matched;
         for (TreeId id : matched)
         {
             TreeId p = id;
@@ -11376,28 +11343,22 @@ void AnimationWindowPanel::ApplySelectionSnapshot(const SelectionSnapshot& s, bo
 void AnimationWindowPanel::PushSelectionUndo(const SelectionSnapshot& before, const SelectionSnapshot& after)
 {
     if (!m_UndoRedo) return;
+    // The history row names what is selected after the step: keys first, else rows of the property tree.
+    std::string selected;
+    if (!after.GraphKeys.empty())
+        selected =
+            after.GraphKeys.size() == 1 ? std::string("1 key") : std::to_string(after.GraphKeys.size()) + " keys";
+    else if (!after.TreeIds.empty())
+        selected = after.TreeIds.size() == 1 ? std::string("1 property")
+                                             : std::to_string(after.TreeIds.size()) + " properties";
+    Editor::CommitSelectionStep<AnimationWindowPanel, SelectionSnapshot>(*m_UndoRedo, "Animation Selection", *this,
+                                                                         &ApplySelectionStep, before, after,
+                                                                         std::move(selected));
+}
 
-    class AnimationSelectionCommand final : public Editor::IEditorCommand
-    {
-    public:
-        AnimationSelectionCommand(AnimationWindowPanel* panel,
-                                  SelectionSnapshot before,
-                                  SelectionSnapshot after)
-            : m_Panel(panel), m_Before(std::move(before)), m_After(std::move(after)) {}
-
-        const char* GetName() const override { return "Animation Selection"; }
-        void Do() override {}
-
-        void Undo() override { if (m_Panel) m_Panel->ApplySelectionSnapshot(m_Before, true); }
-        void Redo() override { if (m_Panel) m_Panel->ApplySelectionSnapshot(m_After, true); }
-
-    private:
-        AnimationWindowPanel* m_Panel;
-        SelectionSnapshot m_Before;
-        SelectionSnapshot m_After;
-    };
-
-    m_UndoRedo->CommitAlreadyApplied(std::make_unique<AnimationSelectionCommand>(this, before, after));
+void AnimationWindowPanel::ApplySelectionStep(AnimationWindowPanel& panel, const SelectionSnapshot& snapshot)
+{
+    panel.ApplySelectionSnapshot(snapshot, true);
 }
 
 AnimationWindowPanel::PanelEditSnapshot AnimationWindowPanel::CapturePanelEditSnapshot() const
@@ -11467,7 +11428,7 @@ void AnimationWindowPanel::ApplyPanelEditSnapshot(const PanelEditSnapshot& snaps
     }
     RefreshSequencerSidebar();
     RefreshTimelineInspector();
-    if (m_ActiveView == ActiveView::TimeComposite && m_CurrentTimelineAsset)
+    if (m_ActiveView == ActiveView::TimeComposite && !m_CurrentTimelinePath.empty())
         m_TimelineDirty = true;
     else if (m_ActiveView == ActiveView::ClipEditor && m_CurrentClipSetAsset)
         m_ClipSetDirty = true;
@@ -11488,7 +11449,7 @@ bool AnimationWindowPanel::ExecutePanelEditWithUndo(const char* actionName,
 
     auto markEditedViewDirty = [this]()
     {
-        if (m_ActiveView == ActiveView::TimeComposite && m_CurrentTimelineAsset)
+        if (m_ActiveView == ActiveView::TimeComposite && !m_CurrentTimelinePath.empty())
             m_TimelineDirty = true;
         else if (m_ActiveView == ActiveView::ClipEditor && m_CurrentClipSetAsset)
             m_ClipSetDirty = true;
@@ -11563,7 +11524,7 @@ void AnimationWindowPanel::RefreshSequencingModels()
 
     // Only rebuild when no file-backed asset owns the model.
     // File-backed timelines and clipsets manage their own models via their open/create paths.
-    if (!m_CurrentTimelineAsset)
+    if (m_CurrentTimelinePath.empty())
         m_CompositeModel->tracks.clear();
 
     if (!m_CurrentClipSetAsset)
@@ -12759,7 +12720,7 @@ void AnimationWindowPanel::ApplyCurveOptionsOperation()
 {
     if (!m_CurrentClipAsset) return;
 
-    std::unordered_map<int, std::unordered_set<float>> selByChannel;
+    std::unordered_map<int, FastHashSet<float>> selByChannel;
     auto collect = [&](const auto& selKeys) {
         for (const auto& sk : selKeys)
             if (sk.Channel >= 0) selByChannel[sk.Channel].insert(sk.KeyTime);
@@ -12772,7 +12733,7 @@ void AnimationWindowPanel::ApplyCurveOptionsOperation()
 
     auto forEachAffectedChannel = [&](auto&& fn)
     {
-        auto applyUnlocked = [&](size_t channel, const std::unordered_set<float>* filter)
+        auto applyUnlocked = [&](size_t channel, const FastHashSet<float>* filter)
         {
             for (TreeId id : m_LockedTreeIds)
             {
@@ -12796,18 +12757,15 @@ void AnimationWindowPanel::ApplyCurveOptionsOperation()
     {
     case CurveOptionsMode::Noise:
     {
-        // Deterministic seed mixing the parameter values, so previews don't
-        // shimmer on each refresh and dragging a value back gives the same
-        // pattern again. Frequency is currently advisory — the noise applies
-        // per-keyframe; surfacing it in the schema lets us add Hz-based
-        // re-sampling later without changing the UI.
+        // Seed from the parameter values, so the same values give the same noise.
+        // The frequency fields change only the seed: each key gets one noise value.
         std::mt19937 rng(static_cast<uint32_t>(
             static_cast<uint32_t>(m_NoiseFreqMin * 73856093u) ^
             static_cast<uint32_t>(m_NoiseFreqMax * 19349663u) ^
             static_cast<uint32_t>(static_cast<int>(m_NoiseMagnitude * 1000.0f) * 83492791u)));
         std::uniform_real_distribution<float> mag(-m_NoiseMagnitude, m_NoiseMagnitude);
 
-        forEachAffectedChannel([&](size_t chIdx, const std::unordered_set<float>* filter)
+        forEachAffectedChannel([&](size_t chIdx, const FastHashSet<float>* filter)
         {
             if (chIdx >= channels.size()) return;
             const AnimChannel& ch = channels[chIdx];
@@ -12831,7 +12789,7 @@ void AnimationWindowPanel::ApplyCurveOptionsOperation()
     case CurveOptionsMode::Simplify:
     {
         const float tolerance = std::max(0.0f, m_SimplifyValueTol);
-        forEachAffectedChannel([&](size_t chIdx, const std::unordered_set<float>* filter)
+        forEachAffectedChannel([&](size_t chIdx, const FastHashSet<float>* filter)
         {
             if (chIdx >= channels.size()) return;
             const AnimChannel& ch = channels[chIdx];
@@ -12852,7 +12810,7 @@ void AnimationWindowPanel::ApplyCurveOptionsOperation()
                     return error;
                 }, [&](const AnimKeyframe& key) { return !filter || filter->count(key.time) != 0; });
 
-            std::unordered_set<float> kept;
+            FastHashSet<float> kept;
             kept.reserve(work.size());
             for (const auto& k : work) kept.insert(k.time);
             std::vector<float> removedTimes;
@@ -12878,7 +12836,7 @@ void AnimationWindowPanel::ApplyCurveOptionsOperation()
         for (int d = 0; d <= radius; ++d)
             weights[static_cast<size_t>(d)] = std::exp(-(d * d) / (2.0f * sigma * sigma));
 
-        forEachAffectedChannel([&](size_t chIdx, const std::unordered_set<float>* filter)
+        forEachAffectedChannel([&](size_t chIdx, const FastHashSet<float>* filter)
         {
             if (chIdx >= channels.size()) return;
             const AnimChannel& ch = channels[chIdx];

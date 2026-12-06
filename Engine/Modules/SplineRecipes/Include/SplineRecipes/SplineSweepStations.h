@@ -99,14 +99,14 @@ struct SweepSamples
 // midpoint.
 [[nodiscard]] SweepSamples SampleSweepCenterline(const Spline::SplineData& data,
                                                  uint32 sampleCount,
-                                                 const Mathematics::Matrix4x4& placerWorld,
+                                                 const Mathematics::Matrix4x4& placerFrame,
                                                  const SweepShape& shape);
 
-// Give every inserted sample of `center` (draped world samples, one per frame)
+// Give every inserted sample of `center` (draped samples in the build frame, one per frame)
 // the drape of the probed samples either side: their height above the authored
 // curve and their ground normal, interpolated along the run. An inserted sample
 // beside ground no ray found is marked unmeasured, for HoldSurfaceAcrossGaps.
-void DrapeInsertedSamples(const SweepSamples& samples, const Mathematics::Matrix4x4& placerWorld,
+void DrapeInsertedSamples(const SweepSamples& samples, const Mathematics::Matrix4x4& placerFrame,
                           std::span<SplineLayout::CenterSample> center);
 
 // The station stream a swept recipe is built from, derived from its draped
@@ -116,10 +116,10 @@ struct SweepStationStream
     // The builder's input, in the placer's local space, carrying the spline's
     // width channel.
     std::vector<SplineGeometry::SplineStripStation> Local;
-    // The same stations in world space and without widths, filled only when
-    // asked for: the water fill floods the terrain lattice, which exists in no
-    // other space.
-    std::vector<SplineGeometry::SplineStripStation> World;
+    // The same stations in the build frame and without widths, filled only when
+    // asked for: the water fill floods the terrain lattice, which it lays in
+    // that frame.
+    std::vector<SplineGeometry::SplineStripStation> Frame;
     // World metres run along the draped centreline to each Local station. It is
     // what chunks are carved on and what U is measured from.
     std::vector<float32> WorldDistance;
@@ -132,7 +132,7 @@ struct SweepStationStream
     std::vector<float32> PointDistances;
 };
 
-// Build the stations for `center`, the draped world-space samples taken at
+// Build the stations for `center`, the draped samples in the build frame taken at
 // `samples.Frames`, and give the Local stream the corners, the welded loop and
 // the grounded base `shape` asks for.
 //
@@ -154,8 +154,8 @@ struct SweepStationStream
 // keep placers uniformly scaled where shading matters.
 [[nodiscard]] SweepStationStream BuildSweepStations(
     const Spline::SplineData& data, const SweepSamples& samples,
-    std::span<const SplineLayout::CenterSample> center, const Mathematics::Matrix4x4& invPlacerWorld,
-    float32 nominalHalfWidth, SplineGeometry::SplineProfileScale widthScale, bool worldStations,
+    std::span<const SplineLayout::CenterSample> center, const Mathematics::Matrix4x4& invPlacerFrame,
+    float32 nominalHalfWidth, SplineGeometry::SplineProfileScale widthScale, bool frameStations,
     const SweepShape& shape);
 
 // The author-facing validation for a sweep's corners: one line per issue,

@@ -61,6 +61,10 @@ class ModelMaterialBridge
     static std::vector<ConvertedModelMaterial> ConvertAll(const GUID& modelGuid,
                                                           const std::vector<ImportedMaterialData>& materials);
 
+    // The name of the model's material slot `materialIndex`: the file material's name, or
+    // "EmbeddedMaterial_<index>" for a material with no name. Convert gives it to the document.
+    static std::string SlotName(const ImportedMaterialData& material, uint32_t materialIndex);
+
     // The surface shader reference Convert gives the document of `material`.
     static std::string_view SurfaceShaderOf(const ImportedMaterialData& material);
 

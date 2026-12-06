@@ -14,7 +14,7 @@
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "Platform/SystemMetrics.h"
-#include "../Source/UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 
 using namespace GameEngine;
 
@@ -551,4 +551,71 @@ TEST(ListViewTests, SlowClickOnADifferentRowSelectsWithoutRename)
     WaitOutDoubleClickInterval();
     fx.ClickRow(1);
     EXPECT_EQ(renameRequests, 0);
+}
+
+namespace {
+
+// A row element that counts its own destruction.
+class CountedRow : public UIElement {
+public:
+    explicit CountedRow(int& destroyed) : m_Destroyed(destroyed) {}
+    ~CountedRow() override { ++m_Destroyed; }
+
+private:
+    int& m_Destroyed;
+};
+
+} // namespace
+
+// A list that shrinks its pool of rows destroys the rows it no longer needs, and each of them
+// hears kEventDetachedFromPanel first, like any other element that leaves the tree. The pool
+// grows on a tall list and shrinks after the list stays short for a run of updates.
+TEST(ListViewTests, RowsDestroyedWhenThePoolShrinksAnnounceTheirDetach)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "No device";
+    UiRgHarness rg(dev);
+    UIRegistration::RegisterBuiltInControls();
+
+    int destroyed = 0;
+    int detached = 0;
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto list = std::make_unique<ListView>();
+    ListView* listRaw = list.get();
+    listRaw->Style()
+        .Set(Style::Width, StyleLength::Px(200.0f))
+        .Set(Style::Height, StyleLength::Px(960.0f));
+    listRaw->SetItemFactory(
+        [&](ListId, IListDataProvider*)
+        {
+            auto row = std::make_unique<CountedRow>(destroyed);
+            row->RegisterEventHandler(kEventDetachedFromPanel, [&](UIEvent&) { ++detached; });
+            return row;
+        });
+    root->AddChild(std::move(list));
+    UniformHeightProvider provider(200, 24.0f);
+    listRaw->SetDataProvider(&provider);
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    auto frameAtHeight = [&](float heightPx)
+    {
+        listRaw->Style().Set(Style::Height, StyleLength::Px(heightPx));
+        ui.Update(0.0f, /*interactive=*/false);
+        DriveUiRender(ui, rg);
+    };
+    for (int i = 0; i < 5; ++i)
+        frameAtHeight(960.0f);
+    const int tallPool = listRaw->GetCellPoolSize();
+
+    // 100 px and 110 px need the same number of 24 px rows, so each change is a stable update.
+    constexpr int kShortFrames = 2 * UI::VirtualWindowCore::kShrinkStableUpdates;
+    for (int i = 0; i < kShortFrames; ++i)
+        frameAtHeight(i % 2 == 0 ? 100.0f : 110.0f);
+
+    ASSERT_LT(listRaw->GetCellPoolSize(), tallPool) << "the pool did not shrink";
+    ASSERT_GT(destroyed, 0);
+    EXPECT_EQ(detached, destroyed) << "a row was destroyed without announcing its detach";
 }

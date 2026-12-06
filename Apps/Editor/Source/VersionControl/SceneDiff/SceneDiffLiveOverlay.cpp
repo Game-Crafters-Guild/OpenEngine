@@ -3,59 +3,34 @@
 #include "Components/Hierarchy.h"
 #include "Components/SceneEntityTag.h"
 #include "ECS/World.h"
-#include "Scene/SceneSchemaRegistry.h"
+#include "Scene/SceneIO.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
-#include <cctype>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace GameEngine::Editor
 {
 namespace
 {
-std::string_view TrimSceneLine(std::string_view value)
-{
-    while (!value.empty() &&
-           std::isspace(static_cast<unsigned char>(value.front())))
-        value.remove_prefix(1);
-    while (!value.empty() &&
-           std::isspace(static_cast<unsigned char>(value.back())))
-        value.remove_suffix(1);
-    return value;
-}
-
 // Serializes the entity through the same schemas the scene writer uses, so the
-// keys line up with the "Component.field" keys BuildSceneDiff parses.
-std::unordered_map<std::string, std::string> SerializeLiveProperties(
-    const ECS::World& world, ECS::EntityHandle entity)
+// keys line up with the "Component.field" keys BuildSceneDiff parses. A field
+// that another component drives has no live value, as it has no line in a save.
+FlatMap<std::string, std::string> SerializeLiveProperties(
+    ECS::World& world, ECS::EntityHandle entity)
 {
-    Scene::SceneWriteContext saveContext{};
-    std::vector<std::string> lines;
-    for (const Scene::ISceneComponentSchema* schema :
-         Scene::SceneSchemaRegistry::GetAllSorted())
-        if (schema)
-            schema->Serialize(world, entity, saveContext, lines);
-
-    if (ECS::Archetype* archetype = world.GetEntityArchetype(entity))
-        for (const ECS::ComponentTypeId typeId :
-             archetype->GetSignature().GetComponents())
-            if (const Scene::ISceneComponentSchema* schema =
-                    Scene::SceneSchemaRegistry::ReflectionSchemaForUnhandledType(typeId))
-                schema->Serialize(world, entity, saveContext, lines);
-
-    std::unordered_map<std::string, std::string> properties;
-    for (const std::string& line : lines)
+    FlatMap<std::string, std::string> properties;
+    for (const std::string& line : Scene::SerializeEntityLines(world, entity))
     {
         const size_t equals = line.find('=');
         if (equals == std::string::npos)
             continue;
-        properties[std::string(
-            TrimSceneLine(std::string_view(line).substr(0, equals)))] =
-            std::string(
-                TrimSceneLine(std::string_view(line).substr(equals + 1)));
+        properties.InsertOrAssign(
+            std::string(TrimWhitespaceView(std::string_view(line).substr(0, equals))),
+            std::string(TrimWhitespaceView(std::string_view(line).substr(equals + 1))));
     }
     return properties;
 }
@@ -74,19 +49,19 @@ std::string LiveParentSceneId(const ECS::World& world, ECS::EntityHandle entity)
 } // namespace
 
 SceneObjectDiff OverlaySceneDiffWithLiveValues(SceneObjectDiff object,
-                                               const ECS::World& world,
+                                               ECS::World& world,
                                                ECS::EntityHandle entity)
 {
     const auto live = SerializeLiveProperties(world, entity);
     object.CurrentParent = LiveParentSceneId(world, entity);
-    std::unordered_set<std::string> seen;
+    FlatSet<std::string> seen;
     bool anyChanged = object.WasReparented();
     for (ScenePropertyDiff& property : object.Properties)
     {
-        const auto liveIt = live.find(property.Key);
-        if (liveIt == live.end())
+        const std::string* liveValue = live.Find(property.Key);
+        if (!liveValue)
             continue;
-        seen.insert(property.Key);
+        seen.Insert(property.Key);
         const bool authoredRemoved =
             property.State == SceneDiffState::Removed &&
             property.CurrentValue.empty();
@@ -95,7 +70,7 @@ SceneObjectDiff OverlaySceneDiffWithLiveValues(SceneObjectDiff object,
             anyChanged = true;
             continue;
         }
-        property.CurrentValue = liveIt->second;
+        property.CurrentValue = *liveValue;
         if (property.State != SceneDiffState::Added ||
             !property.OriginalValue.empty())
             property.State =
@@ -106,7 +81,7 @@ SceneObjectDiff OverlaySceneDiffWithLiveValues(SceneObjectDiff object,
     }
     for (const auto& [key, value] : live)
     {
-        if (seen.contains(key))
+        if (seen.Contains(key))
             continue;
         const size_t dot = key.find('.');
         const std::string_view component =

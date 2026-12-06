@@ -1,0 +1,9 @@
+<UIElement class="terrain-panel-root">
+  <UIElement class="terrain-panel-header">
+    <Label id="TerrainPanelTitle" class="terrain-panel-title" />
+    <Dropdown id="TerrainPanelPicker" class="terrain-panel-picker hidden" />
+  </UIElement>
+  <Label id="TerrainPanelOrderHint" class="terrain-panel-order-hint hidden" text="Applied bottom to top" />
+  <Label id="TerrainPanelEmpty" class="terrain-panel-empty hidden" />
+  <listview id="TerrainPanelList" class="terrain-panel-list hidden" />
+</UIElement>

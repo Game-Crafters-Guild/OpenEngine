@@ -199,11 +199,11 @@ void BuildOctaveRow(const InspectorContext& ctx, OceanWaveSpectrum& spec, std::s
 
     // Slider and typed-field gestures share one interactive edit. The original
     // snapshot is captured before the first preview and committed once on release.
-    slider->SetOnValueChanging([syncControls, preview = handlers.first](const float& value) mutable
+    slider->SetOnValueChanging([syncControls, preview = handlers.Preview](const float& value) mutable
     {
         preview(syncControls(value));
     });
-    slider->SetOnValueChanged([syncControls, commit = handlers.second](const float& value) mutable
+    slider->SetOnValueChanged([syncControls, commit = handlers.Commit](const float& value) mutable
     {
         commit(syncControls(value));
     });
@@ -214,14 +214,15 @@ void BuildOctaveRow(const InspectorContext& ctx, OceanWaveSpectrum& spec, std::s
     // no extra callbacks are needed here.
     SetupLabelDragSlider(label, slider, nullptr, nullptr, /*defaultValue*/ 1.0f);
 
-    valueField->SetOnValueChanging([syncControls, preview = handlers.first](const float& value) mutable
+    valueField->SetOnValueChanging([syncControls, preview = handlers.Preview](const float& value) mutable
     {
         preview(syncControls(value));
     });
-    valueField->SetOnValueChanged([syncControls, commit = handlers.second](const float& value) mutable
+    valueField->SetOnValueChanged([syncControls, commit = handlers.Commit](const float& value) mutable
     {
         commit(syncControls(value));
     });
+    SetSliderRowCancel(slider, valueField, handlers.Cancel);
 }
 
 } // namespace

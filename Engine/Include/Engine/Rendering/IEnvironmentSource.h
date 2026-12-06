@@ -1,6 +1,9 @@
 #pragma once
 
+#include "ECS/ECS.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
+#include "Rendering/Sky/SkyIrradianceTable.h"
 #include "Types/Color.h"
 
 #include <cstdint>
@@ -29,15 +32,54 @@ struct EnvironmentAmbientGradientTint
     ColorLinear Ground{1.0f, 1.0f, 1.0f};
 };
 
+/// The box parallax of a local reflection probe. The probe position and the box center are exact world
+/// positions: the IBL feature stores them relative to one sector, and each view subtracts its own origin.
 struct EnvironmentLocalReflectionData
 {
     bool BoxProjection = false;
-    Mathematics::Vector3 ProbePositionWS;
-    Mathematics::Vector3 BoxCenterWS;
+    Mathematics::WorldPosition ProbePosition;
+    Mathematics::WorldPosition BoxCenter;
     Mathematics::Vector3 BoxHalfExtentsWS;
     Mathematics::Vector3 BoxAxisXWS{1.0f, 0.0f, 0.0f};
     Mathematics::Vector3 BoxAxisYWS{0.0f, 1.0f, 0.0f};
     Mathematics::Vector3 BoxAxisZWS{0.0f, 0.0f, 1.0f};
+};
+
+/// The sky light at each shaded point: the sky's irradiance table over the sun cosine and the height,
+/// in the cubes' units (E / pi). On a sphere it replaces the cubes' magnitude; on a flat planet it
+/// scales the cubes by the point's height. PlanetRadius 0 means the cubes as they are (no table).
+struct EnvironmentSkyLightScale
+{
+    Mathematics::Vector3 PlanetCenterWS;
+    float PlanetRadius = 0.0f;
+    /// A flat planet: the world's frame, one sun angle, and a point's height is its y over SeaLevelY.
+    bool Flat = false;
+    /// The flat planet's sea level in world meters along +Y.
+    float SeaLevelY = 0.0f;
+    Mathematics::Vector3 SunDirectionWS{0.0f, 1.0f, 0.0f};
+    /// The luminance of the cubes' read at the bake eye's up under which their sky reads as night
+    /// (SkyLightCubeFloorLuminance).
+    float CubeFloorLuminance = 0.0f;
+    /// The atmosphere's thickness in meters: the table's top row.
+    float AtmosphereThickness = 0.0f;
+    GameEngine::Rendering::SkyIrradianceTable Irradiance{};
+};
+
+/// The kind of environment that image-based lighting uses.
+enum class EnvironmentSourceKind : uint8_t
+{
+    None,
+    Sky,
+    ReflectionProbe,
+};
+
+/// The identity of an environment source. For a reflection probe, ProbeEntity is the probe's
+/// entity in the world that ProbeWorldId names: an entity id is unique only inside its own world.
+struct EnvironmentSourceIdentity
+{
+    EnvironmentSourceKind Kind = EnvironmentSourceKind::None;
+    ECS::EntityHandle ProbeEntity; // invalid unless Kind is ReflectionProbe
+    uint64_t ProbeWorldId = 0;
 };
 
 // Context handed to an environment source when the IBL generation node asks it
@@ -69,6 +111,9 @@ class IEnvironmentSource
 
     // Stable identifier for logging / debug overlays.
     virtual const char* Name() const = 0;
+
+    /// The kind of this source and, for a reflection probe, the probe's entity id and world id.
+    virtual EnvironmentSourceIdentity Identity() const = 0;
 
     // Digest of the inputs that determine this source's output. When it matches
     // the previous frame's value, the generation node skips the rebake. (Sky:
@@ -102,6 +147,9 @@ class IEnvironmentSource
     // Optional local-reflection projection data consumed by the IBL shader. The
     // default is a distant/global environment with no parallax correction.
     virtual EnvironmentLocalReflectionData LocalReflectionData() const { return {}; }
+
+    // The per-point scale of the sky light on a spherical planet. The default is no scale.
+    virtual EnvironmentSkyLightScale SkyLightScale() const { return {}; }
 
     // Schedule the GPU work that fills the feature's capture cube for this frame.
     // Invoked by the IBL generation node only when the digest changed or on first

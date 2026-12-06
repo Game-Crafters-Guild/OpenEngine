@@ -4,6 +4,7 @@
 // the generated native and C# bindings of it with the files under Expected/; ScriptBindingTests
 // compiles the native binding against the bodies in ProbeScriptApi.cpp and calls it.
 
+#include "AssetCore/GUID.h"
 #include "ECS/ECS.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Quaternion.h"
@@ -143,6 +144,10 @@ std::int32_t ListHits(ProbeSystem& probe, Mathematics::Vector3 origin, std::span
 /// Makes `tint` the probe's tint, and answers the tint it had.
 // @ge-script @ge-context
 ColorLinear SwapTint(ProbeSystem& probe, ColorLinear tint);
+
+/// Makes `asset` the probe's asset, and answers the asset it had.
+// @ge-script @ge-context
+GUID SwapAsset(ProbeSystem& probe, const GUID& asset);
 
 /// Calls the handler when the entity touches another.
 // @ge-script-event PhysicsStep

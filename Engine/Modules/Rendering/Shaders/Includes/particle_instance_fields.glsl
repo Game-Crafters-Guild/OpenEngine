@@ -6,4 +6,4 @@ vec4 axisX;
 vec4 axisY;
 vec4 axisZ;
 vec4 animation;
-uvec4 metadata;
+uvec4 metadata; // material, alignment | geometry << 16, the sector packed in two words

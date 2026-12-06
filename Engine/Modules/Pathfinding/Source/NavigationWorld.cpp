@@ -63,6 +63,38 @@ private:
     std::atomic<uint32>& m_ActivePathJobs;
 };
 
+// An open cell on the edge of a grid, which a boundary link can join to a cell of another grid.
+struct BoundaryCell
+{
+    uint32 CellX;
+    uint32 CellZ;
+    // The cell's center on its ground, exactly.
+    Mathematics::WorldPosition Position;
+};
+
+// The open cells on the four edges of the grid.
+std::vector<BoundaryCell> CollectBoundaryCells(const GridMap& grid)
+{
+    const GridSettings& settings = grid.GetSettings();
+    std::vector<BoundaryCell> cells;
+    cells.reserve((settings.Width + settings.Depth) * 2);
+
+    for (uint32 x = 0; x < settings.Width; ++x)
+    {
+        for (uint32 z = 0; z < settings.Depth; ++z)
+        {
+            if (x == 0 || x == settings.Width - 1 || z == 0 || z == settings.Depth - 1)
+            {
+                if (grid.IsCellBlocked(x, z))
+                    continue;
+
+                cells.push_back({x, z, settings.ToWorld(grid.CellCenter(x, z))});
+            }
+        }
+    }
+    return cells;
+}
+
 } // anonymous namespace
 
 NavigationWorld::NavigationWorld() : m_GridSolvers(std::make_unique<AStarSolverPool>()) {}
@@ -150,6 +182,8 @@ void NavigationWorld::RemoveMap(NavMapHandle handle)
     if (!entry)
         return;
 
+    // The crowd steers on the mesh's Detour data; it must not outlive it.
+    entry->Crowd.reset();
     entry->Map.reset();
     entry->Active = false;
     m_FreeMapSlots.push_back(handle.Index);
@@ -301,11 +335,11 @@ PathStatus NavigationWorld::FindPathAcrossLinks(const PathRequest& request, Path
         // The map that holds the point: on a mesh the radius is how far from the mesh the point may
         // lie; on a grid it is a clearance, and the point's own open cell is what holds it.
         const float32 holdRadius = entry.Type == MapType::Grid ? 0.0f : request.AgentRadius;
-        if (!startMap.IsValid() && entry.Map->IsPointNavigable(request.StartX, request.StartY, request.StartZ, holdRadius))
+        if (!startMap.IsValid() && entry.Map->IsPointNavigable(request.Start, holdRadius))
         {
             startMap = handle;
         }
-        if (!endMap.IsValid() && entry.Map->IsPointNavigable(request.EndX, request.EndY, request.EndZ, holdRadius))
+        if (!endMap.IsValid() && entry.Map->IsPointNavigable(request.End, holdRadius))
         {
             endMap = handle;
         }
@@ -409,7 +443,7 @@ PathStatus NavigationWorld::FindPathAcrossLinks(const PathRequest& request, Path
     std::reverse(mapSequence.begin(), mapSequence.end());
 
     // Solve path within each segment and concatenate
-    std::vector<PathPoint> allPoints;
+    std::vector<Mathematics::WorldPosition> allPoints;
 
     for (uint32 s = 0; s < static_cast<uint32>(mapSequence.size()); ++s)
     {
@@ -420,51 +454,25 @@ PathStatus NavigationWorld::FindPathAcrossLinks(const PathRequest& request, Path
         PathRequest segRequest;
         if (s == 0)
         {
-            segRequest.StartX = request.StartX;
-            segRequest.StartY = request.StartY;
-            segRequest.StartZ = request.StartZ;
+            segRequest.Start = request.Start;
         }
         else
         {
             // Start from the link target point
             const auto& link = m_Links[mapSequence[s].LinkIndex].Link;
-            if (link.TargetMap == mapSequence[s].Map)
-            {
-                segRequest.StartX = link.TargetX;
-                segRequest.StartY = link.TargetY;
-                segRequest.StartZ = link.TargetZ;
-            }
-            else
-            {
-                segRequest.StartX = link.SourceX;
-                segRequest.StartY = link.SourceY;
-                segRequest.StartZ = link.SourceZ;
-            }
+            segRequest.Start = link.TargetMap == mapSequence[s].Map ? link.Target : link.Source;
         }
 
         if (s == static_cast<uint32>(mapSequence.size()) - 1)
         {
-            segRequest.EndX = request.EndX;
-            segRequest.EndY = request.EndY;
-            segRequest.EndZ = request.EndZ;
+            segRequest.End = request.End;
         }
         else
         {
             // End at the link source point on this map
             uint32 nextLinkIdx = mapSequence[s + 1].LinkIndex;
             const auto& link = m_Links[nextLinkIdx].Link;
-            if (link.SourceMap == mapSequence[s].Map)
-            {
-                segRequest.EndX = link.SourceX;
-                segRequest.EndY = link.SourceY;
-                segRequest.EndZ = link.SourceZ;
-            }
-            else
-            {
-                segRequest.EndX = link.TargetX;
-                segRequest.EndY = link.TargetY;
-                segRequest.EndZ = link.TargetZ;
-            }
+            segRequest.End = link.SourceMap == mapSequence[s].Map ? link.Source : link.Target;
         }
 
         segRequest.AgentRadius = request.AgentRadius;
@@ -482,7 +490,7 @@ PathStatus NavigationWorld::FindPathAcrossLinks(const PathRequest& request, Path
         uint32 pointCount = m_PathBuffer.GetPointCount(segPath);
         if (pointCount > 0)
         {
-            std::vector<PathPoint> segPoints(pointCount);
+            std::vector<Mathematics::WorldPosition> segPoints(pointCount);
             m_PathBuffer.CopyPoints(segPath, segPoints.data(), pointCount);
             uint32 startIdx = (s > 0) ? 1 : 0;
             for (uint32 p = startIdx; p < pointCount; ++p)
@@ -593,73 +601,36 @@ void NavigationWorld::AutoGenerateBoundaryLinks(NavMapHandle mapA, NavMapHandle 
     // it's adjacent to an edge cell on map B (within tolerance of one cell size)
     const float32 tolerance = std::max(settingsA.CellSize, settingsB.CellSize) * 0.75f;
 
-    // Collect boundary cells from map A
-    struct BoundaryCell
-    {
-        uint32 CellX;
-        uint32 CellZ;
-        float32 WorldX;
-        float32 WorldZ;
-    };
+    const std::vector<BoundaryCell> boundaryCellsA = CollectBoundaryCells(*gridA);
+    std::vector<BoundaryCell> boundaryCellsB = CollectBoundaryCells(*gridB);
 
-    auto collectBoundaryCells = [](const GridMap* grid, const GridSettings& settings) -> std::vector<BoundaryCell>
-    {
-        std::vector<BoundaryCell> cells;
-        cells.reserve((settings.Width + settings.Depth) * 2);
-
-        for (uint32 x = 0; x < settings.Width; ++x)
-        {
-            for (uint32 z = 0; z < settings.Depth; ++z)
-            {
-                if (x == 0 || x == settings.Width - 1 || z == 0 || z == settings.Depth - 1)
-                {
-                    if (grid->IsCellBlocked(x, z))
-                        continue;
-
-                    float32 worldX = 0.0f, worldZ = 0.0f;
-                    grid->CellToWorld(x, z, worldX, worldZ);
-                    cells.push_back({x, z, worldX, worldZ});
-                }
-            }
-        }
-        return cells;
-    };
-
-    auto boundaryCellsA = collectBoundaryCells(gridA, settingsA);
-    auto boundaryCellsB = collectBoundaryCells(gridB, settingsB);
-
-    // Sort B cells by WorldX to enable binary-search narrowing: O(N*log(M) + M*log(M))
+    // Sort B cells by X to enable binary-search narrowing: O(N*log(M) + M*log(M))
     std::sort(boundaryCellsB.begin(), boundaryCellsB.end(),
-              [](const BoundaryCell& a, const BoundaryCell& b) { return a.WorldX < b.WorldX; });
+              [](const BoundaryCell& a, const BoundaryCell& b) { return a.Position.X < b.Position.X; });
 
     const float32 toleranceSq = tolerance * tolerance;
 
     for (const auto& cellA : boundaryCellsA)
     {
-        // Find the range of B cells whose WorldX is within tolerance of cellA.WorldX
-        const float32 minX = cellA.WorldX - tolerance;
-        const float32 maxX = cellA.WorldX + tolerance;
+        // Find the range of B cells whose X is within tolerance of cellA's
+        const float64 minX = cellA.Position.X - tolerance;
+        const float64 maxX = cellA.Position.X + tolerance;
 
         auto lower = std::lower_bound(boundaryCellsB.begin(), boundaryCellsB.end(), minX,
-                                       [](const BoundaryCell& cell, float32 val) { return cell.WorldX < val; });
+                                       [](const BoundaryCell& cell, float64 x) { return cell.Position.X < x; });
 
-        for (auto it = lower; it != boundaryCellsB.end() && it->WorldX <= maxX; ++it)
+        for (auto it = lower; it != boundaryCellsB.end() && it->Position.X <= maxX; ++it)
         {
-            const float32 dx = cellA.WorldX - it->WorldX;
-            const float32 dz = cellA.WorldZ - it->WorldZ;
-            const float32 distSq = dx * dx + dz * dz;
+            const Mathematics::Vector3 offset = cellA.Position - it->Position;
+            const float32 distSq = offset.x * offset.x + offset.z * offset.z;
 
             if (distSq <= toleranceSq)
             {
                 NavLink link;
                 link.SourceMap = mapA;
-                link.SourceX = cellA.WorldX;
-                link.SourceY = gridA->GetCellHeight(cellA.CellX, cellA.CellZ);
-                link.SourceZ = cellA.WorldZ;
+                link.Source = cellA.Position;
                 link.TargetMap = mapB;
-                link.TargetX = it->WorldX;
-                link.TargetY = gridB->GetCellHeight(it->CellX, it->CellZ);
-                link.TargetZ = it->WorldZ;
+                link.Target = it->Position;
                 link.TraversalCost = 1.0f;
                 link.Bidirectional = true;
 
@@ -679,9 +650,40 @@ const PathBuffer& NavigationWorld::GetPathBuffer() const
     return m_PathBuffer;
 }
 
-CrowdManager& NavigationWorld::GetCrowdManager()
+CrowdManager* NavigationWorld::GetCrowd(NavMapHandle handle)
 {
-    return m_CrowdManager;
+    MapEntry* entry = GetMapEntry(handle);
+    return entry && entry->Crowd && entry->Crowd->IsInitialized() ? entry->Crowd.get() : nullptr;
+}
+
+CrowdManager* NavigationWorld::StartCrowd(NavMapHandle handle, uint32 maxAgents)
+{
+    MapEntry* entry = GetMapEntry(handle);
+    if (!entry || entry->Type != MapType::DetourNavMesh)
+        return nullptr;
+    if (!entry->Crowd)
+        entry->Crowd = std::make_unique<CrowdManager>();
+    if (!entry->Crowd->IsInitialized() &&
+        !entry->Crowd->Initialize(*static_cast<DetourNavMap*>(entry->Map.get()), maxAgents))
+        return nullptr;
+    return entry->Crowd.get();
+}
+
+void NavigationWorld::RemoveCrowdAgent(NavMapHandle map, uint32 crowdGeneration, CrowdAgentHandle agent)
+{
+    CrowdManager* crowd = GetCrowd(map);
+    if (!crowd || crowd->GetGeneration() != crowdGeneration)
+        return;
+    crowd->RemoveAgent(agent);
+    if (crowd->GetAgentCount() == 0)
+        crowd->Shutdown();
+}
+
+void NavigationWorld::UpdateCrowds(float32 deltaTime)
+{
+    for (MapEntry& entry : m_Maps)
+        if (entry.Crowd && entry.Crowd->GetAgentCount() > 0)
+            entry.Crowd->Update(deltaTime);
 }
 
 } // namespace GameEngine::Pathfinding

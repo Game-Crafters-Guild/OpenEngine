@@ -3,6 +3,8 @@
 #include "Mathematics/Easing.h"
 #include "Mathematics/Interpolation.h"
 
+#include <limits>
+
 using namespace GameEngine::Math;
 
 // ---------------------------------------------------------------------------
@@ -50,6 +52,52 @@ TEST(MathInterpolation, Clamp01InRange)
 }
 
 // ---------------------------------------------------------------------------
+// MoveTowards
+// ---------------------------------------------------------------------------
+
+TEST(MathInterpolation, MoveTowardsReachesTheTargetWithinOneStep)
+{
+    EXPECT_EQ(MoveTowards(1.0f, 1.5f, 0.5f), 1.5f);
+    EXPECT_EQ(MoveTowards(1.0f, 0.75f, 0.5f), 0.75f);
+    EXPECT_EQ(MoveTowards(2.0f, 2.0f, 0.5f), 2.0f);
+}
+
+TEST(MathInterpolation, MoveTowardsMovesOneStepAndNeverPassesTheTarget)
+{
+    EXPECT_FLOAT_EQ(MoveTowards(0.0f, 10.0f, 3.0f), 3.0f);
+    EXPECT_FLOAT_EQ(MoveTowards(0.0f, -10.0f, 3.0f), -3.0f);
+    EXPECT_EQ(MoveTowards(9.0f, 10.0f, 3.0f), 10.0f);
+    EXPECT_EQ(MoveTowards(-9.0f, -10.0f, 3.0f), -10.0f);
+}
+
+TEST(MathInterpolation, MoveTowardsWithAZeroOrNegativeStepStays)
+{
+    EXPECT_EQ(MoveTowards(1.0f, 5.0f, 0.0f), 1.0f);
+    EXPECT_EQ(MoveTowards(1.0f, 5.0f, -2.0f), 1.0f);
+    EXPECT_EQ(MoveTowards(1.0f, -5.0f, -2.0f), 1.0f);
+}
+
+TEST(MathInterpolation, MoveTowardsWithANaNStepStays)
+{
+    EXPECT_EQ(MoveTowards(1.0f, 5.0f, std::numeric_limits<float>::quiet_NaN()), 1.0f);
+}
+
+TEST(MathInterpolation, MoveTowardsWithAnInfiniteStepReachesTheTarget)
+{
+    EXPECT_EQ(MoveTowards(1.0f, 5.0f, std::numeric_limits<float>::infinity()), 5.0f);
+    EXPECT_EQ(MoveTowards(1.0f, -5.0f, std::numeric_limits<float>::infinity()), -5.0f);
+}
+
+TEST(MathInterpolation, MoveTowardsAcrossADistanceThatOverflowsMovesOneStep)
+{
+    constexpr float kMax = std::numeric_limits<float>::max();
+    EXPECT_EQ(MoveTowards(-kMax, kMax, kMax), 0.0f);
+    EXPECT_EQ(MoveTowards(kMax, -kMax, kMax), 0.0f);
+}
+
+static_assert(MoveTowards(0.0f, 10.0f, 3.0f) == 3.0f, "MoveTowards is usable in a constant expression");
+
+// ---------------------------------------------------------------------------
 // SmoothStep
 // ---------------------------------------------------------------------------
 
@@ -83,11 +131,28 @@ TEST(MathInterpolation, FractWrapsNegativeInputsUpward)
     EXPECT_FLOAT_EQ(Fract(-0.25f), 0.75f);
 }
 
+// The double form keeps the fraction of a large value, which fp32 holds only to about 3e-5 at 390.
+TEST(MathInterpolation, FractOfADoubleKeepsItsFractionPastTheFloatPrecision)
+{
+    EXPECT_NEAR(Fract(300032.0 * 0.0013), 0.0416, 1e-9);
+    EXPECT_DOUBLE_EQ(Fract(-0.25), 0.75);
+}
+
 TEST(MathInterpolation, WrapFoldsIntoThePeriodAndPassesANonPositivePeriod)
 {
     EXPECT_FLOAT_EQ(Wrap(7.0f, 3.0f), 1.0f);
     EXPECT_FLOAT_EQ(Wrap(-1.0f, 3.0f), 2.0f);
     EXPECT_FLOAT_EQ(Wrap(5.0f, 0.0f), 5.0f);
+}
+
+// The double form keeps a remainder that a float loses: 300,032.015625 m has no float, and fmod does not round.
+TEST(MathInterpolation, WrapOfADoubleKeepsTheExactRemainderFarOut)
+{
+    EXPECT_EQ(Wrap(300032.0, 0.234375), 0.125);
+    EXPECT_EQ(Wrap(-300032.0, 0.234375), 0.109375);
+    EXPECT_EQ(Wrap(300032.015625, 0.25), 0.015625);
+    EXPECT_EQ(Wrap(-300032.015625, 0.25), 0.234375);
+    EXPECT_EQ(Wrap(5.0, 0.0), 5.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -248,4 +313,64 @@ TEST(MathInterpolation, CubicBezierBoundaries)
     EXPECT_FLOAT_EQ(CubicBezierEval(0.25f, 0.1f, 0.25f, 1.0f, 1.0f), 1.0f);
     EXPECT_FLOAT_EQ(CubicBezierEval(0.42f, 0.0f, 0.58f, 1.0f, 0.0f), 0.0f);
     EXPECT_FLOAT_EQ(CubicBezierEval(0.42f, 0.0f, 0.58f, 1.0f, 1.0f), 1.0f);
+}
+
+// ---------------------------------------------------------------------------
+// TryFloorToInteger, TryCeilToInteger
+// ---------------------------------------------------------------------------
+
+TEST(MathInterpolation, TryFloorToIntegerRefusesNaNAndTheInfinities)
+{
+    for (const float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                            -std::numeric_limits<float>::infinity()})
+    {
+        int32_t signedOut = 7;
+        uint32_t unsignedOut = 7;
+        EXPECT_FALSE(TryFloorToInteger(bad, signedOut)) << bad;
+        EXPECT_FALSE(TryCeilToInteger(bad, unsignedOut)) << bad;
+        EXPECT_FALSE(TryFloorToInteger(static_cast<double>(bad), signedOut)) << bad;
+        EXPECT_EQ(signedOut, 7);
+        EXPECT_EQ(unsignedOut, 7u);
+    }
+}
+
+TEST(MathInterpolation, TryFloorToIntegerHoldsTheLastFloatBelowEachBoundAndRefusesTheBound)
+{
+    int32_t signedOut = 0;
+    EXPECT_TRUE(TryFloorToInteger(2147483520.0f, signedOut)); // the largest float below 2^31
+    EXPECT_EQ(signedOut, 2147483520);
+    EXPECT_FALSE(TryFloorToInteger(2147483648.0f, signedOut));
+    EXPECT_TRUE(TryFloorToInteger(-2147483648.0f, signedOut));
+    EXPECT_EQ(signedOut, std::numeric_limits<int32_t>::min());
+    EXPECT_FALSE(TryFloorToInteger(-2147483904.0f, signedOut)); // the next float below -2^31
+    EXPECT_TRUE(TryFloorToInteger(2147483647.5, signedOut));
+    EXPECT_EQ(signedOut, std::numeric_limits<int32_t>::max());
+    EXPECT_FALSE(TryFloorToInteger(2147483648.0, signedOut));
+    EXPECT_TRUE(TryFloorToInteger(-2147483648.0, signedOut));
+    EXPECT_EQ(signedOut, std::numeric_limits<int32_t>::min());
+    EXPECT_FALSE(TryFloorToInteger(-2147483649.0, signedOut));
+    EXPECT_TRUE(TryCeilToInteger(2147483646.5, signedOut));
+    EXPECT_EQ(signedOut, std::numeric_limits<int32_t>::max());
+
+    uint32_t unsignedOut = 0;
+    EXPECT_TRUE(TryCeilToInteger(4294967040.0f, unsignedOut)); // the largest float below 2^32
+    EXPECT_EQ(unsignedOut, 4294967040u);
+    EXPECT_FALSE(TryCeilToInteger(4294967296.0f, unsignedOut));
+    EXPECT_FALSE(TryFloorToInteger(-0.5f, unsignedOut));
+    EXPECT_TRUE(TryCeilToInteger(-0.5f, unsignedOut));
+    EXPECT_EQ(unsignedOut, 0u);
+}
+
+TEST(MathInterpolation, TryFloorToIntegerGivesZeroForNegativeZero)
+{
+    int32_t signedOut = 7;
+    uint32_t unsignedOut = 7;
+    EXPECT_TRUE(TryFloorToInteger(-0.0f, signedOut));
+    EXPECT_TRUE(TryCeilToInteger(-0.0f, unsignedOut));
+    EXPECT_EQ(signedOut, 0);
+    EXPECT_EQ(unsignedOut, 0u);
+    EXPECT_TRUE(TryFloorToInteger(-1.5f, signedOut));
+    EXPECT_EQ(signedOut, -2);
+    EXPECT_TRUE(TryCeilToInteger(2.1f, unsignedOut));
+    EXPECT_EQ(unsignedOut, 3u);
 }

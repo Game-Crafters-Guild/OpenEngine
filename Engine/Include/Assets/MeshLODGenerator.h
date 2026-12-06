@@ -6,6 +6,7 @@
 
 namespace GameEngine {
 
+struct ImportedMaterialData;
 struct Mesh;
 struct Vertex;
 
@@ -173,9 +174,9 @@ struct MeshLODs {
 /**
  * @brief Generate simplified LOD index buffers for a mesh.
  *
- * LOD0 is the source index buffer (vertex-cache optimized in place). LOD1..N
- * are produced via meshopt_simplify, falling back to meshopt_simplifySloppy
- * for aggressive levels when enabled.
+ * LOD0 is the source index buffer, unchanged. LOD1..N come from meshopt_simplify,
+ * or meshopt_simplifySloppy for aggressive levels when enabled, in the order the
+ * simplifier gives (OrderShippedLevelsForVertexCache orders what ships).
  *
  * Returns only LOD0 if the mesh is non-triangle topology, has no indices,
  * meshoptimizer support was not compiled in (GE_HAVE_MESHOPTIMIZER), or the
@@ -210,6 +211,12 @@ struct MeshLODGenStats {
  */
 uint32 GenerateMeshLODsInto(Mesh& mesh, const MeshLODConfig& config = {},
                             MeshLODGenStats* outStats = nullptr);
+
+/// @brief Reorder the triangles of LOD0 and every ExtraLODs level of each triangle-list submesh for the
+/// vertex cache, after the LOD chain is final. Triangles, winding and vertices stay the same. A submesh
+/// whose material (MaterialIndex into `materials`) is Blend keeps its authored order.
+void OrderShippedLevelsForVertexCache(Vector<Mesh>& meshes,
+                                      const Vector<ImportedMaterialData>& materials);
 
 /**
  * @brief Test seam for the attribute-honest shell rebuild.

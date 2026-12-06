@@ -33,10 +33,10 @@ class SplineJunctionMarkers
 public:
     void Render(GizmoRenderContext& context, const ECS::World& world, SplineInteractionState& state);
 
-    /// Picks the marker under `ray` and keeps its hover text. Render picks again with this ray
-    /// every frame, so the text follows a junction that forms, changes or goes under a still pointer;
-    /// the text is built again only when the marker, its state or a name in it changes.
-    void UpdateHover(const ECS::World& world, const GizmoRay& ray);
+    /// Picks the marker under the pointer of `event` and keeps its hover text. Render picks again with
+    /// this ray every frame, so the text follows a junction that forms, changes or goes under a still
+    /// pointer; the text is built again only when the marker, its state or a name in it changes.
+    void UpdateHover(const ECS::World& world, const ScenePointerEvent& event);
 
     /// The hover text of the marker under the pointer; empty for none.
     const std::string& GetHoverText() const { return m_HoverText; }
@@ -54,7 +54,8 @@ private:
     // Picks with the kept ray, writes the hovered node, and builds its text when its key changed.
     void RefreshHover(const ECS::World& world);
     // The id of the node whose marker the ray passes through, the nearest to the eye; 0 for none.
-    uint32 Pick(const ECS::World& world, const GizmoRay& ray);
+    // The ray's origin is an offset from `anchor`.
+    uint32 Pick(const ECS::World& world, const GizmoRay& ray, const Mathematics::WorldPosition& anchor);
 
     // When each node id was first drawn; a node first drawn in the world's first frame is old.
     FlatMap<uint32, Seen> m_Seen;
@@ -66,6 +67,7 @@ private:
     // Reused by every pick, so a pointer move allocates nothing once it has grown.
     std::vector<GizmoIconPickSphere> m_PickSpheres;
     GizmoRay m_HoverRay{};
+    Mathematics::WorldPosition m_HoverAnchor{};
     bool m_HasHoverRay = false;
     uint32 m_HoveredNodeId = 0;
     std::string m_HoverText;

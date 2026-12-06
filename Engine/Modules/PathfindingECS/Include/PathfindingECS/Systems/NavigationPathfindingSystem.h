@@ -11,6 +11,11 @@ namespace GameEngine::PathfindingECS
 class NavigationPathfindingSystem : public ECS::ISystem
 {
 public:
+    // Requests are solved once per simulation step, so a request lands at the same tick at any
+    // frame rate, before NavigationMovementSystem moves the agents in the same step.
+    static constexpr ECS::SystemCadence Cadence = ECS::SystemCadence::Simulation;
+    static constexpr ECS::SystemRunsIn RunsIn = ECS::SystemRunsIn::PlayOnly;
+
     const char* GetName() const override { return "NavigationPathfindingSystem"; }
     void Update(ECS::World& world, float32 deltaTime) override;
     // The grid solves read maps without a lock on the world's pool, so no
@@ -24,7 +29,7 @@ public:
     // ceil(backlog / budget) Updates. A PathDirty request waits as Pending with
     // its old path released; a timer refresh (ReplanRequested) keeps walking
     // its path until the solve lands. A count rather than a time, and not
-    // derived from the pool's size, so which requests a frame solves does not
+    // derived from the pool's size, so which requests a step solves does not
     // depend on the machine.
     static constexpr uint32 kDefaultMaxPathSolvesPerFrame = 64;
     // How long a Failed agent waits before retrying. Occupancy no longer fails a

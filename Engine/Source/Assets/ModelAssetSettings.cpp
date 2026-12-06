@@ -2,6 +2,7 @@
 
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "Scene/SceneValue.h"
 
 namespace GameEngine {
 
@@ -44,15 +45,19 @@ ModelAssetSettings ModelAssetSettings::Load(const AssetRegistry& registry,
     std::string value;
     if (registry.TryGetMetaValue(assetPath, kRigKindKey, value))
         ParseRigKindMeta(value, settings.RigKind);
+    value.clear();
+    if (!registry.TryGetMetaValue(assetPath, kHumanoidRigKey, value))
+        return settings;
+    Scene::SceneValue rigRef;
+    if (Scene::ParseValue(value, rigRef) && rigRef.Kind == Scene::SceneValueKind::AssetRef &&
+        !Scene::AssetRefGuid(rigRef).empty())
+    {
+        settings.EditedHumanoidRig = GUID(std::string(Scene::AssetRefGuid(rigRef)));
+        settings.EditedHumanoidRigPath = std::string(Scene::AssetRefPath(rigRef));
+    }
+    if (settings.EditedHumanoidRig.IsNull())
+        settings.UnreadableHumanoidRigValue = value;
     return settings;
-}
-
-bool ModelAssetSettings::Save(AssetRegistry& registry,
-                              const std::filesystem::path& assetPath) const
-{
-    if (assetPath.empty())
-        return false;
-    return registry.SetMetaValue(assetPath, kRigKindKey, RigKindToMeta(RigKind));
 }
 
 ModelAssetSettings LoadModelAssetSettings(AssetManager* assetManager,

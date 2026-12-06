@@ -1,6 +1,6 @@
 #include "Assets/Packages/PackagesIndex.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include <fstream>
 #include <sstream>

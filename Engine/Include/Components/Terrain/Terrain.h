@@ -104,19 +104,14 @@ struct Terrain
     float32 HeightScale = 256.0f;      // world-space vertical scale
 
     // ---- Resolution ----
-    float32 SamplesPerMeter = 2.0f;    // heightmap samples per world unit (higher = finer)
+    float32 SamplesPerMeter = 2.0f;    // heightmap samples per meter (minimum 0.01 on planar terrains; higher = finer)
 
     // ---- Streaming ----
     float32 StreamingRadius = 0.0f;    // tile streaming radius (0 = auto from LOD ranges)
 
     // ---- Planet / domain ----
-    // Domain switches the terrain between a heightmap plane and a cube-sphere
-    // planet. PlanetRadius only applies in Spherical mode. The base procedural
-    // relief lives in the companion TerrainPlanetRelief component (auto-created on
-    // spherical provisioning), not here — it is planet base-noise, not a heightmap
-    // control. The sphere is centered at the WORLD origin: cbt_kernels.comp builds every
-    // sphere vertex as dir * (radius + height), so the entity's transform does not move it.
-    // Grouped under a "Planet" section in the inspector.
+    // Domain switches between a heightmap plane and a cube-sphere planet of PlanetRadius, centered at the entity's
+    // exact position (rotation and scale unread); its base relief is TerrainPlanetRelief. Inspector section "Planet".
     TerrainDomain Domain = TerrainDomain::Planar;
     float32 PlanetRadius = 2000.0f;           // sphere radius (meters), Spherical only
     // The atmosphere height, Spherical only. Read it through TerrainECS::AtmosphereHeightMeters:

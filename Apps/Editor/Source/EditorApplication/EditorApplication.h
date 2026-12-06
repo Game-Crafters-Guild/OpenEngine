@@ -14,6 +14,7 @@
 #include "Platform/Window.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/RenderGraph/RGWindowFrame.h"
+#include "Startup/ChannelJobAfterLoad.h"
 #include "Thumbnails/IThumbnailProvider.h"
 #include "UI/Controls/DockOverlay.h"
 #include "UI/Interaction/Payload.h"
@@ -30,8 +31,12 @@
 #include "EditorVideoPlayerController.h"
 #include "Startup/EditorSessionDescriptor.h"
 #include "Startup/StartupWindowShowGate.h"
+#include "Startup/WindowForegroundRule.h"
+#include "Events/Event.h"
 #include "JobSystem/TaskHandle.h"
 #include "Mathematics/RectInt.h"
+#include "Types/FlatSet.h"
+#include "Types/ScopedSubscription.h"
 
 #include <array>
 #include <chrono>
@@ -41,7 +46,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -190,12 +194,17 @@ class EditorApplication : public Application
     /// Show or activate the named panel in the main editor window.
     /// preferredLeafId optionally hints which existing leaf the new tab should join.
     void OpenPanel(const std::string& panelId, const std::string& preferredLeafId = {});
+    /// True when a path of the editor's own windows may ask the operating system for the focus or
+    /// the foreground now (Startup/WindowForegroundRule.h). Every such path asks this first; when
+    /// it is false, the path does all its other work and leaves the focus where it is.
+    bool MayAskForForeground() const;
 
     // Undo/redo actions (used by hotkeys and native menu items)
     bool CanUndo() const;
     bool CanRedo() const;
-    const char* GetUndoActionName() const; // nullptr if none
-    const char* GetRedoActionName() const; // nullptr if none
+    // The title of the step Undo or Redo takes next, as the Undo History panel shows it; empty for none.
+    std::string GetUndoTitle() const;
+    std::string GetRedoTitle() const;
     void Undo();
     void Redo();
     // Editor toolbar accessor
@@ -325,6 +334,9 @@ class EditorApplication : public Application
         uint64_t rg2LastBeginDeviceStamp = 0;
     };
     std::vector<std::unique_ptr<EditorWindowContext>> m_Windows;
+    // Cancels the windows' pending readbacks on each device rebuild. Declared after m_Windows,
+    // so it is destroyed first and the device never calls into a destroyed editor.
+    ScopedSubscription m_DeviceRebuiltSubscription;
     // The main render services (EngineCore RS == window[0]'s renderCtx RS).
     // 8e: floating windows have PRIVATE per-window RS objects, but every
     // RenderGraph declaration path (spine, pipeline outputs, submit stamps) must use
@@ -334,9 +346,14 @@ class EditorApplication : public Application
     const Editor::FramePhaseHistory& GetFramePhaseHistory() const { return m_FramePhaseRecorder.GetHistory(); }
     // Framebuffer size callback (used by ColorPickerWindow and main window). Public so utilities can wire it.
     void OnFramebufferResized(EditorWindowContext* ctx, int width, int height);
-    void OnFilesDropped(EditorWindowContext* ctx, const std::vector<std::filesystem::path>& paths);
 
   private:
+    // The window's file drag handler (Platform::Window::SetFileDragHandler): one step of a drag of files
+    // from another program, handed to the window's UI drag session.
+    bool OnFileDrag(EditorWindowContext* ctx, const Platform::FileDragEvent& event);
+    // Every window's renderer: the main window's first, then the floating windows'.
+    std::vector<Engine::Renderer::RenderServices*> CollectWindowRenderServices() const;
+
     // The startup jobs hook (EngineCore::SetStartupJobsHook): creates the main window on
     // the main thread, then begins its render device on a startup-channel job. The result
     // waits in m_StartupMainWindow; it stays null when the window cannot be created.
@@ -364,6 +381,9 @@ class EditorApplication : public Application
     std::unique_ptr<Editor::EditorChangeNotifications> m_ChangeNotifications;
     std::unique_ptr<Editor::MarkupEditorBridge> m_MarkupBridge;
     std::unique_ptr<Editor::SceneEditorController> m_SceneEditor;
+    // The quit prompt's Don't Save answer for the scene, recorded when that quit is requested. False for every
+    // other quit: after a Save the scene is clean, and a quit that did not ask leaves the unsaved work unresolved.
+    bool m_QuitDiscardedSceneChanges = false;
     std::unique_ptr<Editor::SceneThumbnailCapture> m_SceneThumbnailCapture;
     std::unique_ptr<Editor::PlayModeManager> m_PlayMode;
     // Moves the keyboard focus to the Game View at Play and back at Stop.
@@ -434,12 +454,13 @@ class EditorApplication : public Application
     // The bottom bar's scripts status (C# and C++); polled for the C# side in Update().
     std::unique_ptr<Editor::ScriptStatusIndicator> m_ScriptStatus;
     uint32_t m_StartupFrameCount = 0;
-    // The startup preloads (a compute job for the UI assets, an "Engine startup" channel
-    // job for the shader packages); OnShutdown waits for both before teardown.
-    JobSystem::TaskHandle m_UiPreload;
     // The main window from BeginMainWindowAndDevice, until Initialize takes it.
     std::unique_ptr<EditorWindowContext> m_StartupMainWindow;
-    JobSystem::TaskHandle m_ShaderPreload;
+    // The startup preloads (a compute job for the UI assets, an "Engine startup" channel
+    // job for the shader packages); OnShutdown waits for the UI preload and stops the shader preload
+    // before teardown.
+    JobSystem::TaskHandle m_UiPreload;
+    ChannelJobAfterLoad m_ShaderPreload;
 
     // In-UI toolbar (play/pause/stop, panel toggles, etc.)
     EditorTopToolbar* m_TopToolbar = nullptr; // owned by the main UI tree
@@ -478,7 +499,7 @@ class EditorApplication : public Application
     void ConsumePackageOverlay(const Editor::EditorOverlayDescriptor& descriptor);
     // Overlay ids already attached to the UI root: attach-once per id — a
     // module reload's re-registration must not stack a second overlay.
-    std::set<std::string> m_AttachedOverlayIds;
+    FlatSet<std::string> m_AttachedOverlayIds;
 
     // UI replay automation configuration (set via ConfigureFromCommandLine).
     std::optional<std::filesystem::path> m_UiReplayScenarioPath;
@@ -496,6 +517,10 @@ class EditorApplication : public Application
     // X and Y apply only when m_WindowHasPosition is true.
     std::optional<Mathematics::RectInt> m_WindowRectOverride;
     bool m_WindowHasPosition = false;
+    // Holds --start-unfocused; MayAskForForeground asks it.
+    Editor::Startup::WindowForegroundRule m_ForegroundRule;
+    // From --refuse-pointer-lock: handed to m_GameViewPointerLock when Initialize makes it.
+    bool m_RefusePointerLock = false;
 
     // Who this session is, stamped in ConfigureFromCommandLine (before Initialize) and
     // never refreshed. Surfaced in the window title and over get_editor_state so that
@@ -529,6 +554,9 @@ class EditorApplication : public Application
     // The status bar's registered items, updated every frame; the application never learns
     // what they are.
     Editor::StatusBarItemRegistry m_StatusBarItems;
+
+    // Abort-purge subscription that drops EditorSDK registry entries before a refused module unmaps.
+    EventSubscription m_EditorModulePurgeSubscription;
 
     // Generic "exit after N frames" (applies even without UI replay).
     std::optional<std::uint64_t> m_ExitAfterFrames;

@@ -11,7 +11,7 @@ namespace GameEngine::Rendering
      * @brief Stamps a hand-built descriptor layout with the image shape its shader declares.
      *
      * A layout written by hand carries binding index, type, count and stage —
-     * everything Vulkan, Metal and D3D12 read. WebGPU validates four more
+     * everything Vulkan and Metal read. WebGPU validates four more
      * things against the shader module and rejects a layout that is silent
      * about them: the storage texel format, the view dimension, the storage
      * access (a `readonly` image is read in WGSL and a write-only entry is

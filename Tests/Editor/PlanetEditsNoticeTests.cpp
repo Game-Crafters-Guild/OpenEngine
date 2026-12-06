@@ -26,7 +26,7 @@ TEST(PlanetEditsNotice, OnlyAPlanetWithEditsTheGpuCannotDrawShowsTheNotice)
         TerrainService::Shutdown();
     TerrainService::Initialize();
     TerrainService& service = TerrainService::Get();
-    constexpr uint32 kPlanet = 7;
+    const ECS::EntityHandle kPlanet(7, 1);
 
     EXPECT_EQ(Editor::DescribeUndrawnPlanetEdits(service, kPlanet, true), "") << "a planet without edits";
 
@@ -58,7 +58,7 @@ TEST(PlanetEditsNotice, TheReducedDetailNoticeFollowsTheFitEachFrame)
     const uint32 slots = 512u;
     std::vector<std::function<void()>> frameRefreshCallbacks;
     EditorUI::InspectorNotice* notice = Editor::AddReducedPlanetSurfaceNotice(
-        parent.get(), [&fit, slots]() { return Editor::DescribeReducedPlanetSurface(fit, slots); },
+        parent.get(), [&fit]() { return Editor::DescribeReducedPlanetSurface(fit, slots); },
         &frameRefreshCallbacks);
     ASSERT_NE(notice, nullptr);
     auto* label = dynamic_cast<Label*>(InspectorLayoutTesting::FindByClass(notice, "inspector-notice-text"));

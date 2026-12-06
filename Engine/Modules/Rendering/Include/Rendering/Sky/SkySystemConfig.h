@@ -21,12 +21,10 @@ struct SkySystemConfig
     // about 0.27 lx above the atmosphere). The same fraction sets the moon's light, its in-scatter in
     // the sky and its disc; the phase scales all three (MoonPhaseIlluminanceFraction).
     float moonLightIlluminanceScale = 2.5e-6f;
-    // The moon's colour at unit luminance, linear Rec.709: sunlight reflected by a surface redder than
-    // grey (lunar B-V 0.92 against the sun's 0.65, Allen's Astrophysical Quantities), a reflectance
-    // rising as lambda^1.1, sampled at the 680, 550 and 440 nm the sky's coefficients use. The
-    // atmosphere reddens it further at moonrise through the same transmittance as the sun.
-    // Includes/moon_disc.glsl carries the same values as GE_MOON_TINT for the sky-view LUT and the disc.
-    ColorLinear moonColor{1.2142f, 0.9614f, 0.7521f};
+    // The color of the moon's light at unit luminance, linear Rec.709. A look value: cooler than the disc's
+    // color (GE_MOON_TINT, Includes/moon_disc.glsl) at the same luminance, so the night is blue in its light.
+    // sky_view_lut.comp carries the same values as GE_MOON_LIGHT_TINT.
+    ColorLinear moonColor{0.758952f, 0.997480f, 1.734748f};
 };
 
 } // namespace Rendering

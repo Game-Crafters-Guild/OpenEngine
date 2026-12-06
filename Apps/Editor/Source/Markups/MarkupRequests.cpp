@@ -6,6 +6,7 @@
 #include "Components/SceneEntityTag.h"
 #include "Components/Spline/SplineComponent.h"
 #include "Components/Transform.h"
+#include "DebugServer/Components/FieldValueReaders.h"
 #include "DebugServer/DebugServerReply.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
@@ -25,16 +26,16 @@
 #include "Mathematics/Vector3.h"
 #include "SceneView/SceneViewFraming.h"
 #include "SceneView/SceneViewController.h"
-#include "UI/ContextMenuLabels.h"
+#include "Serialization/JsonMath.h"
+#include "Types/ColorUtils.h"
 #include "UndoRedo/DuplicateEntitiesCommand.h"
 #include "UndoRedo/EntityComponentsEdit.h"
 #include "UndoRedo/GenericEditUndo.h"
-#include "UndoRedo/MultiEntityComponentSnapshot.h"
+#include "UndoRedo/History/HistoryComponentTargets.h"
 #include "UndoRedo/Spline/SplineUndoHelpers.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -65,7 +66,6 @@ using Components::MarkupRegionMember;
 using Components::MarkupVolume;
 using Components::MarkupVolumeShape;
 using MarkupECS::MarkupService;
-using Mathematics::Vector2;
 
 constexpr const char* kCreateMarkupLabel = "Create Mark-up";
 constexpr const char* kUpdateMarkupLabel = "Update Mark-up";
@@ -77,7 +77,7 @@ constexpr const char* kSizeRefusal = "halfExtents must be [x, y, z] in meters, a
 struct VolumeGeometry
 {
     MarkupVolumeShape Shape = MarkupVolumeShape::Box;
-    Mathematics::Vector3 Center{};
+    Mathematics::WorldPosition Center{};
     Mathematics::Vector3 HalfExtents{};
     Mathematics::Quaternion Rotation{};
     float Radius = 0.0f; // of the bounding sphere
@@ -136,18 +136,9 @@ std::string TagName(uint32 id)
     return tag ? tag->Name : std::string();
 }
 
-json Vector3Json(const Mathematics::Vector3& v)
+json WorldPositionJson(const Mathematics::WorldPosition& p)
 {
-    return json::array({v.x, v.y, v.z});
-}
-
-bool ReadVector3(const json& value, Mathematics::Vector3& out)
-{
-    if (!value.is_array() || value.size() != 3 || !value[0].is_number() || !value[1].is_number() ||
-        !value[2].is_number())
-        return false;
-    out = Mathematics::Vector3(value[0].get<float>(), value[1].get<float>(), value[2].get<float>());
-    return true;
+    return json::array({p.X, p.Y, p.Z});
 }
 
 VolumeGeometry ReadGeometry(const ECS::World& world, ECS::EntityHandle entity)
@@ -158,7 +149,7 @@ VolumeGeometry ReadGeometry(const ECS::World& world, ECS::EntityHandle entity)
     if (const auto* transform = world.GetComponent<Components::Transform>(entity))
     {
         const Mathematics::Vector3 scale = transform->GetScale();
-        geometry.Center = transform->GetPosition() - Mathematics::WorldPosition{};
+        geometry.Center = transform->GetPosition();
         geometry.Rotation = transform->GetRotation();
         if (geometry.Shape == MarkupVolumeShape::Sphere)
         {
@@ -194,7 +185,8 @@ std::size_t ReadableEntryCount(const MarkupECS::MarkupNotes* notes)
     }));
 }
 
-// A path's line as the Scene View draws it, on the ground; empty without a display.
+// A path's line as the Scene View draws it, on the ground, in its display's frame; empty without
+// a display.
 std::span<const Mathematics::Vector3> PathDrapedLine(const MarkupRequestContext& context, ECS::EntityHandle path)
 {
     const MarkupECS::MarkupRegionDisplayCache::Entry* display = ResolveMarkupDisplayNow(*context.World, *context.Bridge, path);
@@ -205,9 +197,13 @@ std::span<const Mathematics::Vector3> PathDrapedLine(const MarkupRequestContext&
 // reports and markup_frame fits.
 std::optional<MarkupWorldVolume> PathFrameVolume(const MarkupRequestContext& context, ECS::EntityHandle path)
 {
-    const std::vector<Mathematics::Vector3> knots = PathWorldPoints(*context.World, path);
-    const std::span<const Mathematics::Vector3> draped = PathDrapedLine(context, path);
-    const std::span<const Mathematics::Vector3> points = draped.empty() ? std::span<const Mathematics::Vector3>(knots) : draped;
+    using Mathematics::Vector3;
+    const MarkupECS::MarkupRegionDisplayCache::Entry* display =
+        ResolveMarkupDisplayNow(*context.World, *context.Bridge, path);
+    // Without a display the knots are in the path's own frame (PathFrameKnots).
+    const PathKnots knots = display ? PathKnots{} : PathFrameKnots(*context.World, path);
+    const std::span<const Vector3> points =
+        display ? std::span<const Vector3>(display->Ground.Outline) : std::span<const Vector3>(knots.Points);
     if (points.empty())
         return std::nullopt;
     Mathematics::Vector3 min = points.front();
@@ -219,10 +215,11 @@ std::optional<MarkupWorldVolume> PathFrameVolume(const MarkupRequestContext& con
     }
     MarkupWorldVolume volume;
     volume.Shape = MarkupVolumeShape::Sphere;
-    volume.Center = (min + max) * 0.5f;
+    volume.Anchor = display ? display->GroundKey.Anchor : knots.Anchor;
+    volume.FrameCenter = (min + max) * 0.5f;
     volume.BoundingRadius = std::max((max - min).Length() * 0.5f, 1.0f);
     volume.HalfExtents = Mathematics::Vector3(volume.BoundingRadius, volume.BoundingRadius, volume.BoundingRadius);
-    volume.TopY = max.y;
+    volume.FrameTopY = max.y;
     return volume;
 }
 
@@ -235,7 +232,7 @@ json BuildRow(const MarkupRequestContext& context, ECS::EntityHandle entity)
 
     const auto* name = world.GetComponent<Components::Name>(entity);
     const auto* sceneTag = world.GetComponent<Components::SceneEntityTag>(entity);
-    Mathematics::Vector3 center = geometry.Center;
+    Mathematics::WorldPosition center = geometry.Center;
     float radius = geometry.Radius;
     const char* kind = world.GetComponent<MarkupVolume>(entity) ? "volume" : "unknown";
     if (world.GetComponent<MarkupRegion>(entity))
@@ -249,10 +246,10 @@ json BuildRow(const MarkupRequestContext& context, ECS::EntityHandle entity)
     {
         kind = "path";
         const std::optional<MarkupWorldVolume> extent = PathFrameVolume(context, entity);
-        center = extent ? extent->Center : geometry.Center;
+        center = extent ? extent->Anchor + extent->FrameCenter : geometry.Center;
         radius = extent ? extent->BoundingRadius : 0.0f;
     }
-    return json{{"entityId", entity.id},
+    return json{{"entityId", EntityJson(entity)},
                 {"tag", sceneTag ? std::string(sceneTag->View()) : std::string()},
                 {"title", name ? std::string(name->View()) : std::string()},
                 {"kind", kind},
@@ -265,20 +262,21 @@ json BuildRow(const MarkupRequestContext& context, ECS::EntityHandle entity)
                 {"revision", markup.Revision},
                 {"hidden", context.Bridge->IsHidden(world, entity)},
                 {"hasUpdate", context.Bridge->HasUnseenUpdate(world, entity)},
-                {"center", Vector3Json(center)},
+                {"center", WorldPositionJson(center)},
                 {"radius", radius},
                 {"entryCount", ReadableEntryCount(notes)},
-                {"color", ContextMenuLabels::ArgbToHexRGB(MarkupDisplayArgb(markup))}};
+                {"color", ColorUtils::FormatHexColor(MarkupDisplayArgb(markup), ColorUtils::HexColorForm::Rgb)}};
 }
 
 // The mark-up `params.entityId` names, or a refusal naming the fix.
 std::optional<json> ResolveMarkup(const MarkupRequestContext& context, const json& params,
                                   ECS::EntityHandle& outEntity)
 {
-    if (!params.contains("entityId") || !params["entityId"].is_number_unsigned() ||
-        params["entityId"].get<uint64>() > std::numeric_limits<uint32>::max())
+    if (!params.contains("entityId"))
         return Refusal("Missing entityId: pass the entityId markup_list returned");
-    outEntity = ECS::EntityHandle(params["entityId"].get<uint32>());
+    std::string error;
+    if (!ReadEntityJson(params["entityId"], "entityId", outEntity, error))
+        return RefuseRequest(error);
     if (!context.World->IsValid(outEntity) || !context.World->GetComponent<Markup>(outEntity))
         return Refusal("No mark-up has that entityId; call markup_list for the current ones");
     return std::nullopt;
@@ -371,13 +369,13 @@ bool HasSize(MarkupVolumeShape shape, const Mathematics::Vector3& halfExtents)
 
 // The transform a volume of `shape` centered at `center` with `halfExtents` has; a
 // sphere takes its radius from halfExtents.x.
-Components::Transform VolumeTransform(MarkupVolumeShape shape, const Mathematics::Vector3& center,
+Components::Transform VolumeTransform(MarkupVolumeShape shape, const Mathematics::WorldPosition& center,
                                       const Mathematics::Vector3& halfExtents, const Mathematics::Quaternion& rotation)
 {
     const Mathematics::Vector3 scale = shape == MarkupVolumeShape::Sphere
                                            ? Mathematics::Vector3(halfExtents.x, halfExtents.x, halfExtents.x) * 2.0f
                                            : halfExtents * 2.0f;
-    return Components::Transform::FromTRS(Mathematics::WorldPosition::FromVector3(center), rotation, scale);
+    return Components::Transform::FromTRS(center, rotation, scale);
 }
 
 std::optional<json> ReadRotation(const json& value, Mathematics::Quaternion& outRotation)
@@ -422,11 +420,7 @@ json EntryJson(const MarkupECS::MarkupEntry& entry)
         }
         out["changes"] = std::move(changes);
         if (entry.ColorArgb != 0)
-        {
-            char hex[8];
-            std::snprintf(hex, sizeof(hex), "#%06X", static_cast<unsigned>(entry.ColorArgb & 0x00FFFFFFu));
-            out["color"] = hex;
-        }
+            out["color"] = ColorUtils::FormatHexColor(entry.ColorArgb, ColorUtils::HexColorForm::Rgb);
     }
     return out;
 }
@@ -445,18 +439,18 @@ struct NewMarkup
 // A path's parts as markup_create reads them.
 struct NewPath
 {
-    std::vector<Mathematics::Vector3> Points;
+    std::vector<Mathematics::WorldPosition> Points;
     Spline::SplineType Type = Spline::SplineType::Linear;
 };
 
 // A region's parts as markup_create reads them.
 struct NewRegion
 {
-    std::vector<Vector2> Knots;
+    RegionOutline Outline;
     Spline::SplineType Type = Spline::SplineType::Linear;
     float32 ExtrudeHeight = 8.0f;
     std::vector<MarkupRegionMember> Members;
-    std::vector<std::vector<Vector2>> Exclusions;
+    std::vector<RegionOutline> Exclusions;
 };
 
 ECS::EntityHandle AddMarkupEntity(ECS::World& world, const NewMarkup& added, int64 nowUnix)
@@ -496,12 +490,12 @@ std::string FreeNumberedTitle(ECS::World& world, const std::string& head, std::s
     }
 }
 
-// One Exclude region per polygon, parented under `region` (placed by `regionWorld`), titled
+// One Exclude region per polygon, parented under `region` (at the world pose `regionPose`), titled
 // after it with the next index no mark-up's title uses, by the same author with the same status;
 // the new entities are appended to `created` and returned as Exclude members.
 std::vector<MarkupRegionMember> AddExclusionRegions(ECS::World& world, ECS::EntityHandle region,
-                                                    const Mathematics::Matrix4x4& regionWorld, const NewMarkup& parent,
-                                                    std::span<const std::vector<Vector2>> exclusions,
+                                                    const Components::WorldTransform& regionPose,
+                                                    const NewMarkup& parent, std::span<const RegionOutline> exclusions,
                                                     float32 extrudeHeight, int64 nowUnix,
                                                     std::vector<ECS::EntityHandle>& created)
 {
@@ -512,15 +506,13 @@ std::vector<MarkupRegionMember> AddExclusionRegions(ECS::World& world, ECS::Enti
         NewMarkup exclusion = parent;
         exclusion.Title = FreeNumberedTitle(world, parent.Title, " exclusion", index);
         exclusion.Description.clear();
-        const RegionPlacement placement = NewRegionPlacement(exclusions[i], regionWorld, regionWorld[3].y);
+        const RegionPlacement placement = NewRegionPlacement(exclusions[i], &regionPose, regionPose.Position.Y);
         exclusion.Transform = placement.Local;
         const ECS::EntityHandle entity = AddMarkupEntity(world, exclusion, nowUnix);
         if (!entity.IsValid())
             continue;
         world.AddComponentImmediate(entity, Components::Parent{region});
-        AddRegionParts(world, entity,
-                       placement.World.ToMatrix4x4(placement.World.GetPosition() - Mathematics::WorldPosition{}),
-                       exclusions[i], Spline::SplineType::Linear, extrudeHeight);
+        AddRegionParts(world, entity, placement.World, exclusions[i], Spline::SplineType::Linear, extrudeHeight);
         created.push_back(entity);
         members.push_back({entity, MarkupMemberMode::Exclude});
     }
@@ -550,7 +542,7 @@ std::optional<json> ReadNewRegion(const MarkupRequestContext& context, const jso
 {
     if (!params.contains("outline"))
         return Refusal("Missing outline: pass [[x, z], ...] in meters, 3 to 256 points in order around the area");
-    if (auto refusal = ReadRegionOutline(params["outline"], out.Knots))
+    if (auto refusal = ReadRegionOutline(params["outline"], out.Outline))
         return RefuseRequest(*refusal);
     if (params.contains("type"))
     {
@@ -587,9 +579,8 @@ void AddRegionMarkup(ECS::World& world, const NewMarkup& added, const NewRegion&
     if (!entity.IsValid())
         return;
     created.push_back(entity);
-    const Mathematics::Matrix4x4 placed =
-        added.Transform.ToMatrix4x4(added.Transform.GetPosition() - Mathematics::WorldPosition{});
-    AddRegionParts(world, entity, placed, region.Knots, region.Type, region.ExtrudeHeight);
+    const Components::WorldTransform placed = RootPose(added.Transform);
+    AddRegionParts(world, entity, placed, region.Outline, region.Type, region.ExtrudeHeight);
     std::vector<MarkupRegionMember> members = region.Members;
     const std::vector<MarkupRegionMember> exclusions = AddExclusionRegions(
         world, entity, placed, added, region.Exclusions, region.ExtrudeHeight, nowUnix, created);
@@ -612,9 +603,7 @@ void AddNewMarkup(ECS::World& world, const NewMarkup& added, const NewRegion* re
     if (!entity.IsValid())
         return;
     if (path)
-        AddPathParts(world, entity,
-                     added.Transform.ToMatrix4x4(added.Transform.GetPosition() - Mathematics::WorldPosition{}),
-                     path->Points, path->Type);
+        AddPathParts(world, entity, RootPose(added.Transform), path->Points, path->Type);
     else
         world.AddComponentImmediate(entity, MarkupVolume{shape, {}});
     created.push_back(entity);
@@ -676,8 +665,8 @@ namespace
 
 struct RegionGroundRange
 {
-    float32 Min = 0.0f;
-    float32 Max = 0.0f;
+    float64 Min = 0.0;
+    float64 Max = 0.0;
 };
 
 // The lowest and highest heights the region stands on: its display's ground (its walls' feet and
@@ -687,16 +676,19 @@ std::optional<RegionGroundRange> ReadRegionGroundRange(const MarkupRequestContex
     const MarkupECS::MarkupRegionDisplayCache::Entry* display = ResolveMarkupDisplayNow(*context.World, *context.Bridge, region);
     if (!display)
         return std::nullopt;
-    RegionGroundRange range{std::numeric_limits<float32>::max(), std::numeric_limits<float32>::lowest()};
+    float32 low = std::numeric_limits<float32>::max();
+    float32 high = std::numeric_limits<float32>::lowest();
     for (const std::vector<Mathematics::Vector3>* points : {&display->Ground.Outline, &display->Ground.LidPoints})
     {
         for (const Mathematics::Vector3& point : *points)
         {
-            range.Min = std::min(range.Min, point.y);
-            range.Max = std::max(range.Max, point.y);
+            low = std::min(low, point.y);
+            high = std::max(high, point.y);
         }
     }
-    return range;
+    // The heights are in the display's frame.
+    const float64 base = display->GroundKey.Anchor.Y;
+    return RegionGroundRange{base + low, base + high};
 }
 
 } // namespace
@@ -738,8 +730,8 @@ json GetMarkup(const MarkupRequestContext& context, const json& params)
     const VolumeGeometry geometry = ReadGeometry(*context.World, entity);
     const glm::quat& rotation = geometry.Rotation.GetGLM();
     row["shape"] = json{{"shape", ShapeName(geometry.Shape)},
-                        {"center", Vector3Json(geometry.Center)},
-                        {"halfExtents", Vector3Json(geometry.HalfExtents)},
+                        {"center", WorldPositionJson(geometry.Center)},
+                        {"halfExtents", Serialization::ToJson(geometry.HalfExtents)},
                         {"rotation", json::array({rotation.x, rotation.y, rotation.z, rotation.w})}};
     return SceneRevision(*context.World, json{{"markup", row}});
 }
@@ -778,9 +770,11 @@ json CreateMarkup(const MarkupRequestContext& context, const json& params)
     {
         if (const auto refusal = ReadNewRegion(context, params, region))
             return *refusal;
+        const Mathematics::Vector2 label = MarkupECS::RegionLabelPoint(region.Outline.Knots);
         const float32 groundY =
-            MarkupTerrainHeightAt(*context.World, MarkupECS::RegionLabelPoint(region.Knots)).value_or(0.0f);
-        added.Transform = NewRegionPlacement(region.Knots, Mathematics::Matrix4x4::Identity(), groundY).Local;
+            MarkupTerrainHeightAt(*context.World, region.Outline.Frame + Mathematics::Vector3(label.x, 0.0f, label.y))
+                .value_or(0.0f);
+        added.Transform = NewRegionPlacement(region.Outline, nullptr, groundY).Local;
     }
     else
     {
@@ -789,12 +783,15 @@ json CreateMarkup(const MarkupRequestContext& context, const json& params)
             if (const auto refusal = ResolveShape(params["shape"], shape))
                 return *refusal;
         }
-        Mathematics::Vector3 center{};
-        Mathematics::Vector3 halfExtents{};
-        if (!params.contains("center") || !ReadVector3(params["center"], center))
+        Mathematics::WorldPosition center{};
+        if (!params.contains("center"))
             return Refusal("Missing center: pass [x, y, z] in meters");
-        if (!params.contains("halfExtents") || !ReadVector3(params["halfExtents"], halfExtents) ||
-            !HasSize(shape, halfExtents))
+        std::string centerError;
+        if (!ReadWorldPositionValue(params["center"], "center", center, centerError))
+            return RefuseRequest(std::move(centerError));
+        const std::optional<Mathematics::Vector3> halfExtents =
+            params.contains("halfExtents") ? Serialization::TryReadVector3(params["halfExtents"]) : std::nullopt;
+        if (!halfExtents || !HasSize(shape, *halfExtents))
             return Refusal(kSizeRefusal);
         Mathematics::Quaternion rotation{};
         if (params.contains("rotation"))
@@ -802,7 +799,7 @@ json CreateMarkup(const MarkupRequestContext& context, const json& params)
             if (const auto refusal = ReadRotation(params["rotation"], rotation))
                 return *refusal;
         }
-        added.Transform = VolumeTransform(shape, center, halfExtents, rotation);
+        added.Transform = VolumeTransform(shape, center, *halfExtents, rotation);
     }
 
     added.Component.Status = Components::kMarkupStatusProposed;
@@ -836,8 +833,9 @@ json CreateMarkup(const MarkupRequestContext& context, const json& params)
             // applied and captures the stamped bytes: undo removes the entities, redo revives
             // the same handles (which find their notes and outlines again) and stamps the redo.
             context.Undo->CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
-                kCreateMarkupLabel, &world, context.Notifications, created,
-                StampRedoOfCreate(context.Bridge, &world, created.front()), nullptr));
+                kCreateMarkupLabel, NewEntitiesKind::Created, &world, context.Notifications, created,
+                StampRedoOfCreate(context.Bridge, &world, created.front()), nullptr),
+                Editor::WorldStructureNotifier(context.Notifications, &world));
         });
     }
     else
@@ -848,14 +846,15 @@ json CreateMarkup(const MarkupRequestContext& context, const json& params)
     if (created.empty())
         return Refusal("The world refused a new entity");
 
-    NotifyWorldStructure(context.Notifications, &world);
+    if (!context.Undo)
+        NotifyWorldStructure(context.Notifications, &world);
     const ECS::EntityHandle entity = created.front();
-    json answer{{"entityId", entity.id}, {"markup", BuildRow(context, entity)}};
+    json answer{{"entityId", EntityJson(entity)}, {"markup", BuildRow(context, entity)}};
     if (created.size() > 1)
     {
         json exclusions = json::array();
         for (std::size_t i = 1; i < created.size(); ++i)
-            exclusions.push_back(created[i].id);
+            exclusions.push_back(EntityJson(created[i]));
         answer["exclusionIds"] = std::move(exclusions);
     }
     return SceneRevision(world, std::move(answer));
@@ -971,8 +970,7 @@ void RecordRegionWrite(const MarkupRequestContext& context, UndoRedoService::Sna
     if (!edit)
     {
         write();
-        if (target.Notify)
-            target.Notify(EditorChangeNotifications::ChangeKind::UndoRedo);
+        target.Notify(EditorChangeNotifications::ChangeKind::UndoRedo);
         return;
     }
     edit.Preview(write);
@@ -985,15 +983,15 @@ struct RegionUpdate
 {
     bool Convert = false; // a volume becomes a region (kind: "region")
     std::optional<ConvertedPath> ToPath; // a volume becomes a path (kind: "path" with points)
-    std::optional<std::vector<Vector2>> Knots;
+    std::optional<RegionOutline> Outline;
     std::optional<Spline::SplineType> Type;
     std::optional<float32> ExtrudeHeight;
     std::optional<std::vector<MarkupRegionMember>> Members;
-    std::vector<std::vector<Vector2>> Exclusions;
+    std::vector<RegionOutline> Exclusions;
 
     bool Any() const
     {
-        return Convert || ToPath || Knots || Type || ExtrudeHeight || Members || !Exclusions.empty();
+        return Convert || ToPath || Outline || Type || ExtrudeHeight || Members || !Exclusions.empty();
     }
 };
 
@@ -1058,8 +1056,8 @@ std::optional<json> ReadRegionUpdate(const MarkupRequestContext& context, const 
 
     if (params.contains("outline"))
     {
-        out.Knots.emplace();
-        if (auto refusal = ReadRegionOutline(params["outline"], *out.Knots))
+        out.Outline.emplace();
+        if (auto refusal = ReadRegionOutline(params["outline"], *out.Outline))
             return RefuseRequest(*refusal);
     }
     if (params.contains("type"))
@@ -1074,12 +1072,12 @@ std::optional<json> ReadRegionUpdate(const MarkupRequestContext& context, const 
         if (auto refusal = ReadExtrudeHeight(params["extrudeHeight"], *out.ExtrudeHeight))
             return RefuseRequest(*refusal);
     }
-    if (out.Convert && !out.Knots)
+    if (out.Convert && !out.Outline)
     {
         const auto box = BoxAsRegion(world, entity);
         if (!box)
             return Refusal("Converting a sphere takes an outline: pass outline [[x, z], ...]");
-        out.Knots = box->Knots;
+        out.Outline = box->Outline;
         if (!out.ExtrudeHeight)
             out.ExtrudeHeight = box->ExtrudeHeight;
     }
@@ -1115,7 +1113,7 @@ std::vector<MarkupRegionMember> CurrentMembers(const ECS::World& world, ECS::Ent
 // The new Exclude regions under `region` and their place in its member list, as one undo step:
 // undo detaches them and removes them, redo brings both back.
 void AddExclusionsToRegion(const MarkupRequestContext& context, ECS::EntityHandle region, MarkupAuthor author,
-                           std::span<const std::vector<Vector2>> exclusions, int64 nowUnix)
+                           std::span<const RegionOutline> exclusions, int64 nowUnix)
 {
     ECS::World& world = *context.World;
     NewMarkup parent;
@@ -1124,12 +1122,12 @@ void AddExclusionsToRegion(const MarkupRequestContext& context, ECS::EntityHandl
     parent.Component.Color[0] = parent.Component.Color[1] = parent.Component.Color[2] = parent.Component.Color[3] = 0.0f;
     parent.Author = author;
     const float32 height = world.GetComponent<MarkupRegion>(region)->ExtrudeHeight;
-    const Mathematics::Matrix4x4 regionWorld = MarkupPlacement(world, region);
+    const Components::WorldTransform regionPose = MarkupPose(world, region);
     std::vector<ECS::EntityHandle> created;
     std::vector<MarkupRegionMember> members = CurrentMembers(world, region);
     const auto attach = [&]() {
         const std::vector<MarkupRegionMember> added =
-            AddExclusionRegions(world, region, regionWorld, parent, exclusions, height, nowUnix, created);
+            AddExclusionRegions(world, region, regionPose, parent, exclusions, height, nowUnix, created);
         members.insert(members.end(), added.begin(), added.end());
     };
     if (!context.Undo)
@@ -1143,11 +1141,11 @@ void AddExclusionsToRegion(const MarkupRequestContext& context, ECS::EntityHandl
         if (created.empty())
             return;
         context.Undo->CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
-            kExclusionsLabel, &world, context.Notifications, created, nullptr, nullptr));
+            kExclusionsLabel, NewEntitiesKind::Created, &world, context.Notifications, created, nullptr, nullptr),
+            Editor::WorldStructureNotifier(context.Notifications, &world));
         UndoRedoService::InteractiveEdit edit = context.Undo->BeginInteractiveEdit(
             kExclusionsLabel, MultiEntityUndo::MakeComponentSnapshotTarget(
-                                  &world, {region}, ECS::GetComponentTypeId<MarkupRegion>(), context.Notifications,
-                                  kExclusionsLabel));
+                                  &world, {region}, ECS::GetComponentTypeId<MarkupRegion>(), context.Notifications));
         edit.Preview([&]() { SetRegionMembers(world, region, members); });
         edit.Commit();
     });
@@ -1173,7 +1171,7 @@ void ApplyRegionUpdate(const MarkupRequestContext& context, ECS::EntityHandle en
     {
         auto command = std::make_unique<ConvertMarkupShapeCommand>(
             kConvertToRegionLabel, world, entity, context.Notifications,
-            ConvertedRegion{*update.Knots, update.Type.value_or(Spline::SplineType::Linear),
+            ConvertedRegion{*update.Outline, update.Type.value_or(Spline::SplineType::Linear),
                             update.ExtrudeHeight.value_or(8.0f)});
         if (context.Undo)
             context.Undo->Execute(std::move(command));
@@ -1181,17 +1179,14 @@ void ApplyRegionUpdate(const MarkupRequestContext& context, ECS::EntityHandle en
             command->Do();
     }
     else if (const auto* spline = world.GetComponent<Components::SplineComponent>(entity);
-             spline && (update.Knots || update.Type))
+             spline && (update.Outline || update.Type))
     {
         const SplineECS::SplineHandle handle(spline->SplineDataIndex, spline->SplineDataGeneration);
         RecordRegionWrite(context,
                           SplineUndo::MakeSplineEditableSnapshotTarget(SplineECS::SplineService::TryGet(), handle,
-                                                                       &world, entity, context.Notifications,
-                                                                       kUpdateMarkupLabel),
+                                                                       &world, entity, context.Notifications),
                           [&]() {
-                              RewriteRegionOutline(world, entity,
-                                                   update.Knots ? std::span<const Vector2>(*update.Knots)
-                                                                : std::span<const Vector2>(),
+                              RewriteRegionOutline(world, entity, update.Outline.value_or(RegionOutline{}),
                                                    update.Type);
                           });
     }
@@ -1202,7 +1197,7 @@ void ApplyRegionUpdate(const MarkupRequestContext& context, ECS::EntityHandle en
         RecordRegionWrite(context,
                           MultiEntityUndo::MakeComponentSnapshotTarget(&world, {entity},
                                                                        ECS::GetComponentTypeId<MarkupRegion>(),
-                                                                       context.Notifications, kUpdateMarkupLabel),
+                                                                       context.Notifications),
                           [&]() {
                               if (update.ExtrudeHeight && !update.Convert)
                                   world.GetComponentForWrite<MarkupRegion>(entity)->ExtrudeHeight = *update.ExtrudeHeight;
@@ -1213,7 +1208,8 @@ void ApplyRegionUpdate(const MarkupRequestContext& context, ECS::EntityHandle en
     if (!update.Exclusions.empty())
     {
         AddExclusionsToRegion(context, entity, author, update.Exclusions, nowUnix);
-        NotifyWorldStructure(context.Notifications, &world);
+        if (!context.Undo)
+            NotifyWorldStructure(context.Notifications, &world);
     }
 }
 
@@ -1275,11 +1271,16 @@ json UpdateMarkup(const MarkupRequestContext& context, const json& params)
     VolumeGeometry& geometry = update.Geometry;
     geometry = ReadGeometry(*context.World, entity);
     update.Moves = params.contains("center") || params.contains("halfExtents") || params.contains("rotation") || update.Shape;
-    if (params.contains("center") && !ReadVector3(params["center"], geometry.Center))
-        return Refusal("center must be [x, y, z] in meters");
-    if (params.contains("halfExtents") &&
-        (!ReadVector3(params["halfExtents"], geometry.HalfExtents) || !HasSize(update.Shape.value_or(geometry.Shape), geometry.HalfExtents)))
-        return Refusal(kSizeRefusal);
+    std::string centerError;
+    if (params.contains("center") && !ReadWorldPositionValue(params["center"], "center", geometry.Center, centerError))
+        return RefuseRequest(std::move(centerError));
+    if (params.contains("halfExtents"))
+    {
+        const std::optional<Mathematics::Vector3> halfExtents = Serialization::TryReadVector3(params["halfExtents"]);
+        if (!halfExtents || !HasSize(update.Shape.value_or(geometry.Shape), *halfExtents))
+            return Refusal(kSizeRefusal);
+        geometry.HalfExtents = *halfExtents;
+    }
     if (params.contains("rotation"))
     {
         if (const auto refusal = ReadRotation(params["rotation"], geometry.Rotation))
@@ -1378,10 +1379,11 @@ std::optional<MarkupWorldVolume> RegionFrameVolume(const ECS::World& world, ECS:
     const float32 halfHeight = 0.5f * world.GetComponent<MarkupRegion>(region)->ExtrudeHeight;
     MarkupWorldVolume volume;
     volume.Shape = MarkupVolumeShape::Sphere;
-    volume.Center = extent->Center + Mathematics::Vector3(0.0f, halfHeight, 0.0f);
+    volume.Anchor = extent->Center.FrameAnchor();
+    volume.FrameCenter = (extent->Center - volume.Anchor) + Mathematics::Vector3(0.0f, halfHeight, 0.0f);
     volume.BoundingRadius = std::hypot(extent->Radius, halfHeight);
     volume.HalfExtents = Mathematics::Vector3(volume.BoundingRadius, volume.BoundingRadius, volume.BoundingRadius);
-    volume.TopY = volume.Center.y + halfHeight;
+    volume.FrameTopY = volume.FrameCenter.y + halfHeight;
     return volume;
 }
 
@@ -1401,14 +1403,15 @@ json ContainsInMarkup(const MarkupRequestContext& context, const json& params)
         return Refusal("Missing points: pass [[x, z], ...] (or [x, y, z], y ignored) in meters");
     if (params["points"].size() > kMaxContainsPoints)
         return RefuseRequest("At most " + std::to_string(kMaxContainsPoints) + " points per call; split the rest");
-    std::vector<Vector2> points;
+    std::vector<Mathematics::WorldPosition> points;
     points.reserve(params["points"].size());
     for (const json& point : params["points"])
     {
         if (!point.is_array() || (point.size() != 2 && point.size() != 3) ||
             !std::all_of(point.begin(), point.end(), [](const json& part) { return part.is_number(); }))
             return Refusal("Each point is [x, z] (or [x, y, z], y ignored) in meters");
-        points.emplace_back(point[0].get<float32>(), point[point.size() - 1].get<float32>());
+        points.push_back(
+            Mathematics::WorldPosition{point[0].get<float64>(), 0.0, point[point.size() - 1].get<float64>()});
     }
 
     const ECS::World& world = *context.World;
@@ -1424,7 +1427,7 @@ json ContainsInMarkup(const MarkupRequestContext& context, const json& params)
         return Refusal("The mark-up covers no ground yet: a region needs an outline of three points or more");
     json inside = json::array();
     std::size_t count = 0;
-    for (const Vector2& point : points)
+    for (const Mathematics::WorldPosition& point : points)
     {
         const bool in = area ? area->Contains(point) : footprint->Contains(point);
         count += in ? 1 : 0;
@@ -1453,8 +1456,13 @@ json FrameMarkup(const MarkupRequestContext& context, const json& params, SceneV
         return *refusal;
 
     Mathematics::Vector3 direction(1.0f, -0.5f, 1.0f);
-    if (params.contains("direction") && !ReadVector3(params["direction"], direction))
-        return Refusal("direction must be [x, y, z], from the camera toward the mark-up");
+    if (params.contains("direction"))
+    {
+        const std::optional<Mathematics::Vector3> parsedDirection = Serialization::TryReadVector3(params["direction"]);
+        if (!parsedDirection)
+            return Refusal("direction must be [x, y, z], from the camera toward the mark-up");
+        direction = *parsedDirection;
+    }
     const std::optional<MarkupWorldVolume> volume = ReadMarkupFrameVolume(context, entity);
     if (!volume)
         return Refusal("The mark-up has no shape to frame; a region needs an outline of three points or more");
@@ -1465,10 +1473,12 @@ json FrameMarkup(const MarkupRequestContext& context, const json& params, SceneV
             return Refusal("distance must be a positive number of meters");
         distance = params["distance"].get<float>();
     }
-    if (!ComputeLookAtPose(volume->Center, direction, distance, outPose))
+    const Mathematics::WorldPosition target = volume->Anchor + volume->FrameCenter;
+    if (!ComputeLookAtPose(target, direction, distance, outPose))
         return Refusal("direction has no length");
-    return SceneRevision(*context.World, json{{"position", json::array({outPose.Pos[0], outPose.Pos[1], outPose.Pos[2]})},
-                                              {"target", Vector3Json(volume->Center)},
+    const Mathematics::WorldPosition& position = outPose.Position;
+    return SceneRevision(*context.World, json{{"position", WorldPositionJson(position)},
+                                              {"target", WorldPositionJson(target)},
                                               {"yawDeg", outPose.YawDeg},
                                               {"pitchDeg", outPose.PitchDeg},
                                               {"distance", outPose.Distance}});
@@ -1501,7 +1511,7 @@ json SetMarkupsVisible(const MarkupRequestContext& context, const json& params)
     context.Bridge->SetHidden(*context.World, targets, hidden);
     json states = json::array();
     for (const ECS::EntityHandle entity : targets)
-        states.push_back(json{{"entityId", entity.id}, {"hidden", hidden}});
+        states.push_back(json{{"entityId", EntityJson(entity)}, {"hidden", hidden}});
     return SceneRevision(*context.World, json{{"markups", states}});
 }
 

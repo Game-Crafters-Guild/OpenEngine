@@ -22,9 +22,16 @@
 #include "Logger/Logger.h"
 
 #include "ECSModules/Rendering/SkeletonStore.h"
-#include "ECSModules/Rendering/ClipStore.h"
 #include "Animation/Skeleton/SkeletonData.h"
+#include "Mathematics/Interpolation.h"
+#include "Mathematics/Matrix4x4.h"
+#include "Mathematics/MatrixOps.h"
+#include "Mathematics/Quaternion.h"
+#include "Mathematics/Vector3.h"
+#include "Types/FlatMap.h"
+#include "Types/PathUtils.h"
 #include "Types/StringId.h"
+#include "Types/Types.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,9 +39,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <optional>
+#include <span>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -62,6 +71,9 @@ namespace GameEngine
 
 #if defined(GE_HAVE_FBTBLEND)
 
+// Defined in Engine/Source/ThirdParty/fbtBlend/fbtBlend.cpp, where fbtBinTables is complete.
+FBTtype FindBlendMemoryTypeId(fbtFile& file, const char* name);
+
 namespace
 {
 
@@ -71,6 +83,18 @@ constexpr short kOB_EMPTY    = 0;
 constexpr short kOB_MESH     = 1;
 constexpr short kOB_ARMATURE = 25;
 
+// Blender Material DNA enum values from `DNA_material_types.h`.
+constexpr char kBlendMethodClip = 3;
+constexpr char kBlendMethodBlend = 5;
+constexpr char kSurfaceRenderMethodForward = 1;
+constexpr int kBlender280Version = 280;
+
+constexpr float kDefaultDiffuseChannel = 0.8f;
+constexpr float kDefaultSpecularChannel = 0.2f;
+constexpr float kDefaultShininess = 32.0f;
+constexpr float kDefaultRoughness = 0.5f;
+constexpr float kDefaultAlphaCutoff = 0.5f;
+
 // Blender's linear unit is metres natively (no cm->m conversion like FBX).
 constexpr float kBlenderUnitScale = 1.0f;
 
@@ -78,177 +102,340 @@ constexpr float kBlenderUnitScale = 1.0f;
 // The four canonical converters: one helper per conversion kind, no variants.
 // ---------------------------------------------------------------
 
-void ConvertBlendVec3Position(const float src[3], float unitScale,
-                              const ModelImport::AxisConversion& c, float* outXYZ)
+Mathematics::Vector3 ConvertBlendVec3Position(const Mathematics::Vector3& source, float unitScale,
+                                              const ModelImport::AxisConversion& conversion)
 {
-    const ModelImport::Vec3 v = ModelImport::ConvertVec3({src[0], src[1], src[2]}, c, unitScale);
-    outXYZ[0] = v.x;
-    outXYZ[1] = v.y;
-    outXYZ[2] = v.z;
+    const ModelImport::Vec3 converted =
+        ModelImport::ConvertVec3({source.x, source.y, source.z}, conversion, unitScale);
+    return Mathematics::Vector3(converted.x, converted.y, converted.z);
 }
 
-// Quaternion: Blender DNA is (W, X, Y, Z); engine is (X, Y, Z, W). Reorder
-// first, then the same ConvertQuat LoadFBX / clip keys use.
-void ConvertBlendQuat(const float srcWXYZ[4], const ModelImport::AxisConversion& c, float* outXYZW)
+// Convert a Blender-space quaternion into engine space through ModelImport::ConvertQuat.
+Mathematics::Quaternion ConvertBlendQuat(const Mathematics::Quaternion& source,
+                                         const ModelImport::AxisConversion& conversion)
 {
-    const ModelImport::Quat q = ModelImport::ConvertQuat(
-        {srcWXYZ[1], srcWXYZ[2], srcWXYZ[3], srcWXYZ[0]}, c);
-    outXYZW[0] = q.x;
-    outXYZW[1] = q.y;
-    outXYZW[2] = q.z;
-    outXYZW[3] = q.w;
+    const glm::quat& raw = source.GetGLM();
+    const ModelImport::Quat converted = ModelImport::ConvertQuat({raw.x, raw.y, raw.z, raw.w}, conversion);
+    return Mathematics::Quaternion(converted.w, converted.x, converted.y, converted.z);
 }
 
-void ConvertBlendVec3Scale(const float src[3], const ModelImport::AxisConversion& c, float* outXYZ)
+Mathematics::Vector3 ConvertBlendVec3Scale(const Mathematics::Vector3& source,
+                                           const ModelImport::AxisConversion& conversion)
 {
-    const ModelImport::Vec3 v = ModelImport::ConvertScale({src[0], src[1], src[2]}, c);
-    outXYZ[0] = v.x;
-    outXYZ[1] = v.y;
-    outXYZ[2] = v.z;
+    const ModelImport::Vec3 converted = ModelImport::ConvertScale({source.x, source.y, source.z}, conversion);
+    return Mathematics::Vector3(converted.x, converted.y, converted.z);
 }
 
-// Blender DNA stores Bone::arm_mat as row-major float[4][4] (mat[row][col],
-// translation in the last row). Convert the 3x3 and translation through the
-// same C R C^T / C t path ConvertAffine uses for FBX.
-void StoreBlendMatrixAsColumnMajorTargetSpace(const float src[4][4], float unitScale,
-                                              const ModelImport::AxisConversion& c, float* out16)
+// Boundary: write engine vectors and quaternions into raw float fields on Vertex and AnimKeyframe.
+void StoreVec3(const Mathematics::Vector3& value, std::span<float, 3> outXYZ)
 {
-    const float src3x3[3][3] = {
-        {src[0][0], src[0][1], src[0][2]},
-        {src[1][0], src[1][1], src[1][2]},
-        {src[2][0], src[2][1], src[2][2]},
+    outXYZ[0] = value.x;
+    outXYZ[1] = value.y;
+    outXYZ[2] = value.z;
+}
+
+void StoreQuatXYZW(const Mathematics::Quaternion& value, std::span<float, 4> outXYZW)
+{
+    const glm::quat& raw = value.GetGLM();
+    outXYZW[0] = raw.x;
+    outXYZW[1] = raw.y;
+    outXYZW[2] = raw.z;
+    outXYZW[3] = raw.w;
+}
+
+Mathematics::Quaternion NormalizeQuatOrKeep(const Mathematics::Quaternion& quat)
+{
+    constexpr float kMinQuatLengthSquared = 1e-12f;
+    const glm::quat& raw = quat.GetGLM();
+    if (glm::dot(raw, raw) > kMinQuatLengthSquared)
+        return quat.Normalized();
+    return quat;
+}
+
+// Boundary: Blender DNA stores Bone::arm_mat as row-major float[4][4] with translation in row 3;
+// ModelImport::ConvertAffine takes row-major float[3][3] and writes column-major float[16].
+Mathematics::Matrix4x4 ConvertBlendMatrixToTargetSpace(const float source[4][4], float unitScale,
+                                                       const ModelImport::AxisConversion& conversion)
+{
+    const float source3x3[3][3] = {
+        {source[0][0], source[0][1], source[0][2]},
+        {source[1][0], source[1][1], source[1][2]},
+        {source[2][0], source[2][1], source[2][2]},
     };
-    ModelImport::ConvertAffine(src3x3, src[3][0], src[3][1], src[3][2], c, unitScale, out16);
+    Mathematics::Matrix4x4 converted;
+    ModelImport::ConvertAffine(source3x3, source[3][0], source[3][1], source[3][2],
+                               conversion, unitScale, converted.Data());
+    return converted;
 }
 
-void StoreIdentityColumnMajor(float* out16)
+Mathematics::Matrix4x4 InvertOrIdentity(const Mathematics::Matrix4x4& matrix)
 {
-    std::memset(out16, 0, 16 * sizeof(float));
-    out16[0] = out16[5] = out16[10] = out16[15] = 1.0f;
+    constexpr float kMinDeterminant = 1e-20f;
+    const float determinant = glm::determinant(matrix.GetGLM());
+    if (!std::isfinite(determinant) || std::fabs(determinant) < kMinDeterminant)
+        return Mathematics::Matrix4x4::Identity();
+    return Mathematics::Inverse(matrix);
 }
 
-bool InvertColumnMajor4x4(const float* m, float* invOut)
+struct RestTransformTRS
 {
-    // Adapted from MESA glm gluInvertMatrix; column-major in/out.
-    float inv[16];
-    inv[0] =  m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
-    inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
-    inv[8] =  m[4]*m[ 9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[ 9];
-    inv[12]= -m[4]*m[ 9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[ 9];
-    inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
-    inv[5] =  m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
-    inv[9] = -m[0]*m[ 9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[ 9];
-    inv[13]=  m[0]*m[ 9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[ 9];
-    inv[2] =  m[1]*m[ 6]*m[15] - m[1]*m[ 7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[ 7] - m[13]*m[3]*m[ 6];
-    inv[6] = -m[0]*m[ 6]*m[15] + m[0]*m[ 7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[ 7] + m[12]*m[3]*m[ 6];
-    inv[10]=  m[0]*m[ 5]*m[15] - m[0]*m[ 7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[ 7] - m[12]*m[3]*m[ 5];
-    inv[14]= -m[0]*m[ 5]*m[14] + m[0]*m[ 6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[ 6] + m[12]*m[2]*m[ 5];
-    inv[3] = -m[1]*m[ 6]*m[11] + m[1]*m[ 7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[ 9]*m[2]*m[ 7] + m[ 9]*m[3]*m[ 6];
-    inv[7] =  m[0]*m[ 6]*m[11] - m[0]*m[ 7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[ 8]*m[2]*m[ 7] - m[ 8]*m[3]*m[ 6];
-    inv[11]= -m[0]*m[ 5]*m[11] + m[0]*m[ 7]*m[ 9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[ 9] - m[ 8]*m[1]*m[ 7] + m[ 8]*m[3]*m[ 5];
-    inv[15]=  m[0]*m[ 5]*m[10] - m[0]*m[ 6]*m[ 9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[ 9] + m[ 8]*m[1]*m[ 6] - m[ 8]*m[2]*m[ 5];
-    const float det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
-    if (std::fabs(det) < 1e-20f)
-        return false;
-    const float invDet = 1.0f / det;
-    for (int i = 0; i < 16; ++i)
-        invOut[i] = inv[i] * invDet;
-    return true;
-}
+    Mathematics::Vector3 Translation;
+    Mathematics::Quaternion Rotation = Mathematics::Quaternion::Identity();
+    Mathematics::Vector3 Scale{1.0f, 1.0f, 1.0f};
+};
 
-// Decompose a column-major translation+rotation matrix to TRS components.
-// Assumes uniform-or-near-uniform scale (Blender bone arm_mat is rigid +
-// uniform-scale by construction unless the artist pushes scale into rest).
-void DecomposeRestTRS(const float m[16], float outT[3], float outQuatXYZW[4], float outS[3])
+// Decompose a column-major affine rest matrix into translation, unit rotation, and per-axis scale.
+RestTransformTRS DecomposeRestTRS(const Mathematics::Matrix4x4& matrix)
 {
-    outT[0] = m[12];
-    outT[1] = m[13];
-    outT[2] = m[14];
+    constexpr float kMinScale = 1e-8f;
+    RestTransformTRS result;
+    result.Translation = Mathematics::Vector3(matrix[3].x, matrix[3].y, matrix[3].z);
 
-    // Extract per-axis scale from column lengths.
-    float scaleX = std::sqrt(m[0]*m[0] + m[1]*m[1] + m[2]*m[2]);
-    float scaleY = std::sqrt(m[4]*m[4] + m[5]*m[5] + m[6]*m[6]);
-    float scaleZ = std::sqrt(m[8]*m[8] + m[9]*m[9] + m[10]*m[10]);
-    if (scaleX < 1e-8f) scaleX = 1.0f;
-    if (scaleY < 1e-8f) scaleY = 1.0f;
-    if (scaleZ < 1e-8f) scaleZ = 1.0f;
+    const Mathematics::Vector3 axisX(matrix[0].x, matrix[0].y, matrix[0].z);
+    const Mathematics::Vector3 axisY(matrix[1].x, matrix[1].y, matrix[1].z);
+    const Mathematics::Vector3 axisZ(matrix[2].x, matrix[2].y, matrix[2].z);
 
-    outS[0] = scaleX;
-    outS[1] = scaleY;
-    outS[2] = scaleZ;
+    const float rawScaleX = axisX.Length();
+    const float rawScaleY = axisY.Length();
+    const float rawScaleZ = axisZ.Length();
+    const float scaleX = rawScaleX < kMinScale ? 1.0f : rawScaleX;
+    const float scaleY = rawScaleY < kMinScale ? 1.0f : rawScaleY;
+    const float scaleZ = rawScaleZ < kMinScale ? 1.0f : rawScaleZ;
+    result.Scale = Mathematics::Vector3(scaleX, scaleY, scaleZ);
 
-    // Normalize rotation columns.
-    const float r00 = m[0]/scaleX, r10 = m[1]/scaleX, r20 = m[2]/scaleX;
-    const float r01 = m[4]/scaleY, r11 = m[5]/scaleY, r21 = m[6]/scaleY;
-    const float r02 = m[8]/scaleZ, r12 = m[9]/scaleZ, r22 = m[10]/scaleZ;
+    if (rawScaleX < kMinScale || rawScaleY < kMinScale || rawScaleZ < kMinScale)
+    {
+        result.Rotation = Mathematics::Quaternion::Identity();
+        return result;
+    }
 
-    // Standard rotation-matrix to quaternion (Shoemake).
-    const float trace = r00 + r11 + r22;
-    float qx, qy, qz, qw;
-    if (trace > 0.0f)
-    {
-        const float s = std::sqrt(trace + 1.0f) * 2.0f;
-        qw = 0.25f * s;
-        qx = (r21 - r12) / s;
-        qy = (r02 - r20) / s;
-        qz = (r10 - r01) / s;
-    }
-    else if (r00 > r11 && r00 > r22)
-    {
-        const float s = std::sqrt(1.0f + r00 - r11 - r22) * 2.0f;
-        qw = (r21 - r12) / s;
-        qx = 0.25f * s;
-        qy = (r01 + r10) / s;
-        qz = (r02 + r20) / s;
-    }
-    else if (r11 > r22)
-    {
-        const float s = std::sqrt(1.0f + r11 - r00 - r22) * 2.0f;
-        qw = (r02 - r20) / s;
-        qx = (r01 + r10) / s;
-        qy = 0.25f * s;
-        qz = (r12 + r21) / s;
-    }
-    else
-    {
-        const float s = std::sqrt(1.0f + r22 - r00 - r11) * 2.0f;
-        qw = (r10 - r01) / s;
-        qx = (r02 + r20) / s;
-        qy = (r12 + r21) / s;
-        qz = 0.25f * s;
-    }
-    outQuatXYZW[0] = qx;
-    outQuatXYZW[1] = qy;
-    outQuatXYZW[2] = qz;
-    outQuatXYZW[3] = qw;
+    const glm::mat3 rotationMatrix(
+        glm::vec3(axisX / scaleX),
+        glm::vec3(axisY / scaleY),
+        glm::vec3(axisZ / scaleZ));
+    result.Rotation = Mathematics::Quaternion(glm::quat_cast(rotationMatrix)).Normalized();
+    return result;
 }
 
-// Multiply two column-major 4x4 matrices: out = a * b.
-void Multiply4x4(const float* a, const float* b, float* out)
-{
-    float tmp[16];
-    for (int row = 0; row < 4; ++row)
-    {
-        for (int col = 0; col < 4; ++col)
-        {
-            float s = 0.0f;
-            for (int k = 0; k < 4; ++k)
-                s += a[k*4 + row] * b[col*4 + k];
-            tmp[col*4 + row] = s;
-        }
-    }
-    std::memcpy(out, tmp, 16 * sizeof(float));
-}
-
-// Strip Blender's two-character ID name prefix ("OB", "ME", "AR", ...).
-// The DNA `ID.name` is stored as `<TT><actual-name>\0` where TT is the type
-// code and the printable name starts at index 2.
+// Strip Blender's two-character ID name prefix ("OB", "ME", "AR", "MA", ...).
+// DNA ID.name holds `<TT><name>\0` in a fixed `sizeof(Blender::ID::name)` buffer.
 std::string StripIdPrefix(const char* idName)
 {
     if (!idName) return {};
-    if (std::strlen(idName) < 2) return std::string(idName);
-    return std::string(idName + 2);
+    const size_t length = strnlen(idName, sizeof(Blender::ID::name));
+    if (length < 2) return std::string(idName, length);
+    return std::string(idName + 2, length - 2);
 }
+
+float FiniteOr(float value, float fallback)
+{
+    return std::isfinite(value) ? value : fallback;
+}
+
+ImportedMaterialData MakeDefaultBlendMaterial()
+{
+    ImportedMaterialData material{};
+    material.Name = "DefaultMaterial";
+    material.DiffuseColor[0] = kDefaultDiffuseChannel;
+    material.DiffuseColor[1] = kDefaultDiffuseChannel;
+    material.DiffuseColor[2] = kDefaultDiffuseChannel;
+    material.DiffuseColor[3] = 1.0f;
+    material.SpecularColor[0] = kDefaultSpecularChannel;
+    material.SpecularColor[1] = kDefaultSpecularChannel;
+    material.SpecularColor[2] = kDefaultSpecularChannel;
+    material.Shininess = kDefaultShininess;
+    material.Metallic = 0.0f;
+    material.Roughness = kDefaultRoughness;
+    material.AlphaMode = AlphaMode::Opaque;
+    material.AlphaCutoff = kDefaultAlphaCutoff;
+    return material;
+}
+
+// Convert a Blender Material datablock into ImportedMaterialData.
+// Blender 4.2+ stores surface_render_method; Blender 2.8-4.1 stores blend_method.
+ImportedMaterialData ConvertBlendMaterial(const Blender::Material& source,
+                                          int fileVersion,
+                                          uint32 fallbackIndex)
+{
+    ImportedMaterialData material = MakeDefaultBlendMaterial();
+    const std::string strippedName = StripIdPrefix(source.id.name);
+    material.Name = strippedName.empty()
+        ? ("Material_" + std::to_string(fallbackIndex))
+        : strippedName;
+
+    material.DiffuseColor[0] = std::max(0.0f, FiniteOr(source.r, kDefaultDiffuseChannel));
+    material.DiffuseColor[1] = std::max(0.0f, FiniteOr(source.g, kDefaultDiffuseChannel));
+    material.DiffuseColor[2] = std::max(0.0f, FiniteOr(source.b, kDefaultDiffuseChannel));
+    const float rawAlpha = fileVersion < kBlender280Version ? source.alpha : source.a;
+    material.DiffuseColor[3] = Math::Clamp01(FiniteOr(rawAlpha, 1.0f));
+
+    material.Metallic = Math::Clamp01(FiniteOr(source.metallic, 0.0f));
+    material.Roughness = Math::Clamp01(FiniteOr(source.roughness, kDefaultRoughness));
+
+    if (source.surface_render_method == kSurfaceRenderMethodForward ||
+        source.blend_method == kBlendMethodBlend)
+    {
+        material.AlphaMode = AlphaMode::Blend;
+    }
+    else if (source.blend_method == kBlendMethodClip)
+    {
+        material.AlphaMode = AlphaMode::Mask;
+        material.AlphaCutoff = Math::Clamp01(FiniteOr(source.alpha_threshold, kDefaultAlphaCutoff));
+    }
+    else
+    {
+        material.AlphaMode = AlphaMode::Opaque;
+    }
+
+    return material;
+}
+
+struct BlendChunkLengthEntry
+{
+    const void* Block = nullptr;
+    size_t Bytes = 0;
+};
+
+using BlendChunkLengthList = std::vector<BlendChunkLengthEntry>;
+using BlendMaterialAddressList = std::vector<const Blender::Material*>;
+
+// Index parsed fbtBlend chunks by linked memory address so array and datablock reads stay in bounds.
+BlendChunkLengthList BuildBlendChunkLengthList(const fbtList& chunks)
+{
+    BlendChunkLengthList chunkLengths;
+    for (const fbtFile::MemoryChunk* node = reinterpret_cast<const fbtFile::MemoryChunk*>(chunks.first);
+         node != nullptr;
+         node = node->m_next)
+    {
+        if (node->m_newBlock != nullptr)
+            chunkLengths.push_back({node->m_newBlock, static_cast<size_t>(node->m_chunk.m_len)});
+    }
+    std::sort(chunkLengths.begin(), chunkLengths.end(),
+              [](const BlendChunkLengthEntry& lhs, const BlendChunkLengthEntry& rhs)
+              {
+                  return std::less<const void*>{}(lhs.Block, rhs.Block);
+              });
+    return chunkLengths;
+}
+
+size_t FindChunkBytes(const BlendChunkLengthList& chunkLengths, const void* block)
+{
+    if (block == nullptr)
+        return 0;
+    const auto it = std::lower_bound(
+        chunkLengths.begin(), chunkLengths.end(), block,
+        [](const BlendChunkLengthEntry& entry, const void* key)
+        {
+            return std::less<const void*>{}(entry.Block, key);
+        });
+    if (it == chunkLengths.end() || it->Block != block)
+        return 0;
+    return it->Bytes;
+}
+
+constexpr FBTtype kInvalidBlendTypeId = static_cast<FBTtype>(-1);
+
+// Collect converted Material datablock addresses from the parser chunk list
+// whose block code is MA, whose memory struct type is Material, and whose
+// linked length holds a full Blender::Material.
+BlendMaterialAddressList BuildValidBlendMaterials(const fbtList& chunks, FBTtype materialTypeId)
+{
+    constexpr FBTuint32 kMaterialChunkCode = static_cast<FBTuint32>(FBT_ID2('M', 'A'));
+    BlendMaterialAddressList validMaterials;
+    if (materialTypeId == kInvalidBlendTypeId)
+        return validMaterials;
+    for (const fbtFile::MemoryChunk* node =
+             reinterpret_cast<const fbtFile::MemoryChunk*>(chunks.first);
+         node != nullptr;
+         node = node->m_next)
+    {
+        if (node->m_newBlock != nullptr &&
+            (node->m_flag & fbtFile::MemoryChunk::BLK_CONVERTED) != 0 &&
+            node->m_chunk.m_code == kMaterialChunkCode &&
+            node->m_newTypeId == materialTypeId &&
+            static_cast<size_t>(node->m_chunk.m_len) >= sizeof(Blender::Material))
+        {
+            validMaterials.push_back(reinterpret_cast<const Blender::Material*>(node->m_newBlock));
+        }
+    }
+    std::sort(validMaterials.begin(), validMaterials.end(), std::less<const Blender::Material*>{});
+    return validMaterials;
+}
+
+bool IsValidBlendMaterial(const BlendMaterialAddressList& validMaterials,
+                          const Blender::Material* material)
+{
+    return material != nullptr &&
+           std::binary_search(validMaterials.begin(), validMaterials.end(),
+                              material, std::less<const Blender::Material*>{});
+}
+
+// Resolve a material slot from the owning Object when linked to object data,
+// otherwise from the Mesh datablock. Returns null for empty, out-of-range, or invalid targets.
+const Blender::Material* ResolveSlotMaterial(const Blender::Mesh* meshData,
+                                             const Blender::Object* meshOwner,
+                                             int slot,
+                                             const BlendChunkLengthList& chunkLengths,
+                                             const BlendMaterialAddressList& validMaterials)
+{
+    if (slot < 0)
+        return nullptr;
+
+    const size_t slotIndex = static_cast<size_t>(slot);
+    if (meshOwner != nullptr && slot < meshOwner->totcol && meshOwner->matbits != nullptr)
+    {
+        const size_t matbitsBytes = FindChunkBytes(chunkLengths, meshOwner->matbits);
+        if (slotIndex < matbitsBytes && meshOwner->matbits[slotIndex] != 0)
+        {
+            const size_t ownerSlots = FindChunkBytes(chunkLengths, meshOwner->mat) / sizeof(Blender::Material*);
+            if (meshOwner->mat != nullptr && slotIndex < ownerSlots)
+            {
+                const Blender::Material* candidate = meshOwner->mat[slotIndex];
+                return IsValidBlendMaterial(validMaterials, candidate) ? candidate : nullptr;
+            }
+            return nullptr;
+        }
+    }
+
+    if (meshData == nullptr || slot >= meshData->totcol || meshData->mat == nullptr)
+        return nullptr;
+
+    const size_t meshSlots = FindChunkBytes(chunkLengths, meshData->mat) / sizeof(Blender::Material*);
+    if (slotIndex >= meshSlots)
+        return nullptr;
+    const Blender::Material* candidate = meshData->mat[slotIndex];
+    return IsValidBlendMaterial(validMaterials, candidate) ? candidate : nullptr;
+}
+
+// Deduplicates imported Blender materials by datablock address and creates one
+// shared default opaque material when a mesh has no material or an empty/invalid slot.
+struct BlendMaterialTable
+{
+    Vector<ImportedMaterialData>& Materials;
+    const BlendMaterialAddressList& ValidMaterials;
+    FlatMap<const Blender::Material*, uint32> MaterialIndices;
+    std::optional<uint32> DefaultMaterialIndex;
+    int FileVersion = 0;
+
+    uint32 Resolve(const Blender::Material* source)
+    {
+        if (!IsValidBlendMaterial(ValidMaterials, source))
+        {
+            if (!DefaultMaterialIndex.has_value())
+            {
+                DefaultMaterialIndex = static_cast<uint32>(Materials.size());
+                Materials.push_back(MakeDefaultBlendMaterial());
+            }
+            return *DefaultMaterialIndex;
+        }
+        if (const uint32* existing = MaterialIndices.Find(source))
+            return *existing;
+        const uint32 index = static_cast<uint32>(Materials.size());
+        Materials.push_back(ConvertBlendMaterial(*source, FileVersion, index));
+        MaterialIndices.InsertOrAssign(source, index);
+        return index;
+    }
+};
 
 // Walk a fbtList of Bone* and recursively flatten into a parent-indexed
 // SkeletonData. Returns the number of bones added to the output arrays.
@@ -262,7 +449,7 @@ struct BoneAccumulator
     std::vector<float>& InverseBind;
     std::vector<float>& BindPose;
     std::vector<std::string>& BoneNames;
-    std::unordered_map<const Blender::Bone*, uint32>& BoneToIndex;
+    FlatMap<const Blender::Bone*, uint32>& BoneToIndex;
     float UnitScale;
     const ModelImport::AxisConversion* Conv = nullptr;
 };
@@ -274,55 +461,43 @@ void AccumulateBoneSubtree(BoneAccumulator& acc,
     if (!bone) return;
 
     const uint32 index = static_cast<uint32>(acc.Parent.size());
-    acc.BoneToIndex.emplace(bone, index);
+    acc.BoneToIndex.InsertOrAssign(bone, index);
     acc.Parent.push_back(parentIndex);
 
-    // Bone::arm_mat is the bone's world-space rest transform (armature space)
-    // as a row-major float[4][4]. Convert to engine column-major target space
-    // and use that as the "world rest" — the inverse is the bind matrix.
-    float armColumnMajor[16];
-    StoreBlendMatrixAsColumnMajorTargetSpace(bone->arm_mat, acc.UnitScale, *acc.Conv, armColumnMajor);
+    // Bone::arm_mat is the bone's armature-space rest transform as row-major float[4][4].
+    const Mathematics::Matrix4x4 armMatrix =
+        ConvertBlendMatrixToTargetSpace(bone->arm_mat, acc.UnitScale, *acc.Conv);
 
-    // Inverse-bind matrix: GPU palette wants the matrix that takes a
-    // mesh-local vertex into bone-local space. Mesh root world = identity in
-    // armature local space, so InverseBind = inverse(armWorld).
-    float inverseBindColumnMajor[16];
-    if (!InvertColumnMajor4x4(armColumnMajor, inverseBindColumnMajor))
-        StoreIdentityColumnMajor(inverseBindColumnMajor);
+    // InverseBind maps mesh-local vertices into bone-local space: inverse(armWorld).
+    const Mathematics::Matrix4x4 inverseBindMatrix = InvertOrIdentity(armMatrix);
 
-    // BindPose = armWorld (used by the same skinning math as the FBX path).
-    acc.BindPose.insert(acc.BindPose.end(), armColumnMajor, armColumnMajor + 16);
-    acc.InverseBind.insert(acc.InverseBind.end(), inverseBindColumnMajor, inverseBindColumnMajor + 16);
+    // SkeletonData stores BindPose and InverseBind as flat column-major float[16] runs.
+    acc.BindPose.insert(acc.BindPose.end(), armMatrix.Data(), armMatrix.Data() + 16);
+    acc.InverseBind.insert(acc.InverseBind.end(), inverseBindMatrix.Data(), inverseBindMatrix.Data() + 16);
 
-    // Local rest matrix: relative to parent. local = parent.armWorld^-1 * armWorld.
-    float localColumnMajor[16];
+    // Local rest matrix relative to parent: local = inverse(parent.armWorld) * armWorld.
+    Mathematics::Matrix4x4 localMatrix = armMatrix;
     if (parentIndex >= 0)
     {
-        const float* parentArm = acc.BindPose.data() + static_cast<size_t>(parentIndex) * 16u;
-        float parentInv[16];
-        if (!InvertColumnMajor4x4(parentArm, parentInv))
-            StoreIdentityColumnMajor(parentInv);
-        Multiply4x4(parentInv, armColumnMajor, localColumnMajor);
+        const Mathematics::Matrix4x4 parentInverseBind =
+            Mathematics::Matrix4x4::FromColumnMajor(acc.InverseBind.data() + static_cast<size_t>(parentIndex) * 16u);
+        localMatrix = parentInverseBind * armMatrix;
     }
-    else
-    {
-        std::memcpy(localColumnMajor, armColumnMajor, sizeof(localColumnMajor));
-    }
-    acc.RestLocalMatrix.insert(acc.RestLocalMatrix.end(), localColumnMajor, localColumnMajor + 16);
+    acc.RestLocalMatrix.insert(acc.RestLocalMatrix.end(), localMatrix.Data(), localMatrix.Data() + 16);
 
     // Decompose local matrix to TRS for sample-time channel application.
-    float trs_t[3], trs_q[4], trs_s[3];
-    DecomposeRestTRS(localColumnMajor, trs_t, trs_q, trs_s);
-    acc.RestTranslation.push_back(trs_t[0]);
-    acc.RestTranslation.push_back(trs_t[1]);
-    acc.RestTranslation.push_back(trs_t[2]);
-    acc.RestRotation.push_back(trs_q[0]);
-    acc.RestRotation.push_back(trs_q[1]);
-    acc.RestRotation.push_back(trs_q[2]);
-    acc.RestRotation.push_back(trs_q[3]);
-    acc.RestScale.push_back(trs_s[0]);
-    acc.RestScale.push_back(trs_s[1]);
-    acc.RestScale.push_back(trs_s[2]);
+    const RestTransformTRS restTrs = DecomposeRestTRS(localMatrix);
+    const glm::quat& restQuat = restTrs.Rotation.GetGLM();
+    acc.RestTranslation.push_back(restTrs.Translation.x);
+    acc.RestTranslation.push_back(restTrs.Translation.y);
+    acc.RestTranslation.push_back(restTrs.Translation.z);
+    acc.RestRotation.push_back(restQuat.x);
+    acc.RestRotation.push_back(restQuat.y);
+    acc.RestRotation.push_back(restQuat.z);
+    acc.RestRotation.push_back(restQuat.w);
+    acc.RestScale.push_back(restTrs.Scale.x);
+    acc.RestScale.push_back(restTrs.Scale.y);
+    acc.RestScale.push_back(restTrs.Scale.z);
 
     acc.BoneNames.emplace_back(bone->name);
 
@@ -348,6 +523,27 @@ const Blender::Object* FindMeshOwnerObject(const fbtList& objectList, const Blen
             return obj;
     }
     return nullptr;
+}
+
+// Boundary: read a vertex position from Blender DNA MVert::co or flat float3 attribute storage.
+Mathematics::Vector3 ReadBlendVertexPosition(const Blender::MVert* meshVerts,
+                                             std::span<const float> attributePositions,
+                                             int vertexIndex)
+{
+    if (meshVerts != nullptr)
+    {
+        return Mathematics::Vector3(meshVerts[vertexIndex].co[0],
+                                    meshVerts[vertexIndex].co[1],
+                                    meshVerts[vertexIndex].co[2]);
+    }
+    const size_t base = static_cast<size_t>(vertexIndex) * 3u;
+    if (base + 2u < attributePositions.size())
+    {
+        return Mathematics::Vector3(attributePositions[base + 0u],
+                                    attributePositions[base + 1u],
+                                    attributePositions[base + 2u]);
+    }
+    return Mathematics::Vector3(0.0f, 0.0f, 0.0f);
 }
 
 void AddVertexInfluence(uint16_t* jointOut, float* weightOut, uint32 boneIndex, float w)
@@ -545,56 +741,26 @@ float SampleKnotsLinear(const std::vector<BezKey>& knots, float t)
     return v0 + (v1 - v0) * u;
 }
 
-// Convert Euler triple to quaternion in Blender's ZXY-default convention.
-// Blender's rotation_mode determines the order; we honour the bone's
-// rotmode here. AXIS_ANGLE is intentionally not handled — see below.
-void EulerToQuatBlender(const float euler[3], short rotMode, float outWXYZ[4])
+// Convert Blender Euler angles (radians) in the bone's rotation_mode order to a quaternion.
+// ROT_MODE_<ABC> applies A, then B, then C (qC * qB * qA).
+Mathematics::Quaternion EulerToQuatBlender(const Mathematics::Vector3& euler, short rotMode)
 {
-    // Per-axis half-angle sin/cos.
-    const float hx = euler[0] * 0.5f;
-    const float hy = euler[1] * 0.5f;
-    const float hz = euler[2] * 0.5f;
-    const float cx = std::cos(hx), sx = std::sin(hx);
-    const float cy = std::cos(hy), sy = std::sin(hy);
-    const float cz = std::cos(hz), sz = std::sin(hz);
-
-    // Per-axis quats in (W,X,Y,Z) order.
-    const float qx[4] = { cx, sx, 0.0f, 0.0f };
-    const float qy[4] = { cy, 0.0f, sy, 0.0f };
-    const float qz[4] = { cz, 0.0f, 0.0f, sz };
-
-    auto mul = [](const float a[4], const float b[4], float out[4]) {
-        // (W,X,Y,Z) Hamilton product.
-        const float aw = a[0], ax = a[1], ay = a[2], az = a[3];
-        const float bw = b[0], bx = b[1], by = b[2], bz = b[3];
-        out[0] = aw*bw - ax*bx - ay*by - az*bz;
-        out[1] = aw*bx + ax*bw + ay*bz - az*by;
-        out[2] = aw*by - ax*bz + ay*bw + az*bx;
-        out[3] = aw*bz + ax*by - ay*bx + az*bw;
-    };
-
-    // Order tables: Blender's ROT_MODE_<ABC> means apply A first, then B,
-    // then C — i.e. final = Rc * Rb * Ra in matrix form. For quaternion
-    // composition that corresponds to qFinal = qC * qB * qA (right-to-left
-    // because pose v' = R v applies A first when v is on the right).
-    auto compose = [&mul, &qx, &qy, &qz](char a, char b, char c, float out[4]) {
-        const float* pa = (a == 'X' ? qx : (a == 'Y' ? qy : qz));
-        const float* pb = (b == 'X' ? qx : (b == 'Y' ? qy : qz));
-        const float* pc = (c == 'X' ? qx : (c == 'Y' ? qy : qz));
-        float ba[4];
-        mul(pb, pa, ba);
-        mul(pc, ba, out);
-    };
+    const Mathematics::Quaternion rotX =
+        Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3(1.0f, 0.0f, 0.0f), euler.x);
+    const Mathematics::Quaternion rotY =
+        Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3(0.0f, 1.0f, 0.0f), euler.y);
+    const Mathematics::Quaternion rotZ =
+        Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3(0.0f, 0.0f, 1.0f), euler.z);
 
     switch (rotMode)
     {
     default:
-    case 1: compose('X', 'Y', 'Z', outWXYZ); break;
-    case 2: compose('X', 'Z', 'Y', outWXYZ); break;
-    case 3: compose('Y', 'X', 'Z', outWXYZ); break;
-    case 4: compose('Y', 'Z', 'X', outWXYZ); break;
-    case 5: compose('Z', 'X', 'Y', outWXYZ); break;
-    case 6: compose('Z', 'Y', 'X', outWXYZ); break;
+    case 1: return rotZ * rotY * rotX; // XYZ
+    case 2: return rotY * rotZ * rotX; // XZY
+    case 3: return rotZ * rotX * rotY; // YXZ
+    case 4: return rotX * rotZ * rotY; // YZX
+    case 5: return rotY * rotX * rotZ; // ZXY
+    case 6: return rotX * rotY * rotZ; // ZYX
     }
 }
 
@@ -712,91 +878,63 @@ void FlattenBucketToChannel(const BlendChannelBucket& b,
     if (times.empty()) return;
 
     chan.keys.reserve(times.size());
-    for (float t : times)
+    for (const float sampleTime : times)
     {
-        AnimKeyframe k{};
-        // Match InitializeDefaultKeyframe — explicit rather than dragging
-        // the symbol across the .cpp boundary.
-        k.rotation[3] = 1.0f;
-        k.scale[0] = 1.0f;
-        k.scale[1] = 1.0f;
-        k.scale[2] = 1.0f;
-        k.time = t;
+        AnimKeyframe keyframe{};
+        keyframe.rotation[3] = 1.0f;
+        keyframe.scale[0] = 1.0f;
+        keyframe.scale[1] = 1.0f;
+        keyframe.scale[2] = 1.0f;
+        keyframe.time = sampleTime;
 
         switch (b.Prop)
         {
         case BlendFCurveProp::Location:
         {
-            float src[3] = {
-                b.HasComponent[0] ? SampleKnotsLinear(b.Curves[0], t) : 0.0f,
-                b.HasComponent[1] ? SampleKnotsLinear(b.Curves[1], t) : 0.0f,
-                b.HasComponent[2] ? SampleKnotsLinear(b.Curves[2], t) : 0.0f,
-            };
-            ConvertBlendVec3Position(src, unitScale, axisConversion, k.translation);
+            const Mathematics::Vector3 sourceTranslation(
+                b.HasComponent[0] ? SampleKnotsLinear(b.Curves[0], sampleTime) : 0.0f,
+                b.HasComponent[1] ? SampleKnotsLinear(b.Curves[1], sampleTime) : 0.0f,
+                b.HasComponent[2] ? SampleKnotsLinear(b.Curves[2], sampleTime) : 0.0f);
+            StoreVec3(ConvertBlendVec3Position(sourceTranslation, unitScale, axisConversion), keyframe.translation);
             break;
         }
         case BlendFCurveProp::Scale:
         {
-            float src[3] = {
-                b.HasComponent[0] ? SampleKnotsLinear(b.Curves[0], t) : 1.0f,
-                b.HasComponent[1] ? SampleKnotsLinear(b.Curves[1], t) : 1.0f,
-                b.HasComponent[2] ? SampleKnotsLinear(b.Curves[2], t) : 1.0f,
-            };
-            ConvertBlendVec3Scale(src, axisConversion, k.scale);
+            const Mathematics::Vector3 sourceScale(
+                b.HasComponent[0] ? SampleKnotsLinear(b.Curves[0], sampleTime) : 1.0f,
+                b.HasComponent[1] ? SampleKnotsLinear(b.Curves[1], sampleTime) : 1.0f,
+                b.HasComponent[2] ? SampleKnotsLinear(b.Curves[2], sampleTime) : 1.0f);
+            StoreVec3(ConvertBlendVec3Scale(sourceScale, axisConversion), keyframe.scale);
             break;
         }
         case BlendFCurveProp::RotationQuaternion:
         {
-            // Blender stores (W, X, Y, Z) on disk; the FCurve array_index
-            // is 0=W, 1=X, 2=Y, 3=Z. Sample then ConvertBlendQuat.
-            const float w = b.HasComponent[0] ? SampleKnotsLinear(b.Curves[0], t) : 1.0f;
-            const float x = b.HasComponent[1] ? SampleKnotsLinear(b.Curves[1], t) : 0.0f;
-            const float y = b.HasComponent[2] ? SampleKnotsLinear(b.Curves[2], t) : 0.0f;
-            const float z = b.HasComponent[3] ? SampleKnotsLinear(b.Curves[3], t) : 0.0f;
-            const float srcWXYZ[4] = { w, x, y, z };
-            ConvertBlendQuat(srcWXYZ, axisConversion, k.rotation);
-            // Renormalize against linear-blend drift between Bezier knots.
-            const float lenSq = k.rotation[0]*k.rotation[0] + k.rotation[1]*k.rotation[1]
-                              + k.rotation[2]*k.rotation[2] + k.rotation[3]*k.rotation[3];
-            if (lenSq > 1e-12f)
-            {
-                const float invLen = 1.0f / std::sqrt(lenSq);
-                k.rotation[0] *= invLen;
-                k.rotation[1] *= invLen;
-                k.rotation[2] *= invLen;
-                k.rotation[3] *= invLen;
-            }
+            // Blender FCurve array_index stores (W, X, Y, Z) at 0..3.
+            const float quatW = b.HasComponent[0] ? SampleKnotsLinear(b.Curves[0], sampleTime) : 1.0f;
+            const float quatX = b.HasComponent[1] ? SampleKnotsLinear(b.Curves[1], sampleTime) : 0.0f;
+            const float quatY = b.HasComponent[2] ? SampleKnotsLinear(b.Curves[2], sampleTime) : 0.0f;
+            const float quatZ = b.HasComponent[3] ? SampleKnotsLinear(b.Curves[3], sampleTime) : 0.0f;
+            const Mathematics::Quaternion converted =
+                ConvertBlendQuat(Mathematics::Quaternion(quatW, quatX, quatY, quatZ), axisConversion);
+            StoreQuatXYZW(NormalizeQuatOrKeep(converted), keyframe.rotation);
             break;
         }
         case BlendFCurveProp::RotationEuler:
         {
-            const float euler[3] = {
-                b.HasComponent[0] ? SampleKnotsLinear(b.Curves[0], t) : 0.0f,
-                b.HasComponent[1] ? SampleKnotsLinear(b.Curves[1], t) : 0.0f,
-                b.HasComponent[2] ? SampleKnotsLinear(b.Curves[2], t) : 0.0f,
-            };
-            float quatWXYZ[4];
-            EulerToQuatBlender(euler, b.RotMode, quatWXYZ);
-            // Same converter as the quaternion path — keeps the per-datum
-            // table single-call-site honest.
-            ConvertBlendQuat(quatWXYZ, axisConversion, k.rotation);
-            const float lenSq = k.rotation[0]*k.rotation[0] + k.rotation[1]*k.rotation[1]
-                              + k.rotation[2]*k.rotation[2] + k.rotation[3]*k.rotation[3];
-            if (lenSq > 1e-12f)
-            {
-                const float invLen = 1.0f / std::sqrt(lenSq);
-                k.rotation[0] *= invLen;
-                k.rotation[1] *= invLen;
-                k.rotation[2] *= invLen;
-                k.rotation[3] *= invLen;
-            }
+            const Mathematics::Vector3 sourceEuler(
+                b.HasComponent[0] ? SampleKnotsLinear(b.Curves[0], sampleTime) : 0.0f,
+                b.HasComponent[1] ? SampleKnotsLinear(b.Curves[1], sampleTime) : 0.0f,
+                b.HasComponent[2] ? SampleKnotsLinear(b.Curves[2], sampleTime) : 0.0f);
+            const Mathematics::Quaternion sourceQuat = EulerToQuatBlender(sourceEuler, b.RotMode);
+            const Mathematics::Quaternion converted = ConvertBlendQuat(sourceQuat, axisConversion);
+            StoreQuatXYZW(NormalizeQuatOrKeep(converted), keyframe.rotation);
             break;
         }
         default:
             break;
         }
 
-        chan.keys.push_back(k);
+        chan.keys.push_back(keyframe);
     }
 
     if (!chan.keys.empty())
@@ -824,12 +962,12 @@ void FlattenBucketToChannel(const BlendChannelBucket& b,
 // at array_index 0..2), then rotation (4 curves quaternion or 3 curves
 // euler), then scale (3 curves). The order is enforced by Blender's
 // keyframing code (see `keyframing.cc::insert_keyframe_action`).
-using BlendBucketMap = std::unordered_map<BoneChannelKey, BlendChannelBucket, BoneChannelKeyHash>;
+using BlendBucketMap = FastHashMap<BoneChannelKey, BlendChannelBucket, BoneChannelKeyHash>;
 
 void AddFCurveToBucket(const Blender::FCurve* fc,
                        const std::string& boneName,
                        BlendFCurveProp prop,
-                       const std::unordered_map<std::string, short>* boneRotModeMap,
+                       const FlatMap<std::string, short>* boneRotModeMap,
                        float fps,
                        BlendBucketMap& outBuckets)
 {
@@ -860,9 +998,9 @@ void AddFCurveToBucket(const Blender::FCurve* fc,
             bucket.RotMode = 1;
             if (boneRotModeMap)
             {
-                auto it = boneRotModeMap->find(boneName);
-                if (it != boneRotModeMap->end() && it->second > 0)
-                    bucket.RotMode = it->second;
+                const short* rotMode = boneRotModeMap->Find(boneName);
+                if (rotMode != nullptr && *rotMode > 0)
+                    bucket.RotMode = *rotMode;
             }
         }
     }
@@ -892,7 +1030,7 @@ void AddFCurveToBucket(const Blender::FCurve* fc,
 // for the current property. Mixed-property authoring (rare) → falls
 // back to the index-reset heuristic.
 void ProcessGroupedFCurvesNoRnaPath(const Blender::bActionGroup* group,
-                                    const std::unordered_map<std::string, short>* boneRotModeMap,
+                                    const FlatMap<std::string, short>* boneRotModeMap,
                                     float fps,
                                     BlendBucketMap& outBuckets)
 {
@@ -967,7 +1105,7 @@ void ProcessGroupedFCurvesNoRnaPath(const Blender::bActionGroup* group,
 }
 
 void CollectActionFCurves(const Blender::bAction* action,
-                          const std::unordered_map<std::string, short>* boneRotModeMap,
+                          const FlatMap<std::string, short>* boneRotModeMap,
                           float fps,
                           BlendBucketMap& outBuckets)
 {
@@ -1056,7 +1194,7 @@ void CollectActionFCurves(const Blender::bAction* action,
 // pchan we see for each bone-name. This is good enough for v1 (rigs in
 // the wild use a consistent rotmode across the whole armature).
 void BuildBoneRotModeMap(const fbtList& objectList,
-                         std::unordered_map<std::string, short>& outMap)
+                         FlatMap<std::string, short>& outMap)
 {
     for (const Blender::Object* obj = reinterpret_cast<const Blender::Object*>(objectList.first);
          obj != nullptr;
@@ -1068,20 +1206,27 @@ void BuildBoneRotModeMap(const fbtList& objectList,
              pc = pc->next)
         {
             if (!pc->name[0]) continue;
-            outMap.emplace(pc->name, pc->rotmode);
+            if (!outMap.Contains(pc->name))
+                outMap.InsertOrAssign(pc->name, pc->rotmode);
         }
     }
 }
 
-// fbtBlend reads the 12-byte header Blender wrote before 5.0 ("BLENDER-v405":
-// pointer size, endianness, version). Blender 5.0 and later write
-// "BLENDER17-01v0500", with the header length in digits after "BLENDER", and a
-// block layout fbtBlend does not parse.
-bool IsBlender5Header(const fbtFixedString<12>& header)
+bool IsHeaderDigit(char character)
+{
+    return character >= '0' && character <= '9';
+}
+
+// fbtBlend reads the files of Blender 4.5 and earlier ("BLENDER-v405"). Blender 5.0 and
+// later write "BLENDER17-01v0500" by default and "BLENDER-v500" or later with the legacy
+// file format option; fbtBlend reads neither.
+bool IsSavedByBlender5(const fbtFixedString<12>& header)
 {
     const char* text = header.c_str();
-    return header.size() >= 9 && std::memcmp(text, "BLENDER", 7) == 0
-        && text[7] >= '0' && text[7] <= '9' && text[8] >= '0' && text[8] <= '9';
+    if (header.size() < 12 || std::memcmp(text, "BLENDER", 7) != 0) return false;
+    if (IsHeaderDigit(text[7]) && IsHeaderDigit(text[8])) return true;
+    // The legacy form's version is three digits: the major version is the first.
+    return IsHeaderDigit(text[9]) && IsHeaderDigit(text[10]) && IsHeaderDigit(text[11]) && text[9] >= '5';
 }
 
 // Why fbtFile::parse rejected a .blend, and what the user can do, for every
@@ -1089,7 +1234,7 @@ bool IsBlender5Header(const fbtFixedString<12>& header)
 // reaches the end of the data without an ENDB block.
 const char* DescribeBlendParseFailure(int status, bool isUncompressed, const fbtFixedString<12>& header)
 {
-    if (IsBlender5Header(header))
+    if (IsSavedByBlender5(header))
     {
         return "it was saved by Blender 5.0 or later, which the model loader does not read; "
                "export it from Blender as FBX or glTF instead";
@@ -1109,9 +1254,10 @@ const char* DescribeBlendParseFailure(int status, bool isUncompressed, const fbt
             // header check, so only decompressed data gets here.
             return "it decompresses as gzip or zstd but does not hold Blender data";
         case fbtFile::FS_BAD_ALLOC:
-        case fbtFile::FS_LINK_FAILED:
-            // fbtFile::link fails only when an allocation fails.
-            return "a block is too large to allocate, so it is corrupt or larger than the available memory";
+            // The block scan and fbtFile::link return FS_BAD_ALLOC only when an
+            // allocation fails; corrupt data is FS_INV_READ.
+            return "a block is too large to allocate, so it is corrupt or larger than the available memory; "
+                   "save it again from Blender, or export it as FBX or glTF";
         default:
             return "its Blender data is truncated or corrupt; save it again from Blender, "
                    "or export it as FBX or glTF";
@@ -1134,10 +1280,6 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
     const ModelImport::AxisConversion axisConversion =
         ModelImport::MakeEngineConversion(BlendImport::SourceConversion(), loaderOptions.Axis);
 
-    // Staging async clones construct with m_SkeletonId == 0. They must not
-    // rewrite on-disk sidecars; first insert and in-place live loads may.
-    const bool writeSidecars = m_SkeletonId != 0;
-
     fbtBlend blend;
     // Detect compression by sniffing the "BLENDER" magic prefix. When present
     // the buffer is uncompressed; otherwise it's gzip (Blender < 3.0) or zstd
@@ -1148,10 +1290,10 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
     const int parseStatus = blend.parse(data.data(), data.size(), mode, /*suppressHeaderWarning=*/false);
     if (parseStatus != fbtFile::FS_OK)
     {
-        Logger::Log::Error("ModelAsset::LoadFromBlendData '{}': not a readable .blend file: {} (fbtBlend status {})",
-                           GetPath().string(),
-                           DescribeBlendParseFailure(parseStatus, isUncompressed, blend.getHeader()),
-                           parseStatus);
+        m_LoadFailure = "not a readable .blend file: " +
+                        std::string(DescribeBlendParseFailure(parseStatus, isUncompressed, blend.getHeader()));
+        Logger::Log::Error("ModelAsset::LoadFromBlendData '{}': {} (fbtBlend status {})", PathToUtf8(GetPath()),
+                           m_LoadFailure, parseStatus);
         return false;
     }
 
@@ -1182,9 +1324,9 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
     std::vector<float> bindPose;
     std::vector<float> inverseBind;
     std::vector<std::string> boneNames;
-    std::unordered_map<const Blender::Bone*, uint32> boneToIndex;
+    FlatMap<const Blender::Bone*, uint32> boneToIndex;
     // Map bone name -> index for vertex-group resolution.
-    std::unordered_map<std::string, uint32> boneNameToIndex;
+    FlatMap<std::string, uint32> boneNameToIndex;
 
     if (armature != nullptr)
     {
@@ -1201,8 +1343,8 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
         }
         for (const auto& [bone, idx] : boneToIndex)
         {
-            if (bone && bone->name[0] != '\0')
-                boneNameToIndex.emplace(bone->name, idx);
+            if (bone && bone->name[0] != '\0' && !boneNameToIndex.Contains(bone->name))
+                boneNameToIndex.InsertOrAssign(bone->name, idx);
         }
     }
 
@@ -1242,28 +1384,20 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
         skeleton->ComputeTopologicalSort();
 
         skeleton->MeshRootNode = -1;
-        StoreIdentityColumnMajor(skeleton->MeshRootWorld);
-        StoreIdentityColumnMajor(skeleton->SkeletonRootWorld);
+        skeleton->MeshRootWorld = Mathematics::Matrix4x4::Identity();
+        skeleton->SkeletonRootWorld = Mathematics::Matrix4x4::Identity();
     }
 
     // ---------------------------------------------------------------
-    // Pass 2: Materials. v1 = stub default + per-mesh material slot count
-    // (the Blender Mesh's Material** mat array). Texture extraction +
-    // Principled BSDF parsing is Phase B5.
+    // Pass 2: Material lookup state. Materials are resolved per mesh slot
+    // in Pass 3 and deduplicated by Blender Material datablock address.
     // ---------------------------------------------------------------
     m_EmbeddedImages.clear();
     m_Materials.clear();
-    {
-        ImportedMaterialData defaultMat{};
-        defaultMat.Name = "DefaultMaterial";
-        defaultMat.DiffuseColor[0] = defaultMat.DiffuseColor[1] = defaultMat.DiffuseColor[2] = 0.8f;
-        defaultMat.DiffuseColor[3] = 1.0f;
-        defaultMat.SpecularColor[0] = defaultMat.SpecularColor[1] = defaultMat.SpecularColor[2] = 0.2f;
-        defaultMat.Shininess = 32.0f;
-        defaultMat.Metallic = 0.0f;
-        defaultMat.Roughness = 0.5f;
-        m_Materials.push_back(std::move(defaultMat));
-    }
+    const BlendChunkLengthList chunkLengths = BuildBlendChunkLengthList(blend.getChunks());
+    const BlendMaterialAddressList validMaterials =
+        BuildValidBlendMaterials(blend.getChunks(), FindBlendMemoryTypeId(blend, "Material"));
+    BlendMaterialTable materialTable{m_Materials, validMaterials, {}, std::nullopt, blend.getVersion()};
 
     // ---------------------------------------------------------------
     // Pass 3: Meshes. Walk Mesh datablocks and emit one engine Mesh per
@@ -1450,8 +1584,8 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
                  g != nullptr;
                  g = g->next, ++gi)
             {
-                if (auto it = boneNameToIndex.find(g->name); it != boneNameToIndex.end())
-                    vgroupToBone[static_cast<size_t>(gi)] = static_cast<int32>(it->second);
+                if (const uint32* boneIndex = boneNameToIndex.Find(g->name))
+                    vgroupToBone[static_cast<size_t>(gi)] = static_cast<int32>(*boneIndex);
             }
         }
 
@@ -1466,7 +1600,6 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
             mesh.Name = materialSlotCount > 1
                 ? (baseName + "_" + std::to_string(slot))
                 : baseName;
-            mesh.MaterialIndex = 0; // v1: stub default material; Phase B5 wires PBR mats.
             mesh.MinBounds[0] = mesh.MinBounds[1] = mesh.MinBounds[2] = std::numeric_limits<float>::max();
             mesh.MaxBounds[0] = mesh.MaxBounds[1] = mesh.MaxBounds[2] = std::numeric_limits<float>::lowest();
 
@@ -1477,7 +1610,8 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
             // For Phase B2 we emit per-corner unique vertices keyed on
             // (vertIndex, uvX, uvY) so material splits and UV seams produce
             // separate vertices.
-            std::unordered_map<uint64_t, uint32> vertCache;
+            // A hash map: it grows to one entry per corner, and a sorted insert moves O(n) entries.
+            FastHashMap<uint64_t, uint32> vertCache;
             std::vector<uint32_t> vertSourceVertex; // parallel to mesh.Vertices
 
             // UV sources: legacy MLoopUV (CD_MLOOPUV) or attribute-storage
@@ -1500,26 +1634,13 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
                 if (attrCornerVert) return attrCornerVert[loopIdx];
                 return -1;
             };
-            // Per-vertex position resolver (writes into outPos[3]).
-            auto readPosition = [&](int vertIdx, float outCo[3])
-            {
-                if (mvert)
-                {
-                    outCo[0] = mvert[vertIdx].co[0];
-                    outCo[1] = mvert[vertIdx].co[1];
-                    outCo[2] = mvert[vertIdx].co[2];
-                }
-                else if (attrPositions)
-                {
-                    outCo[0] = attrPositions[vertIdx * 3 + 0];
-                    outCo[1] = attrPositions[vertIdx * 3 + 1];
-                    outCo[2] = attrPositions[vertIdx * 3 + 2];
-                }
-                else
-                {
-                    outCo[0] = outCo[1] = outCo[2] = 0.0f;
-                }
-            };
+
+            const std::span<const float> attrPositionSpan =
+                attrPositions != nullptr
+                    ? std::span<const float>(
+                          attrPositions,
+                          FindChunkBytes(chunkLengths, attrPositions) / sizeof(float))
+                    : std::span<const float>{};
 
             // Lambdas closed over mesh + caches.
             auto addLoopVertex = [&](int loopIdx) -> uint32
@@ -1527,8 +1648,8 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
                 const int vertIdx = loopToVert(loopIdx);
                 if (vertIdx < 0 || vertIdx >= meshDb->totvert)
                     return 0u;
-                float co[3];
-                readPosition(vertIdx, co);
+                const Mathematics::Vector3 sourcePosition =
+                    ReadBlendVertexPosition(mvert, attrPositionSpan, vertIdx);
                 float uv[2] = { 0.0f, 0.0f };
                 if (mloopuv)
                 {
@@ -1553,7 +1674,7 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
                     return it->second;
 
                 Vertex v{};
-                ConvertBlendVec3Position(co, kBlenderUnitScale, axisConversion, v.Position);
+                StoreVec3(ConvertBlendVec3Position(sourcePosition, kBlenderUnitScale, axisConversion), v.Position);
                 v.TexCoords[0] = uv[0];
                 // Blender V origin is at the bottom; flip to match Vulkan
                 // textures (row 0 at top).
@@ -1631,49 +1752,33 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
                 }
             }
 
-            // Compute smooth per-vertex normals from face geometry; we apply
-            // the engine-target conversion via face cross products (already
-            // in target space because positions were converted).
+            // Compute smooth per-vertex normals from face geometry; positions are
+            // already in target space so face cross products lie in target space.
             if (!mesh.Vertices.empty() && !mesh.Indices.empty())
             {
-                for (size_t i = 0; i + 2 < mesh.Indices.size(); i += 3)
+                for (size_t index = 0; index + 2 < mesh.Indices.size(); index += 3)
                 {
-                    const uint32 i0 = mesh.Indices[i + 0];
-                    const uint32 i1 = mesh.Indices[i + 1];
-                    const uint32 i2 = mesh.Indices[i + 2];
-                    const float* p0 = mesh.Vertices[i0].Position;
-                    const float* p1 = mesh.Vertices[i1].Position;
-                    const float* p2 = mesh.Vertices[i2].Position;
-                    const float e1[3] = { p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2] };
-                    const float e2[3] = { p2[0]-p0[0], p2[1]-p0[1], p2[2]-p0[2] };
-                    const float n[3] = {
-                        e1[1]*e2[2] - e1[2]*e2[1],
-                        e1[2]*e2[0] - e1[0]*e2[2],
-                        e1[0]*e2[1] - e1[1]*e2[0],
-                    };
-                    for (uint32 idx : { i0, i1, i2 })
+                    const uint32 index0 = mesh.Indices[index + 0];
+                    const uint32 index1 = mesh.Indices[index + 1];
+                    const uint32 index2 = mesh.Indices[index + 2];
+                    const Vertex& vertex0 = mesh.Vertices[index0];
+                    const Vertex& vertex1 = mesh.Vertices[index1];
+                    const Vertex& vertex2 = mesh.Vertices[index2];
+                    const Mathematics::Vector3 pos0(vertex0.Position[0], vertex0.Position[1], vertex0.Position[2]);
+                    const Mathematics::Vector3 pos1(vertex1.Position[0], vertex1.Position[1], vertex1.Position[2]);
+                    const Mathematics::Vector3 pos2(vertex2.Position[0], vertex2.Position[1], vertex2.Position[2]);
+                    const Mathematics::Vector3 faceNormal = Mathematics::Vector3::Cross(pos1 - pos0, pos2 - pos0);
+                    for (const uint32 cornerIndex : {index0, index1, index2})
                     {
-                        mesh.Vertices[idx].Normal[0] += n[0];
-                        mesh.Vertices[idx].Normal[1] += n[1];
-                        mesh.Vertices[idx].Normal[2] += n[2];
+                        mesh.Vertices[cornerIndex].Normal[0] += faceNormal.x;
+                        mesh.Vertices[cornerIndex].Normal[1] += faceNormal.y;
+                        mesh.Vertices[cornerIndex].Normal[2] += faceNormal.z;
                     }
                 }
-                for (auto& v : mesh.Vertices)
+                for (Vertex& vertex : mesh.Vertices)
                 {
-                    const float lenSq = v.Normal[0]*v.Normal[0] + v.Normal[1]*v.Normal[1] + v.Normal[2]*v.Normal[2];
-                    if (lenSq > 1e-12f)
-                    {
-                        const float inv = 1.0f / std::sqrt(lenSq);
-                        v.Normal[0] *= inv;
-                        v.Normal[1] *= inv;
-                        v.Normal[2] *= inv;
-                    }
-                    else
-                    {
-                        v.Normal[0] = 0.0f;
-                        v.Normal[1] = 1.0f;
-                        v.Normal[2] = 0.0f;
-                    }
+                    const Mathematics::Vector3 normal(vertex.Normal[0], vertex.Normal[1], vertex.Normal[2]);
+                    StoreVec3(normal.NormalizeOr(Mathematics::Vector3(0.0f, 1.0f, 0.0f)), vertex.Normal);
                 }
             }
 
@@ -1715,6 +1820,9 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
 
             if (!mesh.Vertices.empty() && !mesh.Indices.empty())
             {
+                const Blender::Material* slotMaterial =
+                    ResolveSlotMaterial(meshDb, meshOwner, slot, chunkLengths, validMaterials);
+                mesh.MaterialIndex = materialTable.Resolve(slotMaterial);
                 totalVerts += mesh.Vertices.size();
                 totalIndices += mesh.Indices.size();
                 m_Meshes.push_back(std::move(mesh));
@@ -1722,13 +1830,13 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
         }
     }
 
+    if (m_Materials.empty())
+        m_Materials.push_back(MakeDefaultBlendMaterial());
+
     // ---------------------------------------------------------------
-    // Animation extraction (Phase B3). Walk every bAction, parse its
-    // FCurves' rna_paths, group by (bone, property), bake to engine-space
-    // AnimChannels, register one AnimationClip per Action in ClipStore,
-    // and emit a sidecar `<modelStem>__<actionName>.anim.json` next to
-    // the .blend so re-imports see the registered clips. Mirrors the FBX
-    // path's eager-load pattern.
+    // Animation: bake the FCurves of each Action to engine-space channels and
+    // register one AnimationClip per Action in ClipStore under the model's
+    // embedded clip GUID, as the FBX and glTF loaders do. No clip file is written.
     // ---------------------------------------------------------------
 
     // Scene framerate. Defaults to 24 fps (Blender's default) when the
@@ -1745,28 +1853,23 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
     }
 
     // Per-bone rotmode map for Euler FCurve evaluation order.
-    std::unordered_map<std::string, short> boneRotModeMap;
+    FlatMap<std::string, short> boneRotModeMap;
     BuildBoneRotModeMap(blend.m_object, boneRotModeMap);
 
-    // Walk Actions. Index in source-file order — used to derive stable
-    // GUIDs the same way ModelAssetLoadFbx.cpp does for FBX anim stacks.
+    // Walk Actions in source-file order. Only an action with channels is a clip of the model;
+    // its animation index is its place in the clip list, so an action with no channels does
+    // not move the GUID of a later clip.
     using namespace GameEngine::Animation;
 
-    const std::filesystem::path modelStem = GetPath().stem();
-    const std::filesystem::path modelDir  = GetPath().parent_path();
-
-    size_t actionIndex = 0;
     size_t actionCount = 0;
     size_t clipsRegistered = 0;
-    size_t clipsSidecarWritten = 0;
     size_t totalChannels = 0;
     size_t axisAngleSkipped = 0;
     for (const Blender::bAction* action = reinterpret_cast<const Blender::bAction*>(blend.m_action.first);
          action != nullptr;
-         action = reinterpret_cast<const Blender::bAction*>(action->id.next), ++actionIndex)
+         action = reinterpret_cast<const Blender::bAction*>(action->id.next))
     {
         const std::string actionName = StripIdPrefix(action->id.name);
-        m_AnimationNames.emplace_back(actionName);
         ++actionCount;
 
         // Bucket this Action's FCurves.
@@ -1794,13 +1897,18 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
         for (auto& [key, bucket] : buckets)
         {
             uint32 boneIndex = std::numeric_limits<uint32>::max();
-            if (auto it = boneNameToIndex.find(bucket.BoneName); it != boneNameToIndex.end())
-                boneIndex = it->second;
+            if (const uint32* found = boneNameToIndex.Find(bucket.BoneName))
+                boneIndex = *found;
             FlattenBucketToChannel(bucket, kBlenderUnitScale, boneIndex, axisConversion, channels);
         }
 
         if (channels.empty())
+        {
+            Logger::Log::Warning("ModelAsset::LoadFromBlendData '{}': action '{}' is not imported as a clip: "
+                                 "it has no channels for this model",
+                                 GetName(), actionName);
             continue;
+        }
 
         // Compute clip duration from the action's frame_range when set;
         // otherwise from the max key time across channels.
@@ -1819,50 +1927,20 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
             duration = std::max(duration, durFromAction);
         }
 
-        // Stable derived GUID — same convention as FBX.
-        const GUID clipGuid = MintEmbeddedClipGuid(static_cast<uint32>(actionIndex));
-
-        // Sidecar path. Replace any path-unsafe characters in the action
-        // name with underscores so the filesystem accepts it.
-        std::string safeAction = actionName;
-        for (char& c : safeAction)
-        {
-            if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?'
-                || c == '"' || c == '<' || c == '>' || c == '|')
-                c = '_';
-        }
-        std::filesystem::path sidecarPath =
-            modelDir / (modelStem.string() + "__" + safeAction + ".anim.json");
-
-        {
-            auto clip = std::make_shared<AnimationClip>(clipGuid, sidecarPath);
-            clip->SetSelectedAnimationIndex(static_cast<uint32>(actionIndex));
-            clip->SetSourceInfo(GetPath(), static_cast<uint32>(actionIndex));
-            clip->SetChannelsAndDurationForTest(channels, duration);
-
-            // Persist as a sidecar so re-imports / external clip browsers
-            // can resolve via path. Skip when this is a staging clone
-            // replacing an already-published GUID (superseded decode must
-            // not rewrite disk). First insert still writes; in-place live
-            // reload (writeSidecars) updates the sidecar with new keys.
-            auto& clipStore = Engine::Renderer::ClipStore::Instance();
-            const bool firstInsert = clipStore.GetIndexIfPresent(clipGuid) == 0;
-            if (firstInsert || writeSidecars)
-            {
-                std::error_code ec;
-                std::filesystem::create_directories(modelDir, ec);
-                if (clip->SaveToPath(sidecarPath))
-                    ++clipsSidecarWritten;
-            }
-
-            StageOrPublishRuntimeClip(clipGuid, std::move(clip));
-            ++clipsRegistered;
-            totalChannels += channels.size();
-        }
+        const uint32 animationIndex = static_cast<uint32>(clipsRegistered);
+        m_AnimationNames.emplace_back(actionName);
+        const GUID clipGuid = MintEmbeddedClipGuid(animationIndex);
+        auto clip = std::make_shared<AnimationClip>(clipGuid, GetPath());
+        clip->SetSelectedAnimationIndex(animationIndex);
+        clip->SetSource(AssetReference(GetGUID(), AssetType::Model, PathToUtf8(GetPath())), animationIndex);
+        clip->SetChannelsAndDurationForTest(channels, duration);
+        StageOrPublishRuntimeClip(clipGuid, std::move(clip));
+        ++clipsRegistered;
+        totalChannels += channels.size();
     }
-    m_HasAnimations = actionCount > 0;
+    m_HasAnimations = clipsRegistered > 0;
 
-    Logger::Log::Info("ModelAsset::LoadFromBlendData '{}' -> meshes={}, verts={}, indices={}, bones={}, actions={}, clips={}, channels={}, sidecars={} (enumerated={}, earlySkip={}, attrSkip={}, fps={:.2f}, axisAngleSkipped={})",
+    Logger::Log::Info("ModelAsset::LoadFromBlendData '{}' -> meshes={}, verts={}, indices={}, bones={}, actions={}, clips={}, channels={} (enumerated={}, earlySkip={}, attrSkip={}, fps={:.2f}, axisAngleSkipped={})",
                       GetName(),
                       m_Meshes.size(),
                       totalVerts,
@@ -1871,7 +1949,6 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
                       actionCount,
                       clipsRegistered,
                       totalChannels,
-                      clipsSidecarWritten,
                       meshesEnumerated,
                       meshesEarlySkipZeroCounts,
                       meshesSkippedAttributeStorage,
@@ -1896,6 +1973,7 @@ bool ModelAsset::LoadFromBlendData(std::span<const uint8> data,
 
 bool ModelAsset::LoadFromBlendData(std::span<const uint8>, const std::filesystem::path&, const FbxLoaderOptions&)
 {
+    m_LoadFailure = "this build reads no .blend file (built without GE_HAVE_FBTBLEND)";
     Logger::Log::Error("ModelAsset::LoadFromBlendData '{}': built without GE_HAVE_FBTBLEND, .blend support disabled",
                        GetName());
     return false;

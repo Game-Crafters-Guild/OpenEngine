@@ -13,6 +13,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <bit>
 #include <cstring>
 #include <iterator>
 #include <string>
@@ -412,8 +413,8 @@ ShaderMeta WithSpecConstantNested(uint32_t depth)
     return m;
 }
 
-// A payload written by hand, field by field, for inputs the encoder refuses to
-// produce. Anchored to the real encoder by NestingPayloadMatchesTheEncoder.
+// An encoding written by hand, field by field: the expected bytes of a pin, and inputs the encoder refuses to produce.
+// Anchored to the real encoder by NestingPayloadMatchesTheEncoder.
 class PayloadWriter
 {
   public:
@@ -423,6 +424,7 @@ class PayloadWriter
         for (int i = 0; i < 4; ++i)
             m_Bytes.push_back(static_cast<uint8_t>(v >> (i * 8)));
     }
+    void F32(float v) { U32(std::bit_cast<uint32_t>(v)); }
     void Str(const std::string& text)
     {
         U32(static_cast<uint32_t>(text.size()));
@@ -507,6 +509,91 @@ TEST(ShaderMetaBinaryTest, TheEncoderRefusesNestingTheDecoderWouldRefuse)
     std::string err;
     EXPECT_FALSE(EncodeShaderMetaBinary(WithSpecConstantNested(33), bytes, &err));
     EXPECT_NE(err.find("nests deeper"), std::string::npos) << err;
+}
+
+// A declared property's name, type and four default components.
+struct DefaultedProperty
+{
+    const char* Name;
+    ShaderPropertyType Type;
+    float X, Y, Z, W;
+};
+
+constexpr DefaultedProperty kDefaultedProperties[] = {
+    {"speed", ShaderPropertyType::Float, 0.75f, 0.0f, 0.0f, 0.0f},
+    {"tint", ShaderPropertyType::Color, 1.0f, 0.5f, 0.25f, 0.125f},
+    {"offset", ShaderPropertyType::Vec4, -1.0f, 2.5f, -3.75f, 4096.0f},
+    {"mode", ShaderPropertyType::Enum, 2.0f, -0.0f, 1e-30f, -65504.0f},
+};
+
+ShaderMeta WithDefaultedProperties()
+{
+    ShaderMeta m;
+    for (const DefaultedProperty& declared : kDefaultedProperties)
+    {
+        ShaderProperty property;
+        property.Name = declared.Name;
+        property.Type = declared.Type;
+        property.Default = {declared.X, declared.Y, declared.Z, declared.W};
+        m.DeclaredProperties.push_back(property);
+    }
+    return m;
+}
+
+// WithDefaultedProperties(), encoded by hand: every other field at its default value.
+std::vector<uint8_t> DefaultedPropertiesPayload()
+{
+    PayloadWriter w;
+    w.U32(ShaderMeta{}.Version);
+    for (int i = 0; i < 7; ++i)
+        w.U32(0); // entry points, push constants, sets, stages, spec constants, requirements, defines
+    w.U32(static_cast<uint32_t>(std::size(kDefaultedProperties)));
+    for (const DefaultedProperty& declared : kDefaultedProperties)
+    {
+        w.Str(declared.Name);
+        w.Str(""); // DisplayName
+        w.U32(static_cast<uint32_t>(declared.Type));
+        w.U32(static_cast<uint32_t>(ShaderPropertyOrigin::Surface));
+        w.F32(declared.X);
+        w.F32(declared.Y);
+        w.F32(declared.Z);
+        w.F32(declared.W);
+        w.U8(0); // HasRange
+        w.F32(0.0f); // RangeMin
+        w.F32(1.0f); // RangeMax
+        for (int i = 0; i < 3; ++i)
+            w.Str(""); // Group, VisibleIf, Tooltip
+        w.U32(0);      // EnumValues
+        for (int i = 0; i < 4; ++i)
+            w.U8(0); // Hdr, Hidden, HasAlpha, HasLane
+        for (int i = 0; i < 4; ++i)
+            w.U32(0); // Lane, Component, ByteOffset, ByteSize
+        w.Str("");    // SourceFile
+        w.U32(0);     // SourceLine
+    }
+    return w.Signed();
+}
+
+// A package stores each declared default as four little-endian floats in component order,
+// 16 bytes, whatever the property's type.
+TEST(ShaderMetaBinaryTest, ADeclaredDefaultIsFourFloatsInComponentOrder)
+{
+    const std::vector<uint8_t> encoded = Encode(WithDefaultedProperties());
+    EXPECT_EQ(encoded, DefaultedPropertiesPayload()) << "the stored bytes of a declared property changed";
+
+    ShaderMeta decoded;
+    std::string err;
+    ASSERT_TRUE(DecodeShaderMetaBinary(encoded.data(), encoded.size(), decoded, &err)) << err;
+    ASSERT_EQ(decoded.DeclaredProperties.size(), std::size(kDefaultedProperties));
+    for (size_t i = 0; i < std::size(kDefaultedProperties); ++i)
+    {
+        const DefaultedProperty& declared = kDefaultedProperties[i];
+        const ShaderProperty& property = decoded.DeclaredProperties[i];
+        EXPECT_EQ(std::bit_cast<uint32_t>(property.Default[0]), std::bit_cast<uint32_t>(declared.X)) << declared.Name;
+        EXPECT_EQ(std::bit_cast<uint32_t>(property.Default[1]), std::bit_cast<uint32_t>(declared.Y)) << declared.Name;
+        EXPECT_EQ(std::bit_cast<uint32_t>(property.Default[2]), std::bit_cast<uint32_t>(declared.Z)) << declared.Name;
+        EXPECT_EQ(std::bit_cast<uint32_t>(property.Default[3]), std::bit_cast<uint32_t>(declared.W)) << declared.Name;
+    }
 }
 
 TEST(ShaderMetaBinaryTest, BytesAfterTheLastFieldAreRejected)

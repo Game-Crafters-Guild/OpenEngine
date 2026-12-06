@@ -39,7 +39,7 @@ static void RenderAssetPathsGhost(const UI::Interaction::DragPayload& payload,
 
 static void RenderHierarchyEntitiesGhost(const UI::Interaction::DragPayload& payload,
                                         int /*mods*/,
-                                        UIElement& ghostRoot,
+                                        UIElement& /*ghostRoot*/,
                                         UIElement& /*icon*/,
                                         Label& /*label*/,
                                         Label* badge,
@@ -50,11 +50,6 @@ static void RenderHierarchyEntitiesGhost(const UI::Interaction::DragPayload& pay
         return;
 
     const std::size_t n = p->treeIds.size();
-    if (n > 1)
-        ghostRoot.AddClass("dnd-ghost-multi");
-    else
-        ghostRoot.RemoveClass("dnd-ghost-multi");
-
     if (!badge)
         return;
 

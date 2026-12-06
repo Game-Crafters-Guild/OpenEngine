@@ -11,6 +11,7 @@
 #include "Components/Hierarchy.h"
 #include "Components/Name.h"
 #include "Components/Rendering/Camera.h"
+#include "Components/Rendering/FarRepresentation.h"
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/LocalBounds.h"
 #include "Components/Rendering/MeshRenderer.h"
@@ -22,6 +23,7 @@
 #include "ECS/World.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/ModelMaterialBridge.h"
+#include "Engine/Rendering/ModelMaterialState/ModelMaterialStateSetup.h"
 #include "Engine/Rendering/ModelRenderSetup.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
@@ -104,16 +106,14 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
     renderRes.meshHandles = meshReg.RegisterModelMeshes(modelGuid, modelAsset);
     const double meshMs = msElapsed(tMesh);
 
-    // A resident model's materials are converted and registered by its first spawn
-    // only; a later spawn takes them from the mesh registry.
+    // A resident model's material state is built and its materials registered by its
+    // first spawn only; a later spawn takes the state from the mesh registry.
     const auto tConvert = Clock::now();
-    std::shared_ptr<const Rendering::MeshGPURegistry::ModelMaterialList> materials =
-        meshReg.FindModelMaterials(modelGuid);
-    const bool firstSpawn = materials == nullptr;
+    std::shared_ptr<const Rendering::ModelMaterialState> materialState = meshReg.FindModelMaterials(modelGuid);
+    const bool firstSpawn = materialState == nullptr;
     if (firstSpawn)
-        materials = std::make_shared<const Rendering::MeshGPURegistry::ModelMaterialList>(
-            ModelMaterialBridge::ConvertAll(modelGuid, modelAsset.GetMaterials()));
-    renderRes.materials = materials;
+        materialState = KeepModelMaterialState(rs, modelGuid, modelAsset);
+    renderRes.materialState = materialState;
     const double convertMs = msElapsed(tConvert);
 
     const auto& embeddedImages = modelAsset.GetEmbeddedImages();
@@ -122,7 +122,7 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
     double embeddedTexMs = 0.0;
     if (firstSpawn)
     {
-        for (const auto& cm : *materials)
+        for (const auto& cm : *materialState->Converted)
         {
             const auto tMatReg = Clock::now();
             Material* mat = rs.RegisterAndPrewarmMaterial(cm.derivedGuid, cm.document);
@@ -132,7 +132,9 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
             rs.Textures().ResolveEmbeddedTextures(mat, cm.document, modelGuid, embeddedImages);
             embeddedTexMs += msElapsed(tEmb);
         }
-        meshReg.KeepModelMaterials(modelGuid, materials);
+        const auto tMatReg = Clock::now();
+        RegisterResidentSlotMaterials(rs, *materialState);
+        materialRegMs += msElapsed(tMatReg);
     }
 
     // --- Determine if skinned ---
@@ -212,6 +214,11 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
     // entity's initial archetype.
     const bool needsRootAnimator = modelAsset.HasAnimations() && modelAsset.GetSkeletonId() != 0;
 
+    // The far mark goes on the root of every placement, whatever the model's Impostor switch is: the switch
+    // decides later whether the placement asks for its impostor.
+    Components::FarRepresentation farMark{};
+    farMark.Model.Set(modelGuid);
+
     const auto tEntityCreate = Clock::now();
 
     if (needsContainerRoot)
@@ -225,6 +232,7 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
         rootBundle.Add(rootNm);
 
         rootBundle.Add(ComputeModelBounds(modelAsset));
+        rootBundle.Add(farMark);
 
         if (needsRootAnimator)
         {
@@ -421,7 +429,7 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
                 // MeshGPU/Material path (bind-pose fallback when animation is inactive).
                 Components::MeshRenderer mr{};
                 mr.meshId = i;
-                PopulateMeshRenderer(mr, renderRes, i, MeshMaterialFill::FromModel);
+                PopulateMeshRenderer(mr, renderRes, i);
                 bundle.Add(mr);
                 addMorphTargetWeights(mr);
 
@@ -442,7 +450,7 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
             {
                 Components::MeshRenderer mr{};
                 mr.meshId = i;
-                PopulateMeshRenderer(mr, renderRes, i, MeshMaterialFill::FromModel);
+                PopulateMeshRenderer(mr, renderRes, i);
                 bundle.Add(mr);
                 addMorphTargetWeights(mr);
 
@@ -470,8 +478,10 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
                 bundle.Add(lb);
             }
 
-            // Without a container root the sole submesh entity becomes the root,
-            // so the root Animator folds into this bundle.
+            // With no container root the sole submesh entity is the root, so its
+            // bundle holds the far mark and the root Animator.
+            if (!needsContainerRoot)
+                bundle.Add(farMark);
             if (!needsContainerRoot && needsRootAnimator)
             {
                 Components::Animator animator{};
@@ -625,7 +635,7 @@ ModelEntityResult ModelEntityFactory::CreateFromModel(
             "[ModelLoad] '{}' ({} meshes, {} mats, {} embedded imgs, {} cameras, {} lights, {} helpers): "
             "TOTAL {:.3f}ms | mesh {:.3f}ms | matConvert {:.3f}ms | matRegister {:.3f}ms | embeddedTex {:.3f}ms | "
             "entityCreate {:.3f}ms",
-            rootName, meshCount, materials->size(), embeddedImages.size(),
+            rootName, meshCount, materialState->Converted->size(), embeddedImages.size(),
             modelAsset.GetImportedCameras().size(), modelAsset.GetImportedLights().size(),
             modelAsset.GetImportedSceneNodes().size(),
             totalMs, meshMs, convertMs, materialRegMs, embeddedTexMs, entityCreateMs);

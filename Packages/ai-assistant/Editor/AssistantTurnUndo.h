@@ -10,7 +10,7 @@ namespace GameEngine
 struct AssistantAction;
 
 /// The editor's undo history as the AI Assistant reads it: the entry ids on each stack
-/// (UndoRedoService::GetUndoEntryIdAt, GetRedoEntryIdAt) and the name of the step on top.
+/// (UndoRedoService::GetUndoEntryIdAt, GetRedoEntryIdAt) and the title of the step on top.
 /// AssistantGate takes it at each editor update; the panel never holds the service.
 struct AssistantUndoSnapshot
 {
@@ -18,7 +18,7 @@ struct AssistantUndoSnapshot
     std::vector<uint64_t> Undo;
     /// The next step Redo brings back first.
     std::vector<uint64_t> Redo;
-    /// The name of the step on top of the undo stack; empty when it is empty.
+    /// The title of the step Undo takes next, as the Undo History panel shows it; empty when there is none.
     std::string TopName;
 
     bool operator==(const AssistantUndoSnapshot&) const = default;

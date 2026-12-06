@@ -1,0 +1,11 @@
+<!-- ModelRigButtons (Apps/Editor/Source/Inspectors/Model/ModelRigButtons.h): the Rig tab's Edit rig and
+     Use automatic rig. The ids are the contract with ModelRigButtons.cpp. -->
+<UIElement class="inspector-row">
+  <UIElement class="inspector-label-cell">
+    <Label class="inspector-label" text="" />
+  </UIElement>
+  <UIElement class="inspector-field model-rig-buttons">
+    <Button id="model-rig-edit" text="Edit rig" />
+    <Button id="model-rig-automatic" text="Use automatic rig" />
+  </UIElement>
+</UIElement>

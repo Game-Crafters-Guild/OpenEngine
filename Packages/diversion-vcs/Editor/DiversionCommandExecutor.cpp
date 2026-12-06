@@ -1,14 +1,12 @@
 #include "DiversionCommandExecutor.h"
 
+#include "Platform/Process.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 namespace GameEngine
 {
@@ -24,7 +22,8 @@ DiversionCommandExecutor::Result DiversionCommandExecutor::Execute(
     {
         Result result;
         result.success = false;
-        result.error = "Diversion executable not found";
+        result.error = "Diversion was not found in a PATH folder or in its install folder. Install Diversion, put the "
+                       "folder of dv.exe on PATH, or set the full path of dv.exe in the version control settings.";
         return result;
     }
 
@@ -34,27 +33,22 @@ DiversionCommandExecutor::Result DiversionCommandExecutor::Execute(
 std::filesystem::path DiversionCommandExecutor::FindDiversionExecutable()
 {
 #ifdef _WIN32
+    // A PATH folder first, never the current folder (the project root); then the install folders.
+    if (std::filesystem::path found = Platform::FindNativeProgramOnPath("dv"); !found.empty())
+        return found;
+
     // Get user profile directory
     const char* userProfile = std::getenv("USERPROFILE");
     std::string userProfileStr = userProfile ? userProfile : "";
 
-    // Try common locations
     std::vector<std::filesystem::path> paths;
-    
+
     if (!userProfileStr.empty())
     {
         paths.push_back(std::filesystem::path(userProfileStr) / ".diversion" / "bin" / "dv.exe");
     }
     paths.push_back("C:\\Program Files\\Diversion\\dv.exe");
     paths.push_back("C:\\Program Files (x86)\\Diversion\\dv.exe");
-
-    // Also check PATH
-    wchar_t dvPath[MAX_PATH];
-    DWORD found = SearchPathW(nullptr, L"dv.exe", nullptr, MAX_PATH, dvPath, nullptr);
-    if (found > 0 && found < MAX_PATH)
-    {
-        return std::filesystem::path(dvPath);
-    }
 
     for (const auto& path : paths)
     {

@@ -24,7 +24,7 @@ ApplyPrefabOverrideCommand::ApplyPrefabOverrideCommand(ConstructionKey, ECS::Wor
 
 std::unique_ptr<ApplyPrefabOverrideCommand> ApplyPrefabOverrideCommand::Create(
     ECS::World& world, EditorChangeNotifications* notifications, std::span<const Scene::PrefabOverrideTarget> targets,
-    std::string name, std::string& outError)
+    std::string name, std::vector<Scene::PrefabOverrideTarget>& outForgottenRecords, std::string& outError)
 {
     auto command = std::make_unique<ApplyPrefabOverrideCommand>(ConstructionKey{}, world, notifications, std::move(name));
     // The undo writes the old text, which gives each applier the old prefab value: these components put its own back.
@@ -40,11 +40,10 @@ std::unique_ptr<ApplyPrefabOverrideCommand> ApplyPrefabOverrideCommand::Create(
         if (const Scene::ISceneComponentSchema* schema = Scene::SceneSchemaRegistry::Find(target.Override.Component))
             applier->Components.push_back(Scene::SceneSchemaRegistry::ComponentTypeForSchema(*schema));
     }
-    Scene::ApplyPrefabOverrides(world, targets, command->m_Edits, outError);
+    Scene::ApplyPrefabOverrides(world, targets, command->m_Edits, outForgottenRecords, outError);
     if (command->m_Edits.empty())
         return nullptr;
     command->m_Targets.assign(targets.begin(), targets.end());
-    NotifyWorldStructure(notifications, &world);
     return command;
 }
 

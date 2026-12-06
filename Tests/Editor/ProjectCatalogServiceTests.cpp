@@ -4,12 +4,13 @@
 
 #include <gtest/gtest.h>
 
+#include "JobSystem/JobChannel.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Projects/ProjectCatalogService.h"
+#include "ScopedEditorUserDataRoot.h"
+#include "../TestTempDir.h"
 
-#include <atomic>
 #include <chrono>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -17,14 +18,12 @@
 #include <string>
 #include <thread>
 
-#ifndef _WIN32
-#include <sys/stat.h>
-#endif
-
 namespace fs = std::filesystem;
 using GameEngine::Editor::CommunityCatalogSnapshot;
 using GameEngine::Editor::CommunityCatalogState;
 using GameEngine::Editor::ProjectCatalogService;
+using GameEngine::TestUtils::MakeUniqueTempDirectory;
+using GameEngine::TestUtils::ScopedTempDir;
 
 namespace
 {
@@ -33,48 +32,35 @@ constexpr const char* kManifest =
     R"({"schemaVersion": 1, "name": "Test", "projects": [{"id": "test-project", "name": "Test Project"}]})";
 
 // A user data root of its own (GE_EDITOR_USER_DATA_ROOT) whose preferences point the
-// community catalog at `source`.
+// community catalog at `source`. The destructor puts back the variable, then removes the folder.
 class ScopedUserDataRoot
 {
   public:
     explicit ScopedUserDataRoot(const fs::path& source)
+        : m_Folder(MakeUniqueTempDirectory("ge_catalog"))
+        , m_Variable(m_Folder.Path() / "user")
     {
-        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        m_Root = fs::temp_directory_path() / ("ge_catalog_" + std::to_string(stamp));
-        fs::create_directories(m_Root / "user");
-        std::ofstream prefs(m_Root / "user" / "Preferences.json");
+        fs::create_directories(m_Folder.Path() / "user");
+        std::ofstream prefs(m_Folder.Path() / "user" / "Preferences.json");
         prefs << R"({"communityManifestSource": ")" << source.generic_string() << R"("})";
-        prefs.close();
-        SetUserDataRoot((m_Root / "user").string().c_str());
     }
-    ~ScopedUserDataRoot()
-    {
-        SetUserDataRoot(nullptr);
-        std::error_code ec;
-        fs::remove_all(m_Root, ec);
-    }
-    const fs::path& Root() const { return m_Root; }
+    const fs::path& Root() const { return m_Folder.Path(); }
 
   private:
-    static void SetUserDataRoot(const char* value)
-    {
-#ifdef _WIN32
-        _putenv_s("GE_EDITOR_USER_DATA_ROOT", value ? value : "");
-#else
-        if (value)
-            setenv("GE_EDITOR_USER_DATA_ROOT", value, 1);
-        else
-            unsetenv("GE_EDITOR_USER_DATA_ROOT");
-#endif
-    }
-
-    fs::path m_Root;
+    ScopedTempDir m_Folder;
+    ScopedEditorUserDataRoot m_Variable;
 };
 
-fs::path TempPath(const char* name)
+// Releases the held job only after the pool's shutdown gate is set. The blocking thread
+// then takes no other job, and the shutdown cancels the queued fetch, so the fetch never
+// writes into a service that is already freed.
+void ReleaseAfterTheShutdownGate(JobSystem::WorkStealingThreadPool& pool, std::promise<void>& release)
 {
-    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    return fs::temp_directory_path() / (std::string(name) + std::to_string(stamp));
+    std::future<void> shutDown = std::async(std::launch::async, [&pool]() { pool.Shutdown(); });
+    while (!pool.IsShuttingDown())
+        std::this_thread::yield();
+    release.set_value();
+    shutDown.wait();
 }
 
 } // namespace
@@ -83,7 +69,8 @@ fs::path TempPath(const char* name)
 // completes: it runs on a blocking thread of the catalog's channel.
 TEST(ProjectCatalogService, AFetchHoldsNoComputeWorker)
 {
-    const fs::path manifest = TempPath("ge_catalog_manifest_") += ".json";
+    const ScopedTempDir sourceFolder(MakeUniqueTempDirectory("ge_catalog_source"));
+    const fs::path manifest = sourceFolder.Path() / "manifest.json";
     {
         std::ofstream out(manifest);
         out << kManifest;
@@ -124,38 +111,80 @@ TEST(ProjectCatalogService, AFetchHoldsNoComputeWorker)
             EXPECT_EQ(snapshot.Catalog.Entries[0].Id, "test-project");
         }
     }
-    std::error_code ec;
-    fs::remove(manifest, ec);
 }
 
-// The fetch is held inside its read of the manifest (a FIFO with no writer yet).
-// Destroying the service then waits for the fetch, which writes into the service,
-// instead of freeing it under the fetch.
-TEST(ProjectCatalogService, DestroyingTheServiceWaitsForTheFetchInFlight)
+// A remote thumbnail is cached under "<id>-<hex><ext>", where hex is the 64-bit FNV-1a
+// of the URL's bytes (a reference value computed apart from the engine). The manifest
+// source is missing, so the fetch uses the last-good cached manifest with downloads off:
+// the name either finds the cached file or the reference is cleared, with no network call.
+TEST(ProjectCatalogService, ACachedThumbnailIsNamedByTheFnv1a64OfItsUrl)
 {
-#ifdef _WIN32
-    GTEST_SKIP() << "holds the fetch inside its read with a POSIX FIFO, which Windows has no equivalent of "
-                    "for a plain file read";
-#else
-    const fs::path fifo = TempPath("ge_catalog_fifo_");
-    ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0);
-    ScopedUserDataRoot userData(fifo);
+    const ScopedTempDir sourceFolder(MakeUniqueTempDirectory("ge_catalog_source"));
+    ScopedUserDataRoot userData(sourceFolder.Path() / "missing.json");
+    const fs::path cacheRoot = userData.Root() / "user" / "CommunityCache";
+    fs::create_directories(cacheRoot / "thumbnails");
+    {
+        std::ofstream out(cacheRoot / "manifest.json", std::ios::binary);
+        out << "{\"schemaVersion\": 1, \"name\": \"Test\", \"projects\": [{\"id\": \"cached-project\", "
+               "\"name\": \"Cached Project\", \"thumbnail\": \"https://example.invalid/art/caf\xC3\xA9.png\"}]}";
+    }
+    {
+        std::ofstream out(cacheRoot / "thumbnails" / "cached-project-c0f02665da59a8e7.png", std::ios::binary);
+        out << "png";
+    }
 
     JobSystem::WorkStealingThreadPool pool(1);
+    ProjectCatalogService service(pool);
+    service.RequestCommunityFetch();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    CommunityCatalogSnapshot snapshot;
+    bool ready = false;
+    while (!ready && std::chrono::steady_clock::now() < deadline)
+    {
+        ready = service.PollCommunity(snapshot) && snapshot.State == CommunityCatalogState::Ready;
+        if (!ready)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(ready) << "the fetch did not fall back to the cached manifest";
+    EXPECT_TRUE(snapshot.FromCache);
+    ASSERT_EQ(snapshot.Catalog.Entries.size(), 1u);
+    EXPECT_TRUE(snapshot.Catalog.Entries[0].ThumbnailRef.ends_with("/thumbnails/cached-project-c0f02665da59a8e7.png"))
+        << "thumbnail reference: '" << snapshot.Catalog.Entries[0].ThumbnailRef << "'";
+}
+
+// The fetch is requested and queued behind the pool's only blocking thread, which a job of
+// the test's own channel holds: the fetch is not inside its body. Destroying the service then
+// waits for that fetch, which writes into the service when it runs, and does not free it first.
+TEST(ProjectCatalogService, DestroyingTheServiceWaitsForTheFetchItRequested)
+{
+    // The source is missing: the fetch fails when it runs, and still writes its snapshot into the service.
+    const ScopedTempDir sourceFolder(MakeUniqueTempDirectory("ge_catalog_source"));
+    ScopedUserDataRoot userData(sourceFolder.Path() / "missing.json");
+
+    // Declared before the pool: the job can still be inside set_value() after the wait returns.
+    std::promise<void> threadHeld;
+    std::promise<void> release;
+    JobSystem::WorkStealingThreadPool pool(1, 1);
+    JobSystem::JobChannel holdChannel(pool, {.Name = "Project catalog test", .MaxRunning = 1});
+    holdChannel.Enqueue([&threadHeld, released = release.get_future().share()]() {
+        threadHeld.set_value();
+        released.wait();
+    });
+    threadHeld.get_future().wait();
+
     auto service = std::make_unique<ProjectCatalogService>(pool);
     service->RequestCommunityFetch();
 
+    // A destroy that waits cannot return while the job is held, so load never fails a correct
+    // service. A destroy that does not wait passes only when load stalls it past this bound.
+    constexpr auto kReturnBound = std::chrono::milliseconds(300);
     std::future<void> destroyed = std::async(std::launch::async, [&service]() { service.reset(); });
-    const bool returnedWhileFetching =
-        destroyed.wait_for(std::chrono::milliseconds(300)) == std::future_status::ready;
-    {
-        std::ofstream writer(fifo);
-        writer << kManifest;
-    }
+    const bool returnedWhileHeld = destroyed.wait_for(kReturnBound) == std::future_status::ready;
+    if (returnedWhileHeld)
+        ReleaseAfterTheShutdownGate(pool, release);
+    else
+        release.set_value();
     destroyed.wait();
-    EXPECT_FALSE(returnedWhileFetching)
-        << "the service was freed while its fetch, which writes into it, was still in flight";
-    std::error_code ec;
-    fs::remove(fifo, ec);
-#endif
+    EXPECT_FALSE(returnedWhileHeld)
+        << "the service was freed while the fetch that it requested, which writes into it, was still queued";
 }

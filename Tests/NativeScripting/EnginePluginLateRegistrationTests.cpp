@@ -14,13 +14,16 @@
 
 #include "PluginAPI/EnginePlugin.h"
 
+#include "ECS/ECSTemplates.h"
 #include "ECS/SystemScheduling.h"
 #include "ECS/Systems.h"
 #include "ECS/World.h"
+#include "Types/ScopedSubscription.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -460,4 +463,112 @@ TEST(EnginePluginModuleAttribution, SupersededLedgerCountsStaleGenerations)
     EXPECT_EQ(registry.CountSupersededModulePlugins("LedgerPack", 2), 0u);
 
     registry.UnregisterPlugin(v2);
+}
+
+namespace
+{
+
+struct PluginHookPayload
+{
+    int Value = 0;
+};
+
+int s_FirstHookReleased = 0;
+int s_SecondHookReleased = 0;
+
+void FirstPluginRelease(PluginHookPayload& payload)
+{
+    s_FirstHookReleased += payload.Value;
+}
+
+void SecondPluginRelease(PluginHookPayload& payload)
+{
+    s_SecondHookReleased += payload.Value;
+}
+
+class HookBearingPlugin final : public FakePlugin
+{
+public:
+    using ReleaseFn = void (*)(PluginHookPayload&);
+
+    HookBearingPlugin(const char* id, ReleaseFn callback)
+        : FakePlugin(id)
+        , m_Callback(callback)
+    {
+    }
+
+    void RegisterWorldHooks(ECS::World& world) override
+    {
+        ++WorldHookCalls;
+        m_HookSubscription = world.SubscribeOnRemove<PluginHookPayload>(m_Callback);
+    }
+
+    void OnRuntimeShutdown() override
+    {
+        m_HookSubscription.Reset();
+    }
+
+    int WorldHookCalls = 0;
+
+private:
+    ReleaseFn m_Callback = nullptr;
+    ScopedSubscription m_HookSubscription;
+};
+
+} // namespace
+
+TEST(EnginePluginWorldHooks, DispatchesToEnabledPluginsAndReplacesHookPinsOnReload)
+{
+    RegistryWiringScope scope;
+    s_FirstHookReleased = 0;
+    s_SecondHookReleased = 0;
+    auto& registry = Plugins::EnginePluginRegistry::Get();
+
+    registry.SetEnabledResolver(
+        [](std::string_view pluginId, bool defaultEnabled)
+        { return pluginId == "test.worldhooks.disabled" ? false : defaultEnabled; });
+
+    HookBearingPlugin disabledPlugin("test.worldhooks.disabled", &FirstPluginRelease);
+    HookBearingPlugin firstPlugin("test.worldhooks.active", &FirstPluginRelease);
+    registry.RegisterPlugin(disabledPlugin);
+    registry.RegisterPlugin(firstPlugin);
+
+    ECS::World world(nullptr);
+    registry.RegisterWorldHooks(world);
+    EXPECT_EQ(disabledPlugin.WorldHookCalls, 0);
+    EXPECT_EQ(firstPlugin.WorldHookCalls, 1);
+
+    const auto firstAddress = reinterpret_cast<std::uintptr_t>(&FirstPluginRelease);
+    const auto secondAddress = reinterpret_cast<std::uintptr_t>(&SecondPluginRelease);
+    EXPECT_EQ(ECS::World::CountComponentHooksOwnedByImage(firstAddress, 1), 1u);
+    EXPECT_EQ(ECS::World::CountComponentHooksOwnedByImage(secondAddress, 1), 0u);
+
+    // Hot reload replacement swaps the hook slot onto the new module's callback, dropping the old image pin to zero.
+    HookBearingPlugin replacementPlugin("test.worldhooks.active", &SecondPluginRelease);
+    registry.SetLateRegistrationHandler(
+        [&world](Plugins::IEnginePlugin& plugin)
+        { plugin.RegisterWorldHooks(world); });
+    registry.RegisterPlugin(replacementPlugin);
+
+    EXPECT_EQ(replacementPlugin.WorldHookCalls, 1);
+    EXPECT_EQ(ECS::World::CountComponentHooksOwnedByImage(firstAddress, 1), 0u);
+    EXPECT_EQ(ECS::World::CountComponentHooksOwnedByImage(secondAddress, 1), 1u);
+
+    // Tearing down the superseded plugin's subscription must not detach the replacement's hook.
+    firstPlugin.OnRuntimeShutdown();
+    EXPECT_EQ(ECS::World::CountComponentHooksOwnedByImage(secondAddress, 1), 1u);
+
+    world.Create(PluginHookPayload{19});
+    world.ProcessCommands();
+    world.Clear();
+    EXPECT_EQ(s_FirstHookReleased, 0);
+    EXPECT_EQ(s_SecondHookReleased, 19);
+
+    // Runtime shutdown detaches the active hook and leaves zero image pins.
+    registry.OnRuntimeShutdown();
+    EXPECT_EQ(ECS::World::CountComponentHooksOwnedByImage(secondAddress, 1), 0u);
+    EXPECT_FALSE(world.HasOnRemoveHook(ECS::GetComponentTypeId<PluginHookPayload>()));
+
+    registry.UnregisterPlugin(replacementPlugin);
+    registry.UnregisterPlugin(disabledPlugin);
 }

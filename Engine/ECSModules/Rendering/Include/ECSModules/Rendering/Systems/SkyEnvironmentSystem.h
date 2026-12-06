@@ -38,35 +38,27 @@ public:
     /// The preview hour set for `worldId`, if any.
     std::optional<float32> GetPreviewHour(uint64 worldId) const;
 
+    /// The hour that `sky`'s day keys read now, in hours of local solar time: the followed light's hour
+    /// that the last update published for `world` (SkySettings::sunFollowsLight), else TimeOfDayHours.
+    /// It scans no components.
+    static float32 KeyHoursNow(ECS::World& world, const Components::SkyEnvironment& sky,
+                               const RenderServices* renderServices);
+
 private:
-    // When TimeOfDayDrivesSunLight is false, the linked directional light is the
-    // authoritative sun: this reads its world direction (parent-composition-aware)
-    // and adopts it as a manual sun override on the local `comp`, never writing
-    // the light. The driving mode (TimeOfDayDrivesSunLight) is handled separately
-    // by WriteLinkedSunDirection, which still requires an unparented light. The hour
-    // shown for the light's direction is read on the sky's own solar path.
-    void SyncSunLight(ECS::World& world, Components::SkyEnvironment& comp,
+    // `followedLight` (SkySunIlluminance::FollowedSunLight: a linked light the sky does not drive, else
+    // the scene's brightest directional light) is the authoritative sun: this reads its world direction
+    // (parent-composition-aware) and adopts it as a manual sun override on the local `comp`, never
+    // writing the light. Invalid: the sky keeps its own sun. The driving mode (TimeOfDayDrivesSunLight)
+    // is WriteLinkedSunDirection's, which requires an unparented light. The hour shown for the light's
+    // direction is read on the sky's own solar path.
+    void SyncSunLight(ECS::World& world, Components::SkyEnvironment& comp, ECS::EntityHandle followedLight,
                       const Rendering::SolarFrame& solarFrame);
 
-    // Follows which light the sky drives and which of its fields, frame to frame
-    // (SkySunIlluminance::FieldsSkyDrives). Every field the sky drove last frame and does not drive
-    // this frame is handed back, whatever ended it: the colour unchecked, the source switched, the
-    // link cleared or moved, the drive or the sky turned off, the sky's component or entity removed
-    // or deactivated, an HDRI skybox taking over. A field is handed back only while the light still
-    // holds the value the sky wrote; a value put there since (an undo, an edit) is the author's and
-    // stays. The colour returns to white; the Intensity to the author's value recorded when the curve
-    // started writing it, or to the sky's noon reference when no start was seen.
-    //
-    // A scene switch clears the world and recycles its entities, so the tracking is dropped whenever
-    // the world or its lifecycle reset generation changes: nothing recorded in one scene reaches the
-    // next, and the next scene's first frame counts as one with no previous update.
-    //
-    // It also records that authored value: on the first frame the curve writes the Intensity of the
-    // light the sky's link named on the previous update, where it did not write it. With no previous
-    // update (a scene that opens with the curve already driving) nothing is recorded, because the
-    // Intensity on disk is then a value the sky derived.
-    void TrackDrive(ECS::World& world, ECS::EntityHandle candidate, ECS::EntityHandle drivenThisFrame,
-                    uint8 fieldsThisFrame);
+    // Tracks the light and the fields (FieldsSkyDrives) that the sky drives, frame to frame. A field whose drive ends
+    // is handed back while the light holds the sky's value; the curve's start records the author's Intensity. A new
+    // world or reset drops the tracking. Returns the fields that start this frame: all on a new light, world or reset.
+    uint8 TrackDrive(ECS::World& world, ECS::EntityHandle candidate, ECS::EntityHandle drivenThisFrame,
+                     uint8 fieldsThisFrame);
 
     void ReleaseEndedFields(ECS::World& world, ECS::EntityHandle light, uint8 endedFields);
 

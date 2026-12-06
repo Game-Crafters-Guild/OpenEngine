@@ -1,6 +1,7 @@
 #include "UI/TransitionEngine.h"
 
 #include "Mathematics/Interpolation.h"
+#include "Memory/ScratchScope.h"
 #include "StyleApplier.h"
 #include "StyleInterpolation.h"
 #include "UI/ResolvedStyle.h"
@@ -181,8 +182,8 @@ void TransitionEngine::CollectTransitionElements(UIElement* root,
         return;
 
     // Pre-collect IDs with active display transition slots (typically 0-2).
-    static thread_local std::vector<uint64_t> displayHoldIds;
-    displayHoldIds.clear();
+    Memory::ScratchScope scratch;
+    std::pmr::vector<uint64_t> displayHoldIds{&scratch.Resource()};
     for (const auto& slot : m_Slots)
     {
         if (slot.Property == StylePropertyId::Display)

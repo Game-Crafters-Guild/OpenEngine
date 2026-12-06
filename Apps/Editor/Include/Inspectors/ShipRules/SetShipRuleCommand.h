@@ -14,9 +14,9 @@
 namespace GameEngine::Editor
 {
 
-// One undoable change of the own ship rule of the selected files and folders. A file's rule is
-// the asset database key ShipRules::kAssetMetaKey, written through the asset registry; a folder's
-// rule is its .assetfolder file. Undo puts back each previous rule, or its absence.
+// One undoable change of the own ship rule of the selected files and folders, in the asset database
+// through the asset registry: a file's rule is its key ShipRules::kAssetMetaKey, a folder's rule is
+// its folder record. Undo puts back each previous rule, or its absence.
 class SetShipRuleCommand final : public IEditorCommand
 {
   public:
@@ -31,18 +31,22 @@ class SetShipRuleCommand final : public IEditorCommand
     void Undo() override;
 
   private:
-    // A file is held by GUID, so the command follows a rename; a folder is held by path.
+    // A file is held by GUID, so the command follows a rename; a folder is held by its source and path.
     struct Target
     {
         GUID Asset;
-        std::filesystem::path Folder;
+        bool IsFolder = false;
+        std::string SourceAlias;
+        std::string Folder;                  // Relative to the root of SourceAlias.
         std::optional<std::string> Previous; // The stored text before Do; empty when there was none.
+        std::string PreviousFolder;          // The stored spelling of Folder before Do.
     };
 
     // Writes `text` as the target's stored rule text, or removes the rule when `text` is empty.
     // A write that fails logs an error.
     static void Write(const Target& target, const std::optional<std::string>& text);
-    static std::optional<std::string> Read(const Target& target);
+    // Reads the target's stored rule into Previous and PreviousFolder.
+    static void ReadPrevious(Target& target);
 
     std::vector<Target> m_Targets;
     std::optional<ShipRule> m_Rule;

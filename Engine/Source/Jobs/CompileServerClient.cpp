@@ -7,6 +7,9 @@
 #include "Platform/Process.h"
 #include "Platform/Shell.h"
 #include "Scripting/ScriptTargetFramework.h"
+#include "Types/FlatMap.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 #include <atomic>
 #include <filesystem>
 #include <nlohmann/json.hpp>
@@ -30,11 +33,12 @@
 
 #include "Jobs/CompileServerVersion.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <mutex>
 #include <optional>
-#include <unordered_map>
+#include <string_view>
 #include <vector>
 namespace GameEngine
 {
@@ -187,7 +191,6 @@ static constexpr int kFastPipeWaitMs = 50;
 // Prevent duplicate server launches. The dotnet cold-start can take 5-7 seconds,
 // so the throttle window must be longer than the startup time.
 static constexpr auto kServerLaunchThrottleWindow = std::chrono::milliseconds(8000);
-static constexpr int kMaxHostSearchDepth = 12;
 
 // Outcome-aware launch gate. Prevents accidental duplicate host launches for the same
 // pipe (startup races where the pipe exists but the version handshake isn't ready yet),
@@ -201,10 +204,20 @@ enum class ServerLaunchGate
     FailFast, // the recent launch attempt failed: there is no server to wait for
 };
 
+// One launch attempt for a pipe. LaunchId tells this attempt from a later one for the
+// same pipe, so a late outcome or a stop changes only the record of its own attempt.
 struct ServerLaunchRecord
 {
     std::chrono::steady_clock::time_point Time;
     bool Failed = false;
+    uint64_t LaunchId = 0;
+};
+
+struct ServerLaunchDecision
+{
+    ServerLaunchGate Gate = ServerLaunchGate::Launch;
+    // The attempt that the caller launches, waits for or fails on.
+    uint64_t LaunchId = 0;
 };
 
 static std::mutex& ServerLaunchRegistryMutex()
@@ -213,34 +226,50 @@ static std::mutex& ServerLaunchRegistryMutex()
     return mutex;
 }
 
-static std::unordered_map<std::string, ServerLaunchRecord>& ServerLaunchRegistry()
+static FlatMap<std::string, ServerLaunchRecord>& ServerLaunchRegistry()
 {
-    static std::unordered_map<std::string, ServerLaunchRecord> registry;
+    static FlatMap<std::string, ServerLaunchRecord> registry;
     return registry;
 }
 
-static ServerLaunchGate GateServerLaunchForPipe(const std::string& pipeNameUtf8)
+static ServerLaunchDecision GateServerLaunchForPipe(const std::string& pipeNameUtf8)
 {
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(ServerLaunchRegistryMutex());
 
     auto& registry = ServerLaunchRegistry();
-    auto it = registry.find(pipeNameUtf8);
-    if (it != registry.end() && (now - it->second.Time) < kServerLaunchThrottleWindow)
+    const ServerLaunchRecord* record = registry.Find(pipeNameUtf8);
+    if (record && (now - record->Time) < kServerLaunchThrottleWindow)
     {
-        return it->second.Failed ? ServerLaunchGate::FailFast : ServerLaunchGate::Wait;
+        return {record->Failed ? ServerLaunchGate::FailFast : ServerLaunchGate::Wait, record->LaunchId};
     }
 
     // Claim the launch slot optimistically so concurrent callers wait instead of
     // double-launching; the caller records a failure if the launch doesn't pan out.
-    registry[pipeNameUtf8] = {now, false};
-    return ServerLaunchGate::Launch;
+    static uint64_t sLastLaunchId = 0;
+    const uint64_t launchId = ++sLastLaunchId;
+    registry.InsertOrAssign(pipeNameUtf8, {now, false, launchId});
+    return {ServerLaunchGate::Launch, launchId};
 }
 
-static void RecordServerLaunchFailure(const std::string& pipeNameUtf8)
+// Records that attempt launchId failed. An attempt that a stop forgot, or that a later
+// attempt replaced, keeps no record: its failure says nothing about the next launch.
+static void RecordServerLaunchFailure(const std::string& pipeNameUtf8, uint64_t launchId)
 {
     std::lock_guard<std::mutex> lock(ServerLaunchRegistryMutex());
-    ServerLaunchRegistry()[pipeNameUtf8] = {std::chrono::steady_clock::now(), true};
+    ServerLaunchRecord* record = ServerLaunchRegistry().Find(pipeNameUtf8);
+    if (record && record->LaunchId == launchId)
+        *record = {std::chrono::steady_clock::now(), true, launchId};
+}
+
+// Removes the record of attempt launchId, so that the next caller for the pipe launches a
+// host and does not wait for the one that is stopped. A record of a later attempt stays.
+static void ForgetServerLaunch(const std::string& pipeNameUtf8, uint64_t launchId)
+{
+    std::lock_guard<std::mutex> lock(ServerLaunchRegistryMutex());
+    const ServerLaunchRecord* record = ServerLaunchRegistry().Find(pipeNameUtf8);
+    if (record && record->LaunchId == launchId)
+        ServerLaunchRegistry().Erase(pipeNameUtf8);
 }
 
 // A launch for this pipe happened recently and has not been recorded as
@@ -254,10 +283,9 @@ static constexpr auto kFreshLaunchObservationWindow = std::chrono::milliseconds(
 static bool ServerLaunchInFlightForPipe(const std::string& pipeNameUtf8)
 {
     std::lock_guard<std::mutex> lock(ServerLaunchRegistryMutex());
-    const auto& registry = ServerLaunchRegistry();
-    const auto it = registry.find(pipeNameUtf8);
-    return it != registry.end() && !it->second.Failed &&
-           (std::chrono::steady_clock::now() - it->second.Time) < kFreshLaunchObservationWindow;
+    const ServerLaunchRecord* record = ServerLaunchRegistry().Find(pipeNameUtf8);
+    return record && !record->Failed &&
+           (std::chrono::steady_clock::now() - record->Time) < kFreshLaunchObservationWindow;
 }
 
 // Fast connect probe for the common PipeTransport case. For other transports,
@@ -337,6 +365,8 @@ struct LaunchedHost
     // Waited on instead of the process id, which the OS may reuse.
     HANDLE Process = nullptr;
 #endif
+    // The launch attempt in the gate's registry that started this host.
+    uint64_t LaunchId = 0;
 };
 
 #ifdef _WIN32
@@ -379,26 +409,38 @@ void* GetCompileServerHostJobHandleForTests()
 }
 
 // Launch the managed CompileServerHost process for the given pipe name.
-static std::optional<LaunchedHost> LaunchCompileServerProcess(const std::string& hostDll, const std::string& pipeNameUtf8)
+static std::optional<LaunchedHost> LaunchCompileServerProcess(const std::filesystem::path& hostDll, const std::string& pipeNameUtf8)
 {
     const std::string parentPid = std::to_string(Platform::GetCurrentProcessId());
 #ifdef _WIN32
-    // Shared engine-wide dotnet discovery (DOTNET_ROOT / PATH / standard install
-    // locations); bare "dotnet" only as a last resort for CreateProcess's own lookup.
+    // Only an absolute dotnet path starts: CreateProcess resolves a bare name or a relative path against the
+    // working directory.
     const std::string& dotnetCmd = DotnetHostCommand();
-    const bool resolved = dotnetCmd != "dotnet";
-    std::wstring dotnetPathW = ToWide(dotnetCmd);
-    const wchar_t* app = resolved ? dotnetPathW.c_str() : nullptr;
-    std::wstring cmd = L"\"" + dotnetPathW + L"\" \"" + ToWide(hostDll) + L"\" " + ToWide(pipeNameUtf8) +
+    const std::filesystem::path dotnetPath(dotnetCmd);
+    if (!dotnetPath.is_absolute())
+    {
+        if (!dotnetPath.has_parent_path())
+            Logger::Log::Error("[CompileServerClient] The compile server is not started: no .NET was found. Install the "
+                               ".NET SDK, or set DOTNET_ROOT to the absolute folder that holds dotnet.exe.");
+        else
+            Logger::Log::Error("[CompileServerClient] The compile server is not started: the .NET lookup gave the "
+                               "relative path '{}'. Set DOTNET_ROOT to the absolute folder that holds dotnet.exe, or "
+                               "remove the relative entry from PATH.",
+                               dotnetCmd);
+        return std::nullopt;
+    }
+    const std::wstring dotnetPathW = dotnetPath.wstring();
+    const wchar_t* app = dotnetPathW.c_str();
+    std::wstring cmd = L"\"" + dotnetPathW + L"\" \"" + hostDll.wstring() + L"\" " + ToWide(pipeNameUtf8) +
                        L" --parent-pid " + ToWide(parentPid);
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
     cmdBuf.push_back(L'\0');
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    std::wstring wd = std::filesystem::path(hostDll).parent_path().wstring();
+    std::wstring wd = hostDll.parent_path().wstring();
     Logger::Log::Debug("[CompileServerClient] Launching server: dotnet={} host={} pipe={}",
-                       dotnetCmd, hostDll, pipeNameUtf8);
+                       PathToUtf8(dotnetPathW), PathToUtf8(hostDll), pipeNameUtf8);
 
     // Hosts start suspended so they are inside the kill-on-close job before
     // their first instruction; a host that raced ahead of the assignment could
@@ -427,6 +469,18 @@ static std::optional<LaunchedHost> LaunchCompileServerProcess(const std::string&
     // Resolve in the parent: only async-signal-safe calls are allowed between
     // fork and exec, which rules out the resolver's getenv/filesystem probing.
     const std::string dotnetCmd = DotnetHostCommand();
+    const bool dotnetIsAbsolute = std::filesystem::path(dotnetCmd).is_absolute();
+    const std::string hostDir = hostDll.parent_path().string();
+    const std::string apphost = std::filesystem::path(hostDll).replace_extension().string();
+    std::error_code ec;
+    if (!dotnetIsAbsolute && !(std::filesystem::is_regular_file(apphost, ec) && ::access(apphost.c_str(), X_OK) == 0))
+    {
+        Logger::Log::Error("[CompileServerClient] The compile server is not started: '{}' is not an executable file, "
+                           "and the .NET lookup gave '{}', which is not an absolute path. Build the Editor target "
+                           "again, or set DOTNET_ROOT to the absolute folder that holds dotnet.",
+                           apphost, dotnetCmd);
+        return std::nullopt;
+    }
     pid_t pid = fork();
     if (pid < 0)
     {
@@ -443,56 +497,18 @@ static std::optional<LaunchedHost> LaunchCompileServerProcess(const std::string&
 #endif
         // macOS has no parent-death signal: the host's --parent-pid watch
         // is what ends it when this process exits.
-        namespace fs = std::filesystem;
+        if (::chdir(hostDir.c_str()) != 0)
+            _exit(127);
 
-        fs::path hostPath(hostDll);
-        fs::path hostDir = hostPath.parent_path();
-
-        std::string wd = hostDir.string();
-        if (!wd.empty())
-            ::chdir(wd.c_str());
-
-        // Finder/Dock launches often have a minimal PATH that does not include dotnet.
-        // Prefer running the apphost executable (produced by dotnet build for OutputType=Exe)
-        // directly when present next to the managed host files.
-        //
-        // Common outputs:
-        // - GameEngine.CompileServerHost.dll (managed entry)
-        // - GameEngine.CompileServerHost (native apphost executable)
-        // Prefer an apphost that matches the selected host DLL basename.
-        // If hostDll is ".../CompileServerHost.dll", try ".../CompileServerHost" first.
-        // If hostDll is ".../GameEngine.CompileServerHost.dll", try ".../GameEngine.CompileServerHost" first.
-        fs::path derivedApphost = hostPath;
-        derivedApphost.replace_extension();
-
-        fs::path apphostCandidate1 = hostDir / "GameEngine.CompileServerHost";
-        fs::path apphostCandidate2 = hostDir / "CompileServerHost";
-
-        auto tryExecApphost = [&](const fs::path& exePath)
+        // Start the staged apphost, else the host DLL through the resolved dotnet. Only absolute
+        // paths start, through execv, so neither the working directory nor PATH is searched.
+        const char* argvApphost[] = {apphost.c_str(), pipeNameUtf8.c_str(), "--parent-pid", parentPid.c_str(), nullptr};
+        ::execv(apphost.c_str(), const_cast<char* const*>(argvApphost));
+        if (dotnetIsAbsolute)
         {
-            std::error_code ec;
-            if (!fs::exists(exePath, ec))
-                return;
-            // Must be executable. If it's not, just skip and fall back to dotnet.
-            // (We avoid stat() / permission checks here; execv will fail with 13 if needed.)
-            const std::string exeUtf8 = exePath.string();
-            const char* argv[] = {exeUtf8.c_str(), pipeNameUtf8.c_str(), "--parent-pid", parentPid.c_str(), nullptr};
-            ::execv(exeUtf8.c_str(), const_cast<char* const*>(argv));
-        };
-
-        // Best: basename-matched apphost
-        tryExecApphost(derivedApphost);
-
-        tryExecApphost(apphostCandidate1);
-        tryExecApphost(apphostCandidate2);
-
-        // Fallback: run the framework-dependent host via the parent-resolved
-        // dotnet, then a bare PATH lookup as the last resort.
-        const char* argvResolved[] = {dotnetCmd.c_str(), hostDll.c_str(), pipeNameUtf8.c_str(), "--parent-pid", parentPid.c_str(), nullptr};
-        ::execv(dotnetCmd.c_str(), const_cast<char* const*>(argvResolved));
-        const char* dotnet = "dotnet";
-        const char* argv[] = {dotnet, hostDll.c_str(), pipeNameUtf8.c_str(), "--parent-pid", parentPid.c_str(), nullptr};
-        ::execvp(dotnet, const_cast<char* const*>(argv));
+            const char* argvDotnet[] = {dotnetCmd.c_str(), hostDll.c_str(), pipeNameUtf8.c_str(), "--parent-pid", parentPid.c_str(), nullptr};
+            ::execv(dotnetCmd.c_str(), const_cast<char* const*>(argvDotnet));
+        }
         _exit(127);
     }
 
@@ -616,173 +632,12 @@ void CompileServerClient::StopStartedServers()
         std::lock_guard<std::mutex> lock(StartedHostsMutex());
         hosts.swap(StartedHosts());
     }
+    // All records go before the first host: a compile that starts during the stop
+    // launches a new host instead of waiting for one that is about to stop.
+    for (const LaunchedHost& host : hosts)
+        ForgetServerLaunch(host.PipeNameUtf8, host.LaunchId);
     for (LaunchedHost& host : hosts)
         StopLaunchedHost(host);
-}
-
-static bool DecodeBase64(const std::string& in, std::vector<uint8_t>& out)
-{
-    static const int8_t kDec[256] = {
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        62,
-        -1,
-        -1,
-        -1,
-        63,
-        52,
-        53,
-        54,
-        55,
-        56,
-        57,
-        58,
-        59,
-        60,
-        61,
-        -1,
-        -1,
-        -1,
-        -2,
-        -1,
-        -1,
-        -1,
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-        24,
-        25,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        26,
-        27,
-        28,
-        29,
-        30,
-        31,
-        32,
-        33,
-        34,
-        35,
-        36,
-        37,
-        38,
-        39,
-        40,
-        41,
-        42,
-        43,
-        44,
-        45,
-        46,
-        47,
-        48,
-        49,
-        50,
-        51,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        // rest initialized to -1
-    };
-    // Initialize rest to -1
-    static bool init = false;
-    static int8_t table[256];
-    if (!init)
-    {
-        for (int i = 0; i < 256; ++i)
-            table[i] = -1;
-        for (int i = 0; i < 128; ++i)
-            table[i] = kDec[i];
-        init = true;
-    }
-    out.clear();
-    out.reserve(in.size() * 3 / 4);
-    int val = 0, valb = -8;
-    for (unsigned char c : in)
-    {
-        if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t')
-            continue;
-        int8_t d = table[c];
-        if (d < 0)
-            return false;
-        val = (val << 6) + d;
-        valb += 6;
-        if (valb >= 0)
-        {
-            out.push_back((uint8_t)((val >> valb) & 0xFF));
-            valb -= 8;
-        }
-    }
-    return true;
 }
 
 #ifdef _WIN32
@@ -857,110 +712,54 @@ CompileServerClient::CompileServerClient(std::unique_ptr<IHotReloadTransport> tr
     : m_Transport(std::move(transport)), m_PipeNameUtf8(std::move(pipeNameUtf8)),
       m_ExternalTransport(m_Transport != nullptr) {}
 
-bool CompileServerClient::FindHostPath(std::string& outPath)
-{
-    // Candidate build configurations to probe. We prefer the current native build
-    // config but also fall back to other common multi-config names so that:
-    // - Debug-built Editor can find Debug-managed host
-    // - Release-built Editor can find Release-managed host
-    // - developers can still run RelWithDebInfo/MinSizeRel builds without special flags
+static constexpr std::string_view kCompileServerHostFileName = "GameEngine.CompileServerHost.dll";
+
+// The configuration folders a staged host may be in, the native build's own first. DebugFast is the
+// one configuration that defines neither _DEBUG nor NDEBUG.
 #if defined(_DEBUG)
-    constexpr const char* kPreferredCfg = "Debug";
+static constexpr const char* kNativeHostConfiguration = "Debug";
 #elif defined(NDEBUG)
-    constexpr const char* kPreferredCfg = "Release";
+static constexpr const char* kNativeHostConfiguration = "Release";
 #else
-    // DebugFast is this engine's only config defining neither _DEBUG nor NDEBUG.
-    // Preferring it makes the exe-anchored probe hit the staged
-    // Managed/CompileServerHost/bin/DebugFast host beside a DebugFast editor
-    // instead of walking up into repo layouts of the wrong config.
-    constexpr const char* kPreferredCfg = "DebugFast";
+static constexpr const char* kNativeHostConfiguration = "DebugFast";
 #endif
+static constexpr std::array<const char*, 6> kHostConfigurations = {
+    kNativeHostConfiguration, "DebugFast", "RelWithDebInfo", "Debug", "Release", "MinSizeRel"};
 
-    const char* cfgCandidates[] = {
-        kPreferredCfg,
-        "DebugFast",
-        "RelWithDebInfo",
-        "Debug",
-        "Release",
-        "MinSizeRel",
-    };
+// The folder that holds the staged host's configuration folders. A macOS app bundle stages the host
+// under Contents/Resources (Contents/MacOS stays code-only for codesign).
+static std::filesystem::path StagedCompileServerHostBinDirectory(const std::filesystem::path& executableDirectory)
+{
+    const std::filesystem::path bundleResources = ApplicationPaths::GetBundleResourcesDirectory(executableDirectory);
+    const std::filesystem::path& root = bundleResources.empty() ? executableDirectory : bundleResources;
+    return root / "Managed" / "CompileServerHost" / "bin";
+}
 
-    // Managed host assembly name: the csproj outputs `GameEngine.CompileServerHost.dll`.
-    // (The "GameEngine.CompileServerHost" file is an apphost executable on some platforms.)
-    const char* hostAssemblyCandidates[] = {
-        "GameEngine.CompileServerHost.dll",
-        "CompileServerHost.dll", // legacy/older naming (fallback)
-    };
-
-    auto check = [&](const std::filesystem::path& base) -> bool
+std::filesystem::path FindStagedCompileServerHost(const std::filesystem::path& executableDirectory)
+{
+    // A relative or empty folder resolves against the working directory, so it is refused.
+    if (!executableDirectory.is_absolute())
     {
-        std::filesystem::path cur = base;
-        for (int up = 0; up < kMaxHostSearchDepth && !cur.empty(); ++up)
-        {
-            for (const char* cfg : cfgCandidates)
-            {
-                if (!cfg || cfg[0] == '\0')
-                    continue;
-                for (const char* hostName : hostAssemblyCandidates)
-                {
-                    if (!hostName || hostName[0] == '\0')
-                        continue;
-                    auto candidate = cur / "Managed" / "CompileServerHost" / "bin" / cfg / kScriptTargetFramework / hostName;
-                    if (std::filesystem::exists(candidate))
-                    {
-                        outPath = candidate.string();
-                        return true;
-                    }
-                }
-            }
-            cur = cur.parent_path();
-        }
-        return false;
-    };
-    try
-    {
-        static std::atomic<bool> sLoggedOnce{false};
-        auto logFound = [&](const char* where)
-        {
-            if (!sLoggedOnce.exchange(true))
-            {
-                Logger::Log::Debug("[CompileServerClient] Found host {}: {}", where,
-                                   std::filesystem::weakly_canonical(outPath).string());
-            }
-        };
-
-        // A macOS app bundle stages the host as a resource, beside the other managed assemblies:
-        //   Editor.app/Contents/Resources/Managed/CompileServerHost/bin/<Config>/net10.0
-        // (Contents/MacOS stays code-only for codesign). Empty outside a bundle.
-        const std::filesystem::path bundleResources =
-            GameEngine::ApplicationPaths::GetBundleResourcesDirectory(GameEngine::ApplicationPaths::GetExecutableDirectory());
-        if (!bundleResources.empty() && check(bundleResources))
-        {
-            logFound("under bundle Resources");
-            return true;
-        }
-
-        // Fall back to scanning upward from current_path and executable directory.
-        // This is useful for repo-dev layouts where the host lives under <repo>/Managed/.
-        if (check(std::filesystem::current_path()))
-        {
-            logFound("under current_path");
-            return true;
-        }
-
-        auto exeDir2 = GameEngine::ApplicationPaths::GetExecutableDirectory();
-        if (!exeDir2.empty() && check(exeDir2))
-        {
-            logFound("near executable directory");
-            return true;
-        }
+        Logger::Log::Error("[CompileServerClient] The compile server host is searched only under the executable's folder, "
+                           "and '{}' is not an absolute folder. Pass ApplicationPaths::GetExecutableDirectory(). The "
+                           "working directory is not searched.",
+                           PathToUtf8(executableDirectory));
+        return {};
     }
-    catch (const std::exception& ex)
+    const std::filesystem::path binDirectory = StagedCompileServerHostBinDirectory(executableDirectory);
+    for (const char* configuration : kHostConfigurations)
     {
-        Logger::Log::Warning("[CompileServerClient] Exception probing host path: {}", ex.what());
+        std::filesystem::path candidate = binDirectory / configuration / kScriptTargetFramework / kCompileServerHostFileName;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec))
+            return candidate;
     }
-    Logger::Log::Warning("[CompileServerClient] CompileServerHost not found");
-    return false;
+    Logger::Log::Error("[CompileServerClient] {} is not in '{}' or in another configuration folder of '{}'. Build the "
+                       "Editor target again; it stages the compile server there. The working directory is not searched.",
+                       kCompileServerHostFileName,
+                       PathToUtf8(binDirectory / kNativeHostConfiguration / kScriptTargetFramework),
+                       PathToUtf8(binDirectory));
+    return {};
 }
 
 bool CompileServerClient::StartServerIfNeeded()
@@ -976,15 +775,12 @@ bool CompileServerClient::StartServerIfNeeded()
     }
 
     // Otherwise, start the server for this pipe name
-    std::string hostDll;
-    if (!FindHostPath(hostDll))
-    {
-        Logger::Log::Error("[CompileServerClient] CompileServerHost not found; expected Managed/CompileServerHost/bin/<Config>/{}/GameEngine.CompileServerHost.dll (or CompileServerHost.dll)",
-                           kScriptTargetFramework);
+    const std::filesystem::path hostDll = FindStagedCompileServerHost(ApplicationPaths::GetExecutableDirectory());
+    if (hostDll.empty())
         return false;
-    }
 
-    switch (GateServerLaunchForPipe(m_PipeNameUtf8))
+    const ServerLaunchDecision decision = GateServerLaunchForPipe(m_PipeNameUtf8);
+    switch (decision.Gate)
     {
     case ServerLaunchGate::FailFast:
         // The last launch attempt for this pipe failed moments ago. Waiting on
@@ -998,9 +794,10 @@ bool CompileServerClient::StartServerIfNeeded()
         std::optional<LaunchedHost> host = LaunchCompileServerProcess(hostDll, m_PipeNameUtf8);
         if (!host)
         {
-            RecordServerLaunchFailure(m_PipeNameUtf8);
+            RecordServerLaunchFailure(m_PipeNameUtf8, decision.LaunchId);
             return false;
         }
+        host->LaunchId = decision.LaunchId;
         RecordStartedHost(std::move(*host));
         break;
     }
@@ -1013,7 +810,7 @@ bool CompileServerClient::StartServerIfNeeded()
         // The process launched but never started accepting connections (e.g. the
         // managed host crashed on startup). Record it so back-to-back attempts
         // fail fast instead of stacking additional full readiness timeouts.
-        RecordServerLaunchFailure(m_PipeNameUtf8);
+        RecordServerLaunchFailure(m_PipeNameUtf8, decision.LaunchId);
         Logger::Log::Warning("[CompileServerClient] Timeout waiting for CompileServerHost to accept connections (pipe='{}')", m_PipeNameUtf8);
         return false;
     }
@@ -1023,8 +820,8 @@ bool CompileServerClient::StartServerIfNeeded()
 
 bool CompileServerClient::StartServerForPipe(const std::string& pipeNameUtf8)
 {
-    std::string hostDll;
-    if (!FindHostPath(hostDll))
+    const std::filesystem::path hostDll = FindStagedCompileServerHost(ApplicationPaths::GetExecutableDirectory());
+    if (hostDll.empty())
         return false;
     std::optional<LaunchedHost> host = LaunchCompileServerProcess(hostDll, pipeNameUtf8);
     if (!host)
@@ -1237,6 +1034,23 @@ bool CompileServerClient::Compile(const std::string& requestJson, CompileServerR
     // Unreachable: every failure path above returns once shouldRetry() says stop.
 }
 
+// The base64 string at `key` of `response`, when there is one, decoded into `bytes`. False when
+// the string is not base64.
+static bool DecodePayload(const nlohmann::json& response, const char* key, std::vector<uint8_t>& bytes)
+{
+    const auto field = response.find(key);
+    if (field == response.end() || !field->is_string())
+        return true;
+    std::optional<std::vector<uint8_t>> decoded = Base64Decode(field->get_ref<const std::string&>());
+    if (!decoded)
+    {
+        Logger::Log::Warning("[CompileServerClient] The server response's {} is not base64", key);
+        return false;
+    }
+    bytes = std::move(*decoded);
+    return true;
+}
+
 bool CompileServerClient::ParseResponse(const std::string& jsonText, CompileServerResponse& outResponse)
 {
     outResponse = CompileServerResponse{};
@@ -1272,16 +1086,8 @@ bool CompileServerClient::ParseResponse(const std::string& jsonText, CompileServ
                 outResponse.Errors.push_back(std::move(d));
             }
         }
-        if (j.contains("AssemblyBytes") && j["AssemblyBytes"].is_string())
-        {
-            std::string b64 = j["AssemblyBytes"].get<std::string>();
-            DecodeBase64(b64, outResponse.AssemblyBytes);
-        }
-        if (j.contains("PdbBytes") && j["PdbBytes"].is_string())
-        {
-            std::string b64 = j["PdbBytes"].get<std::string>();
-            DecodeBase64(b64, outResponse.PdbBytes);
-        }
+        if (!DecodePayload(j, "AssemblyBytes", outResponse.AssemblyBytes) || !DecodePayload(j, "PdbBytes", outResponse.PdbBytes))
+            return false;
         if (j.contains("OutputPath") && j["OutputPath"].is_string())
         {
             outResponse.OutputPathUtf8 = j["OutputPath"].get<std::string>();

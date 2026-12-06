@@ -416,3 +416,119 @@ TEST(UIManagerHoverTests, BlockingDialogOutranksLaterModalFloatingPanel)
     EXPECT_EQ(dialogEnter, 1);
     EXPECT_EQ(floatingEnter, 0);
 }
+
+// A handler that changes the tree during event dispatch makes the same Update lay the tree out
+// again and hit-test once more. That hit test obeys pointer-events: none as the pointer-move
+// hit test does, so the hover and the next press under a still cursor stay on the button.
+TEST(UIManagerHoverTests, RelayoutUnderAStillCursorKeepsPointerEventsNoneOutOfHover)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UiRgHarness rg(dev);
+    UIRegistration::RegisterBuiltInControls();
+
+    const std::string xml = R"(<uielement id='root'>
+        <uielement id='button' />
+        <uielement id='overlay' />
+    </uielement>)";
+
+    std::unique_ptr<UIElement> root;
+    ASSERT_TRUE(XMLParser::ParseLayoutFromString(xml, root));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+
+    const auto css = std::filesystem::temp_directory_path() / "ui_relayout_pointer_events_hover.css";
+    {
+        std::ofstream f(css);
+        f << R"(
+#root { width: 100px; height: 100px; position: relative; }
+#button { width: 100px; height: 100px; }
+#overlay { position: absolute; left: 0px; top: 0px; width: 100px; height: 100px; z-index: 1000; pointer-events: none; }
+)";
+    }
+    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+
+    ui.Update(0.0f, /*interactive=*/false);
+    DriveUiRender(ui, rg);
+
+    UIElement* button = ui.GetRootElement()->FindById("button"_sid);
+    ASSERT_NE(button, nullptr);
+
+    // The enter handler adds a child, as a HUD does when it shows a highlight.
+    int presses = 0;
+    button->RegisterEventHandler(kEventMouseEnter,
+                                 [button](UIEvent&) { button->AddChild(std::make_unique<UIElement>()); });
+    button->RegisterEventHandler(kEventMouseDown, [&presses](UIEvent&) { ++presses; });
+
+    // The click makes the frame a full pass, so the enter event and its tree change come
+    // from the pass's event dispatch.
+    ui.OnMouseMove(10.0f, 10.0f);
+    ui.OnMouseButton(0, true);
+    ui.OnMouseButton(0, false);
+    ui.Update(0.0f, /*interactive=*/true);
+    ASSERT_EQ(presses, 1);
+    ASSERT_EQ(button->GetChildren().size(), 1u) << "the enter handler did not change the tree";
+    EXPECT_EQ(ui.GetHoveredElement(), button) << "hovered: " << ui.GetHoveredElementDebugName();
+
+    ui.Update(0.0f, /*interactive=*/true);
+    EXPECT_EQ(ui.GetHoveredElement(), button) << "hovered: " << ui.GetHoveredElementDebugName();
+
+    ui.OnMouseButton(0, true);
+    ui.OnMouseButton(0, false);
+    EXPECT_EQ(presses, 2) << "the press under the still cursor missed the button";
+}
+
+// A child that takes the pointer stays hittable inside a pointer-events: none layer.
+TEST(UIManagerHoverTests, PointerEventsNoneLayerKeepsItsChildrenHittable)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UiRgHarness rg(dev);
+    UIRegistration::RegisterBuiltInControls();
+
+    const std::string xml = R"(<uielement id='root'>
+        <uielement id='button' />
+        <uielement id='overlay'>
+            <uielement id='hit' />
+        </uielement>
+    </uielement>)";
+
+    std::unique_ptr<UIElement> root;
+    ASSERT_TRUE(XMLParser::ParseLayoutFromString(xml, root));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+
+    const auto css = std::filesystem::temp_directory_path() / "ui_pointer_events_none_layer_children.css";
+    {
+        std::ofstream f(css);
+        f << R"(
+#root { width: 100px; height: 100px; position: relative; }
+#button { width: 100px; height: 100px; }
+#overlay { position: absolute; left: 0px; top: 0px; width: 100px; height: 100px; z-index: 1000; pointer-events: none; }
+#hit { width: 50px; height: 50px; pointer-events: auto; }
+)";
+    }
+    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+
+    ui.Update(0.0f, /*interactive=*/false);
+    DriveUiRender(ui, rg);
+
+    UIElement* button = ui.GetRootElement()->FindById("button"_sid);
+    UIElement* hit = ui.GetRootElement()->FindById("hit"_sid);
+    ASSERT_NE(button, nullptr);
+    ASSERT_NE(hit, nullptr);
+
+    ui.OnMouseMove(10.0f, 10.0f);
+    ui.Update(0.0f, /*interactive=*/true);
+    EXPECT_EQ(ui.GetHoveredElement(), hit) << "hovered: " << ui.GetHoveredElementDebugName();
+
+    ui.OnMouseMove(75.0f, 75.0f);
+    ui.Update(0.0f, /*interactive=*/true);
+    EXPECT_EQ(ui.GetHoveredElement(), button) << "hovered: " << ui.GetHoveredElementDebugName();
+}

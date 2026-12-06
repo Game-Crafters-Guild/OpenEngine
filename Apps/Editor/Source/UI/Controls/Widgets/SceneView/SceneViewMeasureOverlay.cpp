@@ -8,19 +8,20 @@
 #include "ECS/ECSTemplates.h"
 #include "Editor/Settings/SceneViewSettings.h"
 #include "Mathematics/Interpolation.h"
-#include "Mathematics/MatrixOps.h"
 #include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
+#include "SceneView/MeasureSceneGizmo.h"
 #include "SceneView/SceneViewController.h"
 #include "SceneView/SceneViewEvents.h"
 #include "SceneView/SceneViewProjection.h"
+#include "Types/Fnv1a.h"
 #include "Rendering/Text/FontAtlas.h"
 #include "UI/Registration/ElementRegistration.h"
 #include "UI/ResolvedStyle.h"
 #include "UI/UIPrimitive.h"
 
 #include <algorithm>
-#include <array>
+#include <numbers>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -30,27 +31,7 @@ namespace GameEngine
 {
 namespace
 {
-constexpr float kPi = 3.14159265358979323846f;
-
-float Dot3(const std::array<float, 3>& a, const std::array<float, 3>& b)
-{
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-std::array<float, 3> Sub3(const std::array<float, 3>& a, const std::array<float, 3>& b)
-{
-    return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
-}
-
-float Len2(float x, float y)
-{
-    return std::sqrt(x * x + y * y);
-}
-
-float Len3(const std::array<float, 3>& v)
-{
-    return std::sqrt(Dot3(v, v));
-}
+constexpr float kPi = std::numbers::pi_v<float>;
 
 void FormatFloat(char* out, size_t outSize, float value, int decimals)
 {
@@ -154,7 +135,7 @@ void EmitDottedLine(UI::PrimitiveEmitContext& ctx,
 {
     const float dx = x1 - x0;
     const float dy = y1 - y0;
-    const float len = Len2(dx, dy);
+    const float len = Mathematics::Vector2(dx, dy).Length();
     if (len <= 0.5f)
         return;
 
@@ -401,7 +382,7 @@ void EmitEndpointDot(UI::PrimitiveEmitContext& ctx, float cx, float cy, bool hov
     ctx.Emit(dot);
 }
 
-std::array<float, 2> ValuePillCenterForLine(UI::PrimitiveEmitContext& ctx,
+Mathematics::Vector2 ValuePillCenterForLine(UI::PrimitiveEmitContext& ctx,
                                             const std::string& primaryText,
                                             const std::string& secondaryText,
                                             float fontSize,
@@ -413,7 +394,7 @@ std::array<float, 2> ValuePillCenterForLine(UI::PrimitiveEmitContext& ctx,
     const ValuePillLayout layout = MeasureValuePill(ctx, primaryText, secondaryText, fontSize);
     const float dx = ex - sx;
     const float dy = ey - sy;
-    const float len = Len2(dx, dy);
+    const float len = Mathematics::Vector2(dx, dy).Length();
     float cx = (sx + ex) * 0.5f;
     float cy = (sy + ey) * 0.5f;
     if (len <= 0.5f)
@@ -438,54 +419,11 @@ bool IsEntityEnabledInScene(ECS::World& world, ECS::EntityHandle entity)
            ECS::Entity(&world, entity).IsEnabledInHierarchy();
 }
 
-bool GetEntityWorldMatrix(ECS::World& world,
-                          ECS::EntityHandle entity,
-                          Mathematics::Matrix4x4& out,
-                          int depth = 0)
+// The exact world position of an enabled measure end.
+bool GetEntityWorldPosition(ECS::World& world, ECS::EntityHandle entity, Mathematics::WorldPosition& out)
 {
-    if (!entity.IsValid() || !world.IsValid(entity) || depth > 64)
-        return false;
-
-    if (const auto* transform = world.GetComponent<Components::Transform>(entity))
-    {
-        Mathematics::Matrix4x4 local = transform->ToMatrix4x4(transform->GetPosition() - Mathematics::WorldPosition{});
-        if (const auto* parent = world.GetComponent<Components::Parent>(entity);
-            parent && parent->Entity.IsValid())
-        {
-            Mathematics::Matrix4x4 parentWorld;
-            if (GetEntityWorldMatrix(world, parent->Entity, parentWorld, depth + 1))
-            {
-                out = parentWorld * local;
-                return true;
-            }
-        }
-
-        out = local;
-        return true;
-    }
-
-    if (const auto* worldTransform = world.GetComponent<Components::WorldTransform>(entity))
-    {
-        out = worldTransform->ToMatrix4x4(worldTransform->GetPosition() - Mathematics::WorldPosition{});
-        return true;
-    }
-
-    return false;
-}
-
-bool GetEntityWorldPosition(ECS::World& world, ECS::EntityHandle entity, std::array<float, 3>& out)
-{
-    if (!IsEntityEnabledInScene(world, entity))
-        return false;
-
-    Mathematics::Matrix4x4 worldMatrix;
-    if (GetEntityWorldMatrix(world, entity, worldMatrix))
-    {
-        out = {worldMatrix[3].x, worldMatrix[3].y, worldMatrix[3].z};
-        return true;
-    }
-
-    return false;
+    return IsEntityEnabledInScene(world, entity) &&
+           Editor::SceneTools::MeasureSceneGizmo::EndWorldPosition(world, entity, out);
 }
 
 std::string Format2DUnitsLabel(SceneViewController* controller, float pixelLength)
@@ -574,7 +512,7 @@ void SceneViewMeasureOverlay::SetTwoDMode(TwoDMode mode)
 
 void SceneViewMeasureOverlay::BeginMeasure(float viewX,
                                            float viewY,
-                                           const Mathematics::Vector3& world,
+                                           const Mathematics::WorldPosition& world,
                                            bool is2D,
                                            bool showComponents)
 {
@@ -585,15 +523,15 @@ void SceneViewMeasureOverlay::BeginMeasure(float viewX,
     m_StartViewY = viewY;
     m_EndViewX = viewX;
     m_EndViewY = viewY;
-    m_StartWorld = {world.x, world.y, world.z};
-    m_EndWorld = m_StartWorld;
+    m_StartWorld = world;
+    m_EndWorld = world;
     RemoveClass("hidden");
     MarkDirty(VisualDirty);
 }
 
 void SceneViewMeasureOverlay::UpdateMeasure(float viewX,
                                             float viewY,
-                                            const Mathematics::Vector3& world,
+                                            const Mathematics::WorldPosition& world,
                                             bool showComponents)
 {
     if (!m_Active)
@@ -601,7 +539,7 @@ void SceneViewMeasureOverlay::UpdateMeasure(float viewX,
 
     m_EndViewX = viewX;
     m_EndViewY = viewY;
-    m_EndWorld = {world.x, world.y, world.z};
+    m_EndWorld = world;
     m_ShowComponents = showComponents;
     MarkDirty(VisualDirty);
 }
@@ -626,21 +564,12 @@ uint64_t SceneViewMeasureOverlay::ComputeEmitKey() const
     // hovered entity (feeds the hover highlight). Layout-size and
     // unit-system changes mark dirty through their own paths (rect
     // write-back, setters).
-    constexpr uint64_t kFnvOffsetBasis = 1469598103934665603ull;
-    constexpr uint64_t kFnvPrime = 1099511628211ull;
-    uint64_t h = kFnvOffsetBasis;
-    auto mix = [&h](const void* p, size_t n)
-    {
-        const unsigned char* b = static_cast<const unsigned char*>(p);
-        for (size_t i = 0; i < n; ++i)
-        {
-            h ^= b[i];
-            h *= kFnvPrime;
-        }
-    };
+    // The key's FNV-1a start value: not the offset basis. The key lives for one run; nothing saves or sends it.
+    constexpr uint64_t kEmitKeyStartValue = 1469598103934665603ull;
+    uint64_t h = kEmitKeyStartValue;
 
     // Measures first: with none visible the overlay draws nothing, so the
-    // camera-dependent inputs must not churn re-emits — return the basis
+    // camera-dependent inputs must not churn re-emits — return the start value
     // untouched and the key holds still through any camera motion.
     bool anyMeasure = false;
     if (ECS::World* world = m_Controller ? &m_Controller->GetWorld() : nullptr)
@@ -648,45 +577,45 @@ uint64_t SceneViewMeasureOverlay::ComputeEmitKey() const
         world->Query<ECS::Read<Components::MeasureComponent>>()
             .Each([&](ECS::EntityHandle entity, const Components::MeasureComponent& measure)
             {
-                std::array<float, 3> start{};
-                std::array<float, 3> end{};
+                Mathematics::WorldPosition start;
+                Mathematics::WorldPosition end;
                 if (!GetEntityWorldPosition(*world, measure.StartEntity, start) ||
                     !GetEntityWorldPosition(*world, measure.EndEntity, end))
                     return;
                 anyMeasure = true;
-                mix(&entity, sizeof(entity));
+                h = Hashing::Fnv1a64(&entity, sizeof(entity), h);
                 const bool measure2D = measure.Is2D;
-                mix(&measure2D, sizeof(measure2D));
-                mix(measure.Color, sizeof(measure.Color));
-                mix(start.data(), sizeof(float) * 3);
-                mix(end.data(), sizeof(float) * 3);
+                h = Hashing::Fnv1a64(&measure2D, sizeof(measure2D), h);
+                h = Hashing::Fnv1a64(measure.Color, sizeof(measure.Color), h);
+                h = Hashing::Fnv1a64(&start, sizeof(start), h);
+                h = Hashing::Fnv1a64(&end, sizeof(end), h);
             });
     }
     if (!anyMeasure)
-        return kFnvOffsetBasis;
+        return kEmitKeyStartValue;
 
     const SceneViewCameraPose pose = m_Controller->GetCameraPose();
-    mix(&pose.Pos[0], sizeof(float) * 3);
-    mix(&pose.YawDeg, sizeof(float));
-    mix(&pose.PitchDeg, sizeof(float));
-    mix(&pose.Distance, sizeof(float));
+    h = Hashing::Fnv1a64(&pose.Position, sizeof(pose.Position), h);
+    h = Hashing::Fnv1a64(&pose.YawDeg, sizeof(float), h);
+    h = Hashing::Fnv1a64(&pose.PitchDeg, sizeof(float), h);
+    h = Hashing::Fnv1a64(&pose.Distance, sizeof(float), h);
     const bool is2D = m_Controller->Is2DMode();
     const bool ortho = m_Controller->IsOrthographic();
-    mix(&is2D, sizeof(is2D));
-    mix(&ortho, sizeof(ortho));
+    h = Hashing::Fnv1a64(&is2D, sizeof(is2D), h);
+    h = Hashing::Fnv1a64(&ortho, sizeof(ortho), h);
     const float fovYDeg = Editor::SceneViewSettings::Get().GetFieldOfViewDeg();
-    mix(&fovYDeg, sizeof(fovYDeg));
+    h = Hashing::Fnv1a64(&fovYDeg, sizeof(fovYDeg), h);
     const bool snapEnabled = m_Controller->IsGridSnapEnabled();
     const float snapSize = m_Controller->GetGridSnapSize();
-    mix(&snapEnabled, sizeof(snapEnabled));
-    mix(&snapSize, sizeof(snapSize));
+    h = Hashing::Fnv1a64(&snapEnabled, sizeof(snapEnabled), h);
+    h = Hashing::Fnv1a64(&snapSize, sizeof(snapSize), h);
     const ECS::EntityHandle hovered = m_Controller->GetHoveredEntity();
-    mix(&hovered, sizeof(hovered));
+    h = Hashing::Fnv1a64(&hovered, sizeof(hovered), h);
 
     return h;
 }
 
-bool SceneViewMeasureOverlay::ProjectWorldToView(const std::array<float, 3>& world,
+bool SceneViewMeasureOverlay::ProjectWorldToView(const Mathematics::WorldPosition& world,
                                                  float w,
                                                  float h,
                                                  float& outX,
@@ -701,7 +630,7 @@ bool SceneViewMeasureOverlay::ProjectWorldToView(const std::array<float, 3>& wor
     m_Controller->PopulatePointerCameraState(view);
 
     Mathematics::Vector2 pixel;
-    if (!Editor::SceneTools::ProjectWorldToView(view, Mathematics::Vector3(world[0], world[1], world[2]), pixel))
+    if (!Editor::SceneTools::ProjectWorldToView(view, world, pixel))
         return false;
     outX = pixel.x;
     outY = pixel.y;
@@ -722,8 +651,8 @@ void SceneViewMeasureOverlay::RenderPersistentMeasurePills(UI::PrimitiveEmitCont
     world.Query<ECS::Read<Components::MeasureComponent>>()
         .Each([&](ECS::EntityHandle entity, const Components::MeasureComponent& measure)
         {
-            std::array<float, 3> start{};
-            std::array<float, 3> end{};
+            Mathematics::WorldPosition start;
+            Mathematics::WorldPosition end;
             if (!GetEntityWorldPosition(world, measure.StartEntity, start) ||
                 !GetEntityWorldPosition(world, measure.EndEntity, end))
             {
@@ -745,7 +674,7 @@ void SceneViewMeasureOverlay::RenderPersistentMeasurePills(UI::PrimitiveEmitCont
             ex += x;
             ey += y;
 
-            const std::array<float, 3> deltaWorld = Sub3(end, start);
+            const Mathematics::Vector3 deltaWorld = end - start;
             if (measure.Is2D)
             {
                 const ECS::EntityHandle hovered = m_Controller->GetHoveredEntity();
@@ -761,7 +690,7 @@ void SceneViewMeasureOverlay::RenderPersistentMeasurePills(UI::PrimitiveEmitCont
 
                 const float dx = ex - sx;
                 const float dy = ey - sy;
-                const float screenLength = Len2(dx, dy);
+                const float screenLength = Mathematics::Vector2(dx, dy).Length();
                 const bool showTriangle = m_TwoDMode == TwoDMode::Triangle;
                 const bool diagonal2D = showTriangle && std::fabs(dx) > 0.5f && std::fabs(dy) > 0.5f;
                 if (diagonal2D)
@@ -792,8 +721,8 @@ void SceneViewMeasureOverlay::RenderPersistentMeasurePills(UI::PrimitiveEmitCont
                 EmitEndpointDot(ctx, sx, sy, anyHovered);
                 EmitEndpointDot(ctx, ex, ey, anyHovered);
 
-                const float wx = std::fabs(deltaWorld[0]);
-                const float wy = std::fabs(deltaWorld[1]);
+                const float wx = std::fabs(deltaWorld.x);
+                const float wy = std::fabs(deltaWorld.y);
                 const float lengthPx = std::sqrt(wx * wx + wy * wy);
                 FormatFloat(buf, sizeof(buf), lengthPx, 1);
                 const std::string label = std::string(buf) + " px";
@@ -857,7 +786,7 @@ void SceneViewMeasureOverlay::RenderPersistentMeasurePills(UI::PrimitiveEmitCont
                 return;
             }
 
-            const float dist = Len3(deltaWorld) < 0.001f ? 0.0f : Len3(deltaWorld);
+            const float dist = deltaWorld.Length() < 0.001f ? 0.0f : deltaWorld.Length();
             const std::string label = FormatWorldDistance(dist, m_UnitSystem);
             const auto labelCenter = ValuePillCenterForLine(ctx, label, {}, fontSize, sx, sy, ex, ey);
             EmitValuePill(ctx, label, {},
@@ -922,7 +851,7 @@ void SceneViewMeasureOverlay::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx
 
     const float dx = ex - sx;
     const float dy = ey - sy;
-    const float screenLength = Len2(dx, dy);
+    const float screenLength = Mathematics::Vector2(dx, dy).Length();
     const bool showTriangle2D = m_TwoDMode == TwoDMode::Triangle;
     const bool diagonal2D = m_Is2D && showTriangle2D && std::fabs(dx) > 0.5f && std::fabs(dy) > 0.5f;
 
@@ -950,19 +879,20 @@ void SceneViewMeasureOverlay::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx
 
     if (m_Is2D)
     {
-        const bool startHovered = Len2(m_EndViewX - m_StartViewX, m_EndViewY - m_StartViewY) <= 8.0f;
+        const bool startHovered =
+            Mathematics::Vector2(m_EndViewX - m_StartViewX, m_EndViewY - m_StartViewY).Length() <= 8.0f;
         EmitEndpointDot(ctx, sx, sy, startHovered);
         EmitEndpointDot(ctx, ex, ey, true);
     }
 
     const float fontSize = 13.0f;
-    const std::array<float, 3> deltaWorld = Sub3(m_EndWorld, m_StartWorld);
+    const Mathematics::Vector3 deltaWorld = m_EndWorld - m_StartWorld;
     char buf[96];
 
     if (m_Is2D)
     {
-        const float wx = std::fabs(deltaWorld[0]);
-        const float wy = std::fabs(deltaWorld[1]);
+        const float wx = std::fabs(deltaWorld.x);
+        const float wy = std::fabs(deltaWorld.y);
         const float lengthPx = std::sqrt(wx * wx + wy * wy);
         FormatFloat(buf, sizeof(buf), lengthPx, 1);
         std::string label = std::string(buf) + " px";
@@ -1026,9 +956,10 @@ void SceneViewMeasureOverlay::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx
     }
     else
     {
-        const float dist = Len3(deltaWorld) < 0.001f ? 0.0f : Len3(deltaWorld);
+        const float dist = deltaWorld.Length() < 0.001f ? 0.0f : deltaWorld.Length();
         const std::string label = FormatWorldDistance(dist, m_UnitSystem);
-        const bool startHovered = Len2(m_EndViewX - m_StartViewX, m_EndViewY - m_StartViewY) <= 8.0f;
+        const bool startHovered =
+            Mathematics::Vector2(m_EndViewX - m_StartViewX, m_EndViewY - m_StartViewY).Length() <= 8.0f;
         EmitEndpointDot(ctx, sx, sy, startHovered);
         EmitEndpointDot(ctx, ex, ey, true);
         const auto labelCenter = ValuePillCenterForLine(ctx, label, {}, fontSize, sx, sy, ex, ey);
@@ -1043,8 +974,8 @@ void SceneViewMeasureOverlay::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx
 
         if (m_ShowComponents)
         {
-            const std::array<float, 3> xPoint{m_EndWorld[0], m_StartWorld[1], m_StartWorld[2]};
-            const std::array<float, 3> yPoint{m_EndWorld[0], m_EndWorld[1], m_StartWorld[2]};
+            const Mathematics::WorldPosition xPoint{m_EndWorld.X, m_StartWorld.Y, m_StartWorld.Z};
+            const Mathematics::WorldPosition yPoint{m_EndWorld.X, m_EndWorld.Y, m_StartWorld.Z};
             float x1 = 0.0f;
             float y1 = 0.0f;
             float x2 = 0.0f;
@@ -1067,9 +998,9 @@ void SceneViewMeasureOverlay::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx
                 }
             }
 
-            const float ax = std::fabs(deltaWorld[0]) < 0.001f ? 0.0f : std::fabs(deltaWorld[0]);
-            const float ay = std::fabs(deltaWorld[1]) < 0.001f ? 0.0f : std::fabs(deltaWorld[1]);
-            const float az = std::fabs(deltaWorld[2]) < 0.001f ? 0.0f : std::fabs(deltaWorld[2]);
+            const float ax = std::fabs(deltaWorld.x) < 0.001f ? 0.0f : std::fabs(deltaWorld.x);
+            const float ay = std::fabs(deltaWorld.y) < 0.001f ? 0.0f : std::fabs(deltaWorld.y);
+            const float az = std::fabs(deltaWorld.z) < 0.001f ? 0.0f : std::fabs(deltaWorld.z);
             float labelY = (sy + ey) * 0.5f + 12.0f;
             if (ax > 0.0f)
             {

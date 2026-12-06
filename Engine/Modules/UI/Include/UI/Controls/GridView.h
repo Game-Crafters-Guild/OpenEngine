@@ -269,6 +269,9 @@ class GridView : public UIElement
     void DestroyTailSlot();
     void UpdateVirtualization(VirtualizationCoordinator::Reason reason);
     void ClearHover();
+    // Ends a cell press after its drag began, or after a cancel: no drag candidate, no pending
+    // collapse of the selection and no pending rename.
+    void EndCellGesture();
     void UpdateCellMetrics();
     Box4 GetContentPadding() const;
     int SelectedIndexFromModel(int count) const;
@@ -279,7 +282,7 @@ class GridView : public UIElement
     void UpdateDropPreviewClasses();
 
     // IDragAutoScrollTarget
-    void AutoScrollDuringDrag(float mouseX, float mouseY) override;
+    void AutoScrollDuringDrag(Mathematics::Vector2 pointer, std::chrono::duration<float> elapsed) override;
 
     // Bridges the cell pool to the shared window engine (defined in the .cpp).
     struct HostAdapter;

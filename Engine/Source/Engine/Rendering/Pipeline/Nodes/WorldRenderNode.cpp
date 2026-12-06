@@ -1,18 +1,34 @@
 #include "Engine/Rendering/Pipeline/Nodes/WorldRenderNode.h"
 
+#include "Core/Time.h"
 #include "Engine/Rendering/DDGIProbeFeature.h"
+#include "Engine/Rendering/IEnvironmentSource.h" // complete type for the feature's inline source members
+#include "Engine/Rendering/ImageBasedLightingFeature.h"
 #include "Engine/Rendering/Pipeline/ForwardFogKeywords.h"
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/ReflectionsProvider.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/PostProcessSettings.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Rendering/Core/GPUScene.h"
+#include "Rendering/Materials/MaterialKeywordDerivation.h"
 
 #include <nlohmann/json.hpp>
 
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 {
 using namespace ::GameEngine::Rendering;
+
+namespace
+{
+// The frame a view's sky light is decided for: the GPU scene's, so the per-view block and every colour pass of a
+// frame share one decision; 0 (a decision at each call) without a GPU scene.
+uint64_t SkyLightDecisionFrame(Engine::Renderer::RenderServices& services)
+{
+    const Rendering::GPUScene* scene = services.GetGPUScene();
+    return scene ? static_cast<uint64_t>(scene->GetFrameIndex()) : 0u;
+}
+} // namespace
 
 Rendering::MaterialKeyword ParseWorldPassKeywords(const std::string& passJson)
 {
@@ -44,33 +60,49 @@ Rendering::MaterialKeyword ParseWorldPassKeywords(const std::string& passJson)
     return keywords;
 }
 
-Rendering::MaterialKeyword WorldPassViewKeywords(Engine::Renderer::RenderServices& services,
-                                                 const Rendering::ViewDesc& view,
-                                                 Rendering::MaterialKeyword passKeywords,
-                                                 bool heightFogParamsPublished)
+Rendering::MaterialKeyword DecideViewSkyLightKeyword(Engine::Renderer::RenderServices& services,
+                                                     const Rendering::ViewDesc& view,
+                                                     Rendering::MaterialKeyword passKeywords)
 {
-    // kWorldPassViewStateKeywords must hold each keyword that this function sets from the view's state.
-    Rendering::MaterialKeyword keywords = passKeywords;
+    auto* ibl = services.GetFeature<Engine::Renderer::ImageBasedLightingFeature>();
+    if (!ibl)
+        return Rendering::MaterialKeyword::None;
+    return ibl->DecideSkyLightPassKeyword(passKeywords, services.Views(), view.id, SkyLightDecisionFrame(services),
+                                          Time::GetCumulativeSeconds());
+}
+
+float DecideViewSkyLightShare(Engine::Renderer::RenderServices& services, Rendering::ViewId viewId)
+{
+    auto* ibl = services.GetFeature<Engine::Renderer::ImageBasedLightingFeature>();
+    return ibl ? ibl->DecideSkyLightViewShare(services.Views(), viewId, SkyLightDecisionFrame(services),
+                                              Time::GetCumulativeSeconds())
+               : 0.0f;
+}
+
+Rendering::WorldPassViewState ReadWorldPassViewState(Engine::Renderer::RenderServices& services,
+                                                     const Rendering::ViewDesc& view,
+                                                     Rendering::MaterialKeyword passKeywords,
+                                                     bool heightFogParamsPublished)
+{
+    Rendering::WorldPassViewState state;
     const PostProcessSettings& pp = services.GetEffectivePostProcessSettings(view.id, view.worldId);
     // GTAO is consumed only when an AO PostProcessVolume is active for this view; mirror
     // AONode's gate so the StandardPBR variant (and the ge_gtao bind) match the producer.
-    if (pp.IsAOActive())
-        keywords |= Rendering::MaterialKeyword::GTAO;
+    state.AmbientOcclusion = pp.IsAOActive();
     // The height fog is evaluated in every surface's own shader (forward_fog.glsl).
-    keywords |= HeightFogKeyword(pp, heightFogParamsPublished);
+    state.HeightFog = HeightFogKeyword(pp, heightFogParamsPublished) != Rendering::MaterialKeyword::None;
     // DDGI replaces the IBL diffuse term (ibl.glsl), so only an IBL pass takes it, and only while a
     // converged volume lights this view's world.
     if (HasKeyword(passKeywords, Rendering::MaterialKeyword::IBL))
     {
         auto* ddgi = services.GetFeature<Engine::Renderer::DDGIProbeFeature>();
-        if (ddgi && ddgi->HasConvergedVolume() && ddgi->GetActiveVolume().WorldId == view.worldId)
-            keywords |= Rendering::MaterialKeyword::DDGI;
+        state.DDGI = ddgi && ddgi->HasConvergedVolume() && ddgi->GetActiveVolume().WorldId == view.worldId;
+        state.SkyLight = DecideViewSkyLightKeyword(services, view, passKeywords);
     }
     // The Parallax steps debug view, per view. The variant cache keeps it off every material that
     // does not march (NarrowColorPassKeywords).
-    if (services.Views().GetViewParallaxStepsView(view.id))
-        keywords |= Rendering::MaterialKeyword::ParallaxStepsView;
-    return keywords;
+    state.ParallaxStepsView = services.Views().GetViewParallaxStepsView(view.id);
+    return state;
 }
 
 bool WorldRenderNode::Initialize(std::string nodeId, std::string nodeJson, std::string* /*outError*/)
@@ -127,12 +159,12 @@ void WorldRenderNode::DeclareForView(ViewDeclare& d)
     const auto scope = (d.Services.HasTransmissionInView(d.View.id) && d.PipelineHasTransmissivePass)
                            ? Engine::Renderer::RenderServices::WorldPassDrawScope::OpaqueOnly
                            : Engine::Renderer::RenderServices::WorldPassDrawScope::All;
-    Rendering::MaterialKeyword effectiveKeywords = WorldPassViewKeywords(
+    Rendering::WorldPassViewState viewState = ReadWorldPassViewState(
         d.Services, d.View, m_PassKeywords, d.ResolveBuffer(Names::Res::HeightFogParams).IsValid());
     // The DDGI resolve's shading-normal history for this frame's world pass to
     // write (valid only on frames the resolve pass was declared).
     Rendering::RenderGraph::RGTexture shadingNormal{};
-    if (HasKeyword(effectiveKeywords, Rendering::MaterialKeyword::DDGI))
+    if (viewState.DDGI)
     {
         if (auto* ddgi = d.Services.GetFeature<Engine::Renderer::DDGIProbeFeature>())
         {
@@ -178,11 +210,11 @@ void WorldRenderNode::DeclareForView(ViewDeclare& d)
     // extra-attachment list; each provider owns its targets and its keyword.
     // The DDGI resolve's shading-normal history is the normal slice when it
     // exists: the provider attaches the G-buffer for it even without SSSR.
-    const Rendering::MaterialKeyword reflectionKeywords =
-        ReflectionsProvider::ContributeWorldPassTargets(d, t, shadingNormal);
-    effectiveKeywords |= reflectionKeywords;
-    if (shadingNormal.IsValid() &&
-        HasKeyword(reflectionKeywords, Rendering::MaterialKeyword::SSSRNormalRoughness))
+    viewState.Reflections = ReflectionsProvider::ContributeWorldPassTargets(d, t, shadingNormal) ==
+                            Rendering::MaterialKeyword::SSSRNormalRoughness;
+    const Rendering::MaterialKeyword effectiveKeywords =
+        Rendering::ComposeWorldPassViewKeywords(m_PassKeywords, viewState);
+    if (shadingNormal.IsValid() && viewState.Reflections)
     {
         if (auto* ddgi = d.Services.GetFeature<Engine::Renderer::DDGIProbeFeature>())
             ddgi->MarkGlossyResolveNormalWritten(static_cast<uint32_t>(d.View.id),
@@ -206,14 +238,20 @@ void WorldRenderNode::DeclareForView(ViewDeclare& d)
     // batches; the relocated node reads it back and issues the draw.
 }
 
-void WorldRenderNode::RequestPausedViewPipelines(const PausedViewPrewarm& prewarm)
+void WorldRenderNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
 {
-    // RecordPausedViewWarmKeys sets the view's keywords first. The screen-space shadow keyword
+    // The declare sets the view's keywords first: RecordPausedViewWarmKeys for a paused view, the
+    // world pass declare for a live view. The screen-space shadow keyword
     // tells that the world pass of the live frame takes the mask, and the mask passes use their pipelines.
     const std::optional<MaterialKeyword> keywords =
-        prewarm.Services.Views().GetViewDeclaredWorldPassKeywords(prewarm.View.id);
+        ahead.Services.Views().GetViewDeclaredWorldPassKeywords(ahead.View.id);
     if (keywords && HasKeyword(*keywords, MaterialKeyword::ScreenSpaceShadows))
-        prewarm.Services.RequestScreenSpaceShadowPipelines();
+        ahead.Services.RequestScreenSpaceShadowPipelines();
+    // The world pass resolves a multisampled View.Color after its pass. A live view's world pass adds no
+    // pass when it has nothing to draw or clear, and then the node publishes no View.EffectiveColor.
+    // A paused view asks for its first live frame.
+    if (ahead.View.worldPaused || ahead.PublishesTexture(Names::View::EffectiveColor))
+        ahead.RequestMsaaColorResolvePipeline();
 }
 
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

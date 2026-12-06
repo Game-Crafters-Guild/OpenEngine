@@ -30,13 +30,13 @@ struct HostRaycastInputs
 };
 
 /// RaycastScene with the host's inputs. RaycastScene is this call with empty inputs.
-PickResult RaycastSceneForHost(const Mathematics::Ray3D& ray,
+PickResult RaycastSceneForHost(const Mathematics::WorldRay& ray,
                                ECS::World& world,
                                const PickOptions& options,
                                const HostRaycastInputs& host);
 
 /// RaycastSceneAll with the host's inputs. RaycastSceneAll is this call with empty inputs.
-bool RaycastSceneAllForHost(const Mathematics::Ray3D& ray,
+bool RaycastSceneAllForHost(const Mathematics::WorldRay& ray,
                             ECS::World& world,
                             std::vector<PickHit>& outHits,
                             const PickOptions& options,

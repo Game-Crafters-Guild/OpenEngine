@@ -2,6 +2,7 @@
 
 #include "UI/Controls/Checkbox.h"
 #include "UI/Controls/EnableDot.h"
+#include "UI/Controls/Label.h"
 #include "UI/Controls/Toggle.h"
 #include "UI/Internal/LayoutAccess.h"
 #include "UI/UIEvents.h"
@@ -57,6 +58,18 @@ TEST(CheckboxTests, SetCheckedUpdatesAttributeAndClass)
     box.SetChecked(false);
     EXPECT_FALSE(box.IsChecked());
     EXPECT_FALSE(box.HasClass("checked"));
+}
+
+TEST(CheckboxTests, GetLabelReturnsChildLabelWithCheckboxText)
+{
+    Checkbox checkbox;
+    Label* label = checkbox.GetLabel();
+    ASSERT_NE(label, nullptr);
+    EXPECT_TRUE(label->HasClass("checkbox-label"));
+
+    checkbox.SetText("Enable bloom");
+    EXPECT_EQ(checkbox.GetLabel(), label);
+    EXPECT_EQ(label->GetText(), "Enable bloom");
 }
 
 TEST(ToggleTests, SpaceKeyTogglesValue)

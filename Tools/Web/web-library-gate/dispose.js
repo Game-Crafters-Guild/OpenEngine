@@ -5,7 +5,7 @@
 // ?threads=single|auto picks the build, as Engine.create's option does.
 import { Engine } from '@game-crafters-guild/openengine-web';
 
-const kInvalidEntity = 0xffffffff;
+const kInvalidEntity = 0n;
 const kRunSeconds = 3;
 
 function ReadString(raw, ptr) {
@@ -15,10 +15,17 @@ function ReadString(raw, ptr) {
     return new TextDecoder().decode(heap.slice(ptr, end));
 }
 
-// A raw ge_entity_create, past the facade's own refusal: what the module itself answers.
+// A raw ge_entity_create, past the facade's own refusal: what the module itself answers. The
+// entity id is a bigint, which JSON.stringify cannot write, so the record holds its text
+// "index:version".
 function RawCreate(raw) {
     const entity = raw.ge_entity_create();
-    return { entity, error: entity === kInvalidEntity ? ReadString(raw, raw.ge_last_error()) : '' };
+    const refused = entity === kInvalidEntity;
+    return {
+        entity: `${entity & 0xffffffffn}:${entity >> 32n}`,
+        refused,
+        error: refused ? ReadString(raw, raw.ge_last_error()) : '',
+    };
 }
 
 const threads = new URLSearchParams(location.search).get('threads') ?? 'auto';
@@ -40,6 +47,6 @@ const now = new Date();
 const resolvedAt = `${now.toTimeString().slice(0, 8)}.${String(now.getMilliseconds()).padStart(3, '0')}`;
 const after = RawCreate(raw);
 
-const passed = during.entity === kInvalidEntity && after.entity === kInvalidEntity &&
+const passed = during.refused && after.refused &&
     /after the engine shut down/.test(after.error);
 console.log(`dispose-check: ${passed ? 'PASS' : 'FAIL'} ${JSON.stringify({ threads, disposeMs, resolvedAt, during, after })}`);

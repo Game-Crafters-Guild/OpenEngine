@@ -21,6 +21,21 @@ void ReportReentrantValueWrite(const UIElement& element)
         "PostAction if it should be announced as its own change.",
         id.empty() ? "<no-id>" : id.c_str());
 }
+
+bool ApplyHostTextWrite(BaseField& field, const std::string& value, bool notify,
+                        int& caretIndex, int& selectionStart, int& selectionEnd)
+{
+    if (field.GetValue() == value)
+        return false;
+    if (notify)
+        field.BaseField::SetValue(value);
+    else
+        field.BaseField::SetValueWithoutNotify(value);
+    caretIndex = static_cast<int>(field.GetValue().size());
+    selectionStart = -1;
+    selectionEnd = -1;
+    return true;
+}
 } // namespace UI::Detail
 
 }

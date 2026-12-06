@@ -8,13 +8,15 @@
 
 #include "ECS/ECS.h"
 #include "ECS/ModuleRegistration.h"
+#include "Types/FlatMap.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine
@@ -29,6 +31,7 @@ class World;
 
 namespace GameEngine::Editor
 {
+class EditorModuleRegistries;
 class UndoRedoService;
 
 // Runs once a generic edit is applied, inside the edit's undo step (see
@@ -158,17 +161,28 @@ public:
     void AppendModulePins(std::string_view moduleId, std::vector<std::string>& outPins) const;
 
 private:
+    friend class EditorModuleRegistries;
+
     EditorComponentTraitsRegistry() = default;
+
+    /// Drops every component traits entry stamped with `{moduleId, generation}` and refreshes
+    /// Snapshot before an aborted module image is unmapped.
+    std::size_t PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation);
+
+    struct Entry
+    {
+        EditorComponentTraits Traits;
+        ECS::ModuleRegistrationStamp Module;
+    };
+
+    void RebuildSnapshotLocked();
 
     mutable std::mutex m_Mutex;
     // Held for a whole Register, so a host's claim check and its insert are one
     // step; the claim predicates run outside m_Mutex.
     std::mutex m_RegistrationMutex;
-    std::unordered_map<ECS::ComponentTypeId, EditorComponentTraits> m_Traits;
+    FlatMap<ECS::ComponentTypeId, Entry> m_Traits;
     std::shared_ptr<const Entries> m_Snapshot = std::make_shared<const Entries>();
-    // Module stamp per registration (attribution is registry bookkeeping, not
-    // part of the module-facing traits struct).
-    std::unordered_map<ECS::ComponentTypeId, ECS::ModuleRegistrationStamp> m_ModuleOwners;
 };
 
 } // namespace GameEngine::Editor

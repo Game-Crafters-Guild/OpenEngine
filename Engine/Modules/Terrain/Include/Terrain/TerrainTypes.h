@@ -32,6 +32,15 @@ enum class HeightfieldFormat : uint32
 static constexpr uint32 kMaxHeightmapDimension = 8193;
 static constexpr float32 kDefaultSamplesPerMeter = 1.0f;
 
+/// The sparsest sample density a planar terrain builds at: below it, tile world size grows unbounded.
+inline constexpr float32 kMinSamplesPerMeter = 0.01f;
+
+/// Clamps a sample density to kMinSamplesPerMeter; non-positive and NaN values clamp to the floor.
+inline float32 ClampSamplesPerMeter(float32 samplesPerMeter)
+{
+    return samplesPerMeter > kMinSamplesPerMeter ? samplesPerMeter : kMinSamplesPerMeter;
+}
+
 // The per-tile sample cap. A terrain whose derived resolution exceeds this spans more than one
 // tile; the tile's world size follows from this cap and the sample density. Every consumer of
 // "does this terrain exceed one tile" must resolve it through TerrainNeedsTiling below.
@@ -56,7 +65,7 @@ struct TerrainConfig
                                               uint32 patchGridSize = kDefaultGridSize,
                                               float32 lodRangeScale = kDefaultLODRangeScale)
     {
-        samplesPerMeter = std::max(samplesPerMeter, 0.01f);
+        samplesPerMeter = ClampSamplesPerMeter(samplesPerMeter);
         patchGridSize = std::clamp(patchGridSize, kMinPatchSize, kMaxPatchSize);
 
         // Counted in float and saturated before the conversion: a side past the float-to-uint32

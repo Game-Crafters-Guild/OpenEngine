@@ -1,4 +1,5 @@
 #include "Inspectors/ModelInspector.h"
+#include "Inspectors/ModelInspectorTabs.h"
 
 #include "Assets/AuthoredLodImport.h"
 #include "Assets/AssetManager.h"
@@ -18,8 +19,15 @@
 #include "InspectorRegistry.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorDragHelpers.h"
+#include "Inspectors/FarRepresentation/FarRepresentationInspectors.h"
 #include "Inspectors/InspectorUIHelpers.h"
+#include "Assets/AssetCreation.h"
+#include "Inspectors/Model/ModelRigButtons.h"
+#include "Inspectors/Model/ModelRigFile.h"
+#include "Types/PathUtils.h"
 #include "Inspectors/ModelSettingsReload.h"
+#include "UndoRedo/SetAssetMetaValueCommand.h"
+#include "UndoRedo/UndoRedoService.h"
 #include "Inspectors/SubmeshLodProvenance.h"
 #include "Mathematics/Interpolation.h"
 #include "Thumbnails/IThumbnailProvider.h"
@@ -35,6 +43,7 @@
 #include "UI/Controls/Toggle.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
 #include "UI/StyleProperties.h"
+#include "Animation/Humanoid/HumanoidImport.h"
 
 #include <algorithm>
 #include <array>
@@ -44,6 +53,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -706,18 +716,8 @@ void ReloadModel(const std::filesystem::path& path)
     Editor::ReloadModelForChangedSettings(assets, assets.ResolveAssetGuid(path), path);
 }
 
-enum class ModelInspectorTab : int
-{
-    Model = 0,
-    Lod = 1,
-    Rig = 2
-};
-
-ModelInspectorTab& SelectedModelInspectorTab(const std::filesystem::path& path)
-{
-    static std::unordered_map<std::string, ModelInspectorTab> store;
-    return store[path.generic_string()];
-}
+using Editor::ModelInspectorTab;
+using Editor::ModelInspectorTabs;
 
 std::string EncodeBakeCsv(const float deg[3])
 {
@@ -797,7 +797,7 @@ void AddSubtabBar(UIElement* root,
         const ModelInspectorTab tab = spec.Tab;
         button->RegisterEventHandler(kEventButtonClick,
             [assetPath, tab, requestInspectorRefresh](UIEvent&) {
-                SelectedModelInspectorTab(assetPath) = tab;
+                ModelInspectorTabs::Of(assetPath) = tab;
                 if (requestInspectorRefresh)
                     requestInspectorRefresh();
             });
@@ -875,7 +875,7 @@ void BuildMirrorSection(UIElement* root,
     AddHintBox(root,
                "Engine-space axis mirrors after axis conversion, before bake rotation. "
                "X on is the FBX right-to-left-handed bake, the same as the glTF one. "
-               "First resolve writes assets.fbx.mirrorAxes so this is never hidden.");
+               "X is on by default.");
 
     auto axes = std::make_shared<std::array<bool, 3>>();
     for (int i = 0; i < 3; ++i)
@@ -1072,10 +1072,87 @@ void BuildModelTab(UIElement* root,
     }
 }
 
+// The Rig tab's state line: whether the model has a humanoid rig, then what to do.
+std::string RigStateText(const ModelAsset& model, ModelRigKind kind, Editor::ModelRigFile::State file)
+{
+    if (file == Editor::ModelRigFile::State::EditedFileMissing)
+        return "This model has no humanoid rig because its rig file is missing. Restore the file, or click Use "
+               "automatic rig.";
+    if (model.GetHumanoidRig() && file == Editor::ModelRigFile::State::Edited)
+        return "This model uses the rig in its rig file, so retarget maps can use it.";
+    if (model.GetHumanoidRig())
+        return "This model has a humanoid rig, so retarget maps can use it.";
+    if (kind == ModelRigKind::NotHumanoid)
+        return "This model has no humanoid rig because Kind is Not humanoid. If it is a humanoid, set Kind to Auto.";
+    return "This model has no humanoid rig, so retarget maps cannot use it. If it is a humanoid, name its bones "
+           "and pose it as the note below says.";
+}
+
+// A write of a rig key, and its undo and redo, load the model again and show the Inspector again.
+Editor::ModelRigFile::KeyWritten ReloadAfterRigKeyWrite(std::function<void()> requestInspectorRefresh)
+{
+    return [requestInspectorRefresh = std::move(requestInspectorRefresh)](const std::filesystem::path& path)
+    {
+        ReloadModel(path);
+        if (requestInspectorRefresh)
+            requestInspectorRefresh();
+    };
+}
+
+// Edit rig: the model's rig file, made from its rig when the model has none, opens in the Inspector.
+void EditModelRig(const ModelAsset& model, const std::filesystem::path& assetPath, Editor::UndoRedoService* undo,
+                  const std::function<void()>& requestInspectorRefresh,
+                  const std::function<void(const std::filesystem::path&)>& openAsset)
+{
+    const std::filesystem::path file = Editor::ModelRigFile::StartEditing(
+        undo, EngineCore::GetInstance().GetAssetManager(), assetPath, model.GetHumanoidRig().get(),
+        Editor::MakeUniqueFilePath(assetPath.parent_path(), PathToUtf8(assetPath.stem()), ".humanoidrig.json"),
+        ReloadAfterRigKeyWrite(requestInspectorRefresh));
+    if (!file.empty() && openAsset)
+        openAsset(file);
+}
+
+// Use automatic rig: the model's key is cleared, and the model works out its rig again.
+void UseAutomaticModelRig(const std::filesystem::path& assetPath, Editor::UndoRedoService* undo,
+                          const std::function<void()>& requestInspectorRefresh)
+{
+    Editor::ModelRigFile::UseAutomaticRig(undo, EngineCore::GetInstance().GetAssetManager(), assetPath,
+                                          ReloadAfterRigKeyWrite(requestInspectorRefresh));
+}
+
+// Writes the Kind key and loads the model again. An empty value clears the key.
+void WriteRigKind(const std::filesystem::path& path, const std::string& value)
+{
+    auto& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
+    if (value.empty())
+        registry.RemoveMetaValue(path, ModelAssetSettings::kRigKindKey);
+    else
+        registry.SetMetaValue(path, ModelAssetSettings::kRigKindKey, value);
+    ReloadModel(path);
+}
+
+// The Kind row's write, as one step of `undo` when it is set.
+void CommitRigKind(const std::filesystem::path& assetPath, ModelRigKind kind, Editor::UndoRedoService* undo,
+                   const std::function<void()>& requestInspectorRefresh)
+{
+    std::string value = ModelAssetSettings::RigKindToMeta(kind);
+    if (!undo)
+    {
+        WriteRigKind(assetPath, value);
+        if (requestInspectorRefresh)
+            requestInspectorRefresh();
+        return;
+    }
+    undo->Execute(std::make_unique<Editor::SetAssetMetaValueCommand>(
+        assetPath, ModelAssetSettings::kRigKindKey, std::move(value), WriteRigKind, requestInspectorRefresh));
+}
+
 void BuildRigTab(UIElement* root,
                  ModelAsset* model,
                  const std::filesystem::path& assetPath,
-                 std::function<void()> requestInspectorRefresh)
+                 Editor::UndoRedoService* undo,
+                 std::function<void()> requestInspectorRefresh,
+                 std::function<void(const std::filesystem::path&)> openAsset)
 {
     InspectorUI::AddTextBlock(root, "Retargeting", "inspector-section-subheader");
     if (!ModelHasSkinnedMesh(model))
@@ -1085,52 +1162,61 @@ void BuildRigTab(UIElement* root,
         return;
     }
 
+    auto& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
+    const ModelAssetSettings rigSettings = ModelAssetSettings::Load(registry, assetPath);
+    const Editor::ModelRigFile::State rigFile =
+        Editor::ModelRigFile::Describe(EngineCore::GetInstance().GetAssetManager(), assetPath);
+    InspectorUI::AddNotice(root, RigStateText(*model, rigSettings.RigKind, rigFile),
+                           rigFile == Editor::ModelRigFile::State::EditedFileMissing
+                               ? EditorUI::InspectorNotice::Kind::Warning
+                               : EditorUI::InspectorNotice::Kind::Information);
+
     AddHintBox(root,
-               "Auto writes a humanoid sidecar when bone names pass coverage and "
-               "rest pose is biped. Humanoid runs the same import. Not humanoid "
-               "never writes one and removes leftover auto sidecars.");
+               std::format("Auto gives the model a humanoid rig when the bone names match at least {:.0f}% of "
+                           "the main humanoid bones (hips, spine, head, arms and legs) and the rest pose stands "
+                           "on two legs. Humanoid runs the same import. Not humanoid gives the model no rig.",
+                           Animation::kAutoImportCoverageThreshold * 100.0f));
 
     constexpr EnumEntry<ModelRigKind> kRigKinds[] = {
         {ModelRigKind::Auto,        "Auto"},
         {ModelRigKind::Humanoid,    "Humanoid (retarget)"},
         {ModelRigKind::NotHumanoid, "Not humanoid"},
     };
-    auto& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
-    const ModelAssetSettings rigSettings = ModelAssetSettings::Load(registry, assetPath);
     auto* rigField = InspectorUI::AddEnumRow(
         root, "Kind", kRigKinds, rigSettings.RigKind,
         "Controls whether this skinned model is treated as a humanoid for retargeting.");
-    rigField->SetOnValueChanged(
-        [assetPath, requestInspectorRefresh](ModelRigKind kind) {
-            auto& assets = EngineCore::GetInstance().GetAssetManager();
-            ModelAssetSettings edited = ModelAssetSettings::Load(assets.GetRegistry(), assetPath);
-            edited.RigKind = kind;
-            edited.Save(assets.GetRegistry(), assetPath);
-            ReloadModel(assetPath);
-            if (requestInspectorRefresh)
-                requestInspectorRefresh();
-        });
+    rigField->SetOnValueChanged([assetPath, undo, requestInspectorRefresh](ModelRigKind kind)
+                                { CommitRigKind(assetPath, kind, undo, requestInspectorRefresh); });
+
+    InspectorUI::AddControl(
+        root, std::make_unique<Editor::ModelRigButtons>(
+                  rigFile, model->GetHumanoidRig() != nullptr,
+                  [model, assetPath, undo, requestInspectorRefresh, openAsset]
+                  { EditModelRig(*model, assetPath, undo, requestInspectorRefresh, openAsset); },
+                  [assetPath, undo, requestInspectorRefresh]
+                  { UseAutomaticModelRig(assetPath, undo, requestInspectorRefresh); }));
 }
 
-void BuildModelInspector(UIElement* root,
-                         ModelAsset* model,
-                         std::function<void()> requestInspectorRefresh,
-                         IThumbnailProvider* thumbs)
+void BuildModelInspector(UIElement* root, ModelAsset* model, const InspectorContext& ctx)
 {
     if (!root || !model)
         return;
 
+    const std::function<void()>& requestInspectorRefresh = ctx.RequestInspectorRefresh;
+    IThumbnailProvider* thumbs = ctx.Thumbnails;
     const std::filesystem::path assetPath = model->GetPath();
-    const ModelInspectorTab tab = SelectedModelInspectorTab(assetPath);
+    const ModelInspectorTab tab = ModelInspectorTabs::Of(assetPath);
     AddSubtabBar(root, assetPath, tab, requestInspectorRefresh);
 
     switch (tab)
     {
     case ModelInspectorTab::Lod:
+        Editor::AddModelImpostorSwitch(root, assetPath, ctx);
         BuildLodSection(root, model, requestInspectorRefresh);
+        Editor::AddModelFarFormsSection(root, model->GetGUID(), ctx);
         break;
     case ModelInspectorTab::Rig:
-        BuildRigTab(root, model, assetPath, requestInspectorRefresh);
+        BuildRigTab(root, model, assetPath, ctx.Undo, requestInspectorRefresh, ctx.PingAsset);
         break;
     case ModelInspectorTab::Model:
     default:
@@ -1153,7 +1239,7 @@ void RegisterModelInspector()
             auto* model = dynamic_cast<ModelAsset*>(asset);
             if (!model)
                 return;
-            BuildModelInspector(ctx.Parent, model, ctx.RequestInspectorRefresh, ctx.Thumbnails);
+            BuildModelInspector(ctx.Parent, model, ctx);
         });
 }
 

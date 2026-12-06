@@ -81,6 +81,15 @@ std::string ReplyStatus(const ConversationMessage& message)
     return {};
 }
 
+// The names of the files a user message was sent with, on one line.
+std::string SentFilesLine(std::span<const PromptFile> files)
+{
+    std::string line;
+    for (const PromptFile& file : files)
+        line += (line.empty() ? "Files: " : ", ") + file.Name;
+    return line;
+}
+
 // A chip's text: the title of the mark-up `token` named when its message was sent, else what the
 // token names it by.
 std::string ChipLabel(const MarkupToken& token, std::span<const MarkupMention> mentions)
@@ -122,6 +131,7 @@ AgentConversationRowModel AgentConversationRowModel::From(const ConversationMess
         row.FromUser = true;
         for (const MarkupToken& token : MarkupContext::FindTokens(message.Text))
             row.MarkupChips.push_back({token.Text, ChipLabel(token, message.Markups.Mentions)});
+        row.FilesLine = SentFilesLine(message.Files);
         return row;
     }
 

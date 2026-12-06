@@ -529,6 +529,7 @@ void SceneLoadTracker::Tick(std::chrono::steady_clock::time_point now)
                 row.OldestPendingSeconds = age;
             }
         }
+        m_GateRunning = 0;
         for (TrackerState::GateEntry& gate : m_State->Gates)
         {
             const GateReport report = gate.Evaluate();
@@ -546,6 +547,7 @@ void SceneLoadTracker::Tick(std::chrono::steady_clock::time_point now)
             if (row.WaitingGates++ == 0)
                 row.Reason = report.Reason;
             row.GatePending += report.Pending;
+            m_GateRunning += report.Running;
             row.SecondsRemaining = std::max(
                 row.SecondsRemaining, UnreportedRemaining(kDefaultGateSeconds, SecondsBetween(gate.WaitingSince, now)));
         }
@@ -565,11 +567,15 @@ void SceneLoadTracker::UpdateProgress(std::chrono::steady_clock::time_point now)
 {
     uint64_t settled = 0;
     std::size_t gatePending = 0;
+    std::size_t running = m_GateRunning;
     for (const CategoryStatus& row : m_Status.Categories)
     {
         settled += row.Done + row.Failed;
         gatePending += row.GatePending;
+        running += row.Running;
     }
+    if (running != 0)
+        m_LastRunning = now;
     const bool moved = !m_HasTicked || m_Status.ReadyToShow || settled != m_LastSettledCount ||
                        gatePending < m_LastGatePending;
     if (moved)
@@ -581,8 +587,21 @@ void SceneLoadTracker::UpdateProgress(std::chrono::steady_clock::time_point now)
     const bool wasStalled = m_Status.Stalled;
     m_Status.SecondsWithoutProgress = SecondsBetween(m_LastProgress, now);
     m_Status.Stalled = !m_Status.ReadyToShow && m_Status.SecondsWithoutProgress > kStallSeconds;
-    if (m_Status.Stalled && !wasStalled)
-        Logger::Log::Error("SceneLoadTracker: no progress for {:.1f} s; pending: {}", m_Status.SecondsWithoutProgress,
-                           Describe());
+    if (!m_Status.Stalled)
+        return;
+    // Work that runs is slow, not lost: a stall that starts while work runs is a warning. It becomes
+    // an error when nothing runs for kStallSeconds more.
+    if (!wasStalled && running != 0)
+    {
+        m_StallWarned = true;
+        Logger::Log::Warning("SceneLoadTracker: no progress for {:.1f} s, {} still running; pending: {}",
+                             m_Status.SecondsWithoutProgress, running, Describe());
+    }
+    else if (!wasStalled || (m_StallWarned && SecondsBetween(m_LastRunning, now) > kStallSeconds))
+    {
+        m_StallWarned = false;
+        Logger::Log::Error("SceneLoadTracker: no progress for {:.1f} s, nothing running; pending: {}",
+                           m_Status.SecondsWithoutProgress, Describe());
+    }
 }
 } // namespace GameEngine

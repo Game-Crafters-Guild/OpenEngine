@@ -1,0 +1,32 @@
+#version 450
+
+// Test-only device coverage for GE_CloudLayerLattice (cloud_layer_lattice.glsl): one lattice coordinate per input
+// position. w = 1 marks a write.
+#extension GL_GOOGLE_include_directive : require
+#include "Includes/storage_access.glsl"
+#include "Includes/cloud_layer_lattice.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+struct LatticeInput
+{
+    vec4 relPosScale; // xyz = position relative to the render origin, w = meters per lattice cell
+    vec4 origin;      // xyz = the render origin in world meters
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer LatticeInputs
+{
+    LatticeInput inputs[];
+};
+
+layout(std430, set = 0, binding = 1) GE_STORAGE_WRITEONLY buffer LatticeOutputs
+{
+    vec4 lattice[];
+};
+
+void main()
+{
+    LatticeInput i = inputs[gl_GlobalInvocationID.x];
+    lattice[gl_GlobalInvocationID.x] =
+        vec4(GE_CloudLayerLattice(i.relPosScale.xyz, i.origin.xyz, i.relPosScale.w), 0.0, 1.0);
+}

@@ -5,6 +5,7 @@
 #include "Components/RuntimeOnlyEntity.h"
 #include "Components/SceneEntityTag.h"
 #include "EditorContext.h"
+#include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityDecode.h"
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
 #include "Editor/Vcs/VcsStatusUi.h"
 #include "EditorChangeNotifications.h"
@@ -22,12 +23,11 @@
 #include "VersionControl/EditorVersionControlService.h"
 #include "VersionControl/SceneDiff/SceneDiffLiveOverlay.h"
 
+#include <functional>
 #include <algorithm>
 #include <cstring>
 #include <sstream>
-#include <limits>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 namespace GameEngine::Editor
@@ -46,11 +46,9 @@ constexpr uint32_t kCmdRestoreGhostEntity = 0x41B6;
 // unchanged, so it must not borrow an Added/Modified/Removed colour.
 constexpr uint32_t kDescendantOnlyDotColor = 0xFF9AA0A6u;
 
-// Reading the diff needs a provider process, so a scene whose baseline is
-// momentarily unavailable is retried a bounded number of times and then left
-// alone until something real (a save, a scene load, a status change) asks
-// again. An open-ended retry turns a missing baseline into a permanent
-// subprocess loop.
+// An empty diff is asked again a bounded number of times, for a scene file or a
+// status snapshot that is not there yet. Each ask is a memo hit until the file
+// or its status changes, so a retry starts no provider process by itself.
 constexpr uint32_t kContentRetryFrameInterval = 30u;
 constexpr uint32_t kContentRetryAttempts = 4u;
 // How often to notice that the active scene changed while no diff is loaded.
@@ -144,16 +142,6 @@ ECS::EntityHandle EffectiveParent(ECS::World& world, ECS::EntityHandle entity)
         parent && parent->Entity.IsValid() && world.IsValid(parent->Entity))
         return parent->Entity;
     return {};
-}
-
-ECS::EntityHandle DecodeTreeId(TreeId id)
-{
-    const uint32 raw = static_cast<uint32>(id);
-    const ECS::EntityIndex index =
-        static_cast<ECS::EntityIndex>(raw & ECS::kEntityIndexMask);
-    const ECS::EntityVersion version = static_cast<ECS::EntityVersion>(
-        (raw >> ECS::kEntityIndexBits) & ECS::kEntityVersionMask);
-    return {index, version};
 }
 
 ECS::EntityHandle FindEntityBySceneId(ECS::World& world, std::string_view sceneId)
@@ -376,7 +364,7 @@ void HierarchyVcsController::DecorateRow(ECS::EntityHandle entity, UIElement& ro
         if (child && child->HasClass("tree-row-lock"))
         {
             const bool locallyLocked =
-                m_Panel.m_LockedEntityIds.count(entity.id) != 0;
+                m_Panel.m_LockedEntities.count(entity) != 0;
             child->SetTooltip(LockTooltip(locallyLocked));
             break;
         }
@@ -416,7 +404,7 @@ void HierarchyVcsController::DecorateRow(ECS::EntityHandle entity, UIElement& ro
         (diffIt != m_SceneDiffByStableKey.end() &&
          diffIt->second.State != SceneDiffState::Unchanged &&
          diffIt->second.State != SceneDiffState::Removed);
-    const auto descendantIt = m_DescendantDiffCounts.find(entity.id);
+    const auto descendantIt = m_DescendantDiffCounts.find(entity);
     const bool hasDescendantDiff =
         descendantIt != m_DescendantDiffCounts.end() &&
         descendantIt->second[0] + descendantIt->second[1] + descendantIt->second[2] > 0;
@@ -493,10 +481,9 @@ void HierarchyVcsController::DecorateRow(ECS::EntityHandle entity, UIElement& ro
 
 void HierarchyVcsController::ShowLockContextMenu(TreeId id, float x, float y)
 {
-    if (!m_Panel.m_Window || !m_Panel.m_World || id == 0 ||
-        id == std::numeric_limits<TreeId>::max())
+    if (!m_Panel.m_Window || !m_Panel.m_World || id == 0 || id == kHierarchyRootTreeId)
         return;
-    const ECS::EntityHandle handle = DecodeTreeId(id);
+    const ECS::EntityHandle handle = DecodeHierarchyTreeId(id);
     if (!handle.IsValid() || !m_Panel.m_World->IsValid(handle))
         return;
 
@@ -506,7 +493,7 @@ void HierarchyVcsController::ShowLockContextMenu(TreeId id, float x, float y)
         return;
     m_LockContextMenu->Clear();
 
-    const bool locallyLocked = m_Panel.m_LockedEntityIds.count(handle.id) != 0;
+    const bool locallyLocked = m_Panel.m_LockedEntities.count(handle) != 0;
     // The cached diff describes the scene file, which lags the world by every
     // unsaved edit. Revert claims to restore the entity, not the last save, so
     // it works from the live-overlaid diff.
@@ -570,10 +557,10 @@ void HierarchyVcsController::ShowLockContextMenu(TreeId id, float x, float y)
         }
         if (command == kCmdLockEntity)
         {
-            if (m_Panel.m_LockedEntityIds.count(handle.id))
-                m_Panel.m_LockedEntityIds.erase(handle.id);
+            if (m_Panel.m_LockedEntities.count(handle))
+                m_Panel.m_LockedEntities.erase(handle);
             else
-                m_Panel.m_LockedEntityIds.insert(handle.id);
+                m_Panel.m_LockedEntities.insert(handle);
         }
         else if (m_SceneLockPath)
         {
@@ -640,6 +627,9 @@ SceneObjectDiff HierarchyVcsController::MakeLiveAddedDiff(
 void HierarchyVcsController::RevertEntityToBaseline(
     ECS::EntityHandle entity, const SceneObjectDiff& object)
 {
+    if (m_Panel.m_Undo)
+        m_Panel.m_Undo->CommitPendingEdit();
+
     if (!m_Panel.m_World || !entity.IsValid() ||
         !m_Panel.m_World->IsValid(entity))
         return;
@@ -769,19 +759,18 @@ void HierarchyVcsController::RevertEntityToBaseline(
         m_Panel.m_Undo->CommitAlreadyApplied(
             std::make_unique<WorldSnapshotCommand>(
                 "Revert Entity to VCS Baseline", &world,
-                m_Panel.m_ChangeNotifications, before, after));
-    if (m_Panel.m_ChangeNotifications)
-    {
-        EditorChangeNotifications::WorldStructureChangedEvent event{};
-        event.world = &world;
-        event.kind = EditorChangeNotifications::ChangeKind::Commit;
-        m_Panel.m_ChangeNotifications->NotifyWorldStructureChanged(event);
-    }
+                m_Panel.m_ChangeNotifications, before, after),
+            Editor::WorldStructureNotifier(m_Panel.m_ChangeNotifications, &world));
+    else
+        NotifyWorldStructure(m_Panel.m_ChangeNotifications, &world);
     RefreshLiveState();
 }
 
 void HierarchyVcsController::RestoreGhostEntity(TreeId id)
 {
+    if (m_Panel.m_Undo)
+        m_Panel.m_Undo->CommitPendingEdit();
+
     if (!m_Panel.m_World || !IsGhostTreeId(id))
         return;
     const uint32_t index = GhostTreeIdIndex(id);
@@ -909,14 +898,10 @@ void HierarchyVcsController::RestoreGhostEntity(TreeId id)
         m_Panel.m_Undo->CommitAlreadyApplied(
             std::make_unique<WorldSnapshotCommand>(
                 "Restore Entity from VCS Baseline", &world,
-                m_Panel.m_ChangeNotifications, before, after));
-    if (m_Panel.m_ChangeNotifications)
-    {
-        EditorChangeNotifications::WorldStructureChangedEvent event{};
-        event.world = &world;
-        event.kind = EditorChangeNotifications::ChangeKind::Commit;
-        m_Panel.m_ChangeNotifications->NotifyWorldStructureChanged(event);
-    }
+                m_Panel.m_ChangeNotifications, before, after),
+            Editor::WorldStructureNotifier(m_Panel.m_ChangeNotifications, &world));
+    else
+        NotifyWorldStructure(m_Panel.m_ChangeNotifications, &world);
     // The structure notification above makes the panel rebuild its provider;
     // this controller still owns retiring the ghost, which only ReloadDiffCache
     // re-evaluates against the now-live entity. The panel's own Refresh stops
@@ -996,7 +981,7 @@ void HierarchyVcsController::RebuildGhostRows()
                 const ECS::EntityHandle live =
                     FindEntityBySceneId(*m_Panel.m_World, object->OriginalParent);
                 if (live.IsValid())
-                    row.ParentId = HierarchyPanel::EntityTreeId(live);
+                    row.ParentId = EncodeHierarchyTreeId(live);
             }
         }
         rows.push_back(std::move(row));
@@ -1109,11 +1094,11 @@ void HierarchyVcsController::RebuildDescendantDiffCounts()
             continue;
 
         ECS::EntityHandle parent = EffectiveParent(*m_Panel.m_World, entity);
-        std::unordered_set<uint32_t> visited;
+        FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash> visited;
         while (parent.IsValid() && m_Panel.m_World->IsValid(parent) &&
-               visited.insert(parent.id).second)
+               visited.insert(parent).second)
         {
-            ++m_DescendantDiffCounts[parent.id][DiffCountIndex(state)];
+            ++m_DescendantDiffCounts[parent][DiffCountIndex(state)];
             parent = EffectiveParent(*m_Panel.m_World, parent);
         }
     }

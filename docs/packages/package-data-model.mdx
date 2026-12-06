@@ -11,13 +11,13 @@ Three storage worlds exist: **the package itself**, **the consuming project**, a
 
 ```text title="An embedded or local package on disk"
 <project>/Packages/my-pack/            ← or any file: path; THE PACKAGE (author-owned, committed by its creator)
-  package.json                          manifest: name, version, deps, modules, defines, assets root
+  package.json                          manifest: name, version, dependencies, assets root, publicInclude, prebuilt modules
   Assets/                               the package's asset tree — MOUNTED as its own source (alias = pkg name)
     Textures/water.png                  GUID = hash(alias + "textures/water.png") — derived, deterministic
   AssetDatabase.assetdb                 the package's OWN metadata store (types, KV) — writes land HERE, never in the project DB
   .Cache/AssetDatabase/                 the package's derived cache (SQLite: fingerprints, dep edges) — safe to delete
-  .Cache/NativeScripts/                 native module builds for file:/embedded packages (build + active DLLs)
-  Runtime/ Editor/ Native/              module source roots per package.json "modules"
+  .Cache/NativeScripts/<configuration>/ native module builds for file:/embedded packages, one folder for each build configuration (build + active DLLs)
+  Runtime/ Editor/ Native/              module source roots, found from the files (an Editor folder holds the editor half)
 ```
 
 ### A git package: immutable, read-only, unwatched
@@ -61,6 +61,8 @@ Three storage worlds exist: **the package itself**, **the consuming project**, a
 ```
 
 A Mac game is a `.app` bundle whose `Contents/Resources` is this `<game>/` folder. Its code lives in `Contents/Frameworks`, where the bundle's signature covers it: each package's native module is in `Contents/Frameworks/Packages/<alias>/`, and the record in `Packages/<alias>/NativeScripts/` points there. The export stages no package Editor module.
+
+A packaged game does not write its log into this folder. Each run writes `game-<process id>.log` into a `<GameName>/Logs` folder in the user's data folder. [Player writable files](../scripting/paths-and-settings.mdx#player-writable-files) gives that folder for each platform.
 
 ## Adding an asset to a package outside the editor
 
@@ -108,6 +110,42 @@ Code loads assets by path, and the export cannot see that. If the package's code
 
 A game ships the listed files, and what they reference, only when one of its scenes uses that component. A game without trees bakes none of the Tree Generator's textures. If a listed path matches no asset in the package, the export warns. If a game asks for an asset it does not have, the log shows `asset <id> is not in this build`, followed by the fix.
 
+### C++ headers that other modules include
+
+The public headers of a package are the headers that the C++ code of other modules can include. These modules include the public headers of a package:
+
+- The project's own module. It includes the public headers of every enabled package that has runtime C++ sources. You do not declare this.
+- The C++ modules of a package that names the package in `dependencies`, directly or through another dependency.
+
+The public include folders hold the public headers. A module includes a public header by its path from a public include folder. By default, a C++ module has one public include folder: the folder named `Include` directly under the module's root, when that folder exists. A package that has this folder writes nothing in `package.json`.
+
+To use other folders, list them in `publicInclude`. Each entry is a folder relative to the package root:
+
+```json title="publicInclude in package.json"
+"publicInclude": ["Native/Include", "Editor/Include"]
+```
+
+| Value | Public headers |
+|---|---|
+| Key not present | The headers in the `Include` folder directly under each C++ module root. |
+| A list of folders | The headers in the listed folders. |
+| The module root, for example `["Native"]` | Every header of the module. |
+| An empty list, `[]` | None. |
+
+A listed folder that has a folder named `Editor` in its path is a folder of the editor module. Only editor modules of other packages include it. The editor module of a package also includes every header of the runtime module of the same package.
+
+The module root is the deepest folder that holds all the C++ files of the module. A listed folder must be the module root or a folder inside it. The editor does not use a listed folder outside the module root, and the Log panel shows an error that names the folder. Put it in the same folder as the sources, for example `Native/Include/<PackageName>/`, with the sources in `Native/Source/`. An `Include` folder at the package root, next to `Native/` and `Editor/`, makes the package root the root of the runtime module. The editor module root is then inside the runtime module root, and the editor refuses both modules.
+
+Put the public headers in a folder named for the package, for example `Native/Include/Ocean/Wave.h`. A module then includes `Ocean/Wave.h`, and that path does not collide with a header of another package.
+
+When a module includes a header of a package that is not in a public include folder, the build fails. The Log panel shows the compiler error and then one line that tells you what to do:
+
+```text title="An include of a header that is not public"
+'Ocean/Detail/Spline.h' is in package 'ocean' but not in a public include folder. Public folders of 'ocean': Native/Include. Move the header there, or add its folder to "publicInclude" in <path>/package.json.
+```
+
+[Using the headers of another module](../scripting/native-cpp-scripting.mdx#using-the-headers-of-another-module) tells how the build and the reload treat these headers.
+
 ## GUID identity: the two modes, and when each applies
 
 | Mode | How the GUID is determined | Used by | Survives |
@@ -124,7 +162,7 @@ Cross-package references are plain GUID references and work in both modes becaus
 | Asset files + identity metadata | ✔ (its `Assets/` and its `.assetdb`) | — | ✔ pristine copy (git) | identity travels with the package |
 | Derived asset data (fingerprints, dep edges, import cache) | ✔ `.Cache` (mutable packages) | ✔ `.Cache` (project assets; git and engine packages under `.Cache/AssetDatabase/Packages/<alias>`) | — | always regenerable, never committed, safe to delete |
 | Compiled C# assemblies | — | ✔ `ScriptAssemblies/Packages/` | — | compilation is per-project context (defines, engine build); auto-pruned on package removal |
-| Native module builds | ✔ `.Cache/NativeScripts` (mutable) | — | ✔ `.native/<entry>` (git) | per-package caching without touching pristine payloads |
+| Native module builds | ✔ `.Cache/NativeScripts/<configuration>` (mutable) | — | ✔ `.native/<entry>` (git) | per-package caching without touching pristine payloads |
 | Dependency pins | `package.json` declares ranges | ✔ manifest + lock (committed) | — | the project owns what it depends on |
 | Prebuilt C# assemblies | ✔ the declared `prebuilt` dir | ✔ copied to `ScriptAssemblies/Packages/` | ✔ (inside the entry) | used only when the module has no sources; ship-without-compile |
 | Prebuilt native binaries | ✔ `Binaries/<platform-fingerprint>/` | — | ✔ (inside the entry) | ship-without-toolchain; fingerprint-gated |

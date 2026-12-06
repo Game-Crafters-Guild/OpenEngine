@@ -21,12 +21,12 @@ ComponentHandler::ComponentHandler(ComponentTypeId typeId, std::string typeName,
 
 ComponentHandler::~ComponentHandler() = default;
 
-void ComponentHandler::CopyComponent(Archetype* from, uint16_t fromChunk, uint16_t fromIndex,
-                                      Archetype* to, uint16_t toChunk, uint16_t toIndex)
+void ComponentHandler::CopyComponent(Archetype* from, EntityLocation fromLocation, Archetype* to,
+                                     EntityLocation toLocation)
 {
-    const void* source = from->GetComponentRawAt(fromChunk, fromIndex, m_TypeId);
+    const void* source = from->GetComponentRawAt(fromLocation, m_TypeId);
     if (source)
-        to->SetComponentRawAt(toChunk, toIndex, m_TypeId, source, m_ComponentSize);
+        to->SetComponentRawAt(toLocation, m_TypeId, source, m_ComponentSize);
 }
 
 void ComponentHandler::AddComponentFromData(World* world, EntityHandle entity,
@@ -42,10 +42,9 @@ void ComponentHandler::RemoveComponent(World* world, EntityHandle entity)
     world->RemoveComponentImpl(entity, m_TypeId);
 }
 
-std::vector<uint8_t> ComponentHandler::SerializeComponent(Archetype* archetype, uint16_t chunkIndex,
-                                                         uint16_t indexInChunk)
+std::vector<uint8_t> ComponentHandler::SerializeComponent(Archetype* archetype, EntityLocation location)
 {
-    const void* component = archetype->GetComponentRawAt(chunkIndex, indexInChunk, m_TypeId);
+    const void* component = archetype->GetComponentRawAt(location, m_TypeId);
     if (!component)
         return {};
     std::vector<uint8_t> data(m_ComponentSize);
@@ -53,10 +52,9 @@ std::vector<uint8_t> ComponentHandler::SerializeComponent(Archetype* archetype, 
     return data;
 }
 
-std::string ComponentHandler::GetComponentAsJson(Archetype* archetype, uint16_t chunkIndex,
-                                                 uint16_t indexInChunk)
+std::string ComponentHandler::GetComponentAsJson(Archetype* archetype, EntityLocation location)
 {
-    const void* component = archetype->GetComponentRawAt(chunkIndex, indexInChunk, m_TypeId);
+    const void* component = archetype->GetComponentRawAt(location, m_TypeId);
     if (!component)
         return "{}";
     if (m_ReflectedFields)

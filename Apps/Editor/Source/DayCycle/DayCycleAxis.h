@@ -5,10 +5,22 @@
 #include <cstdint>
 #include <string>
 
-namespace GameEngine::Components
+namespace GameEngine
+{
+namespace Components
 {
 struct SkyEnvironment;
 }
+namespace ECS
+{
+class World;
+}
+namespace Engine::Renderer
+{
+class RenderServices;
+class SkyEnvironmentSystem;
+} // namespace Engine::Renderer
+} // namespace GameEngine
 
 namespace GameEngine::Editor
 {
@@ -55,5 +67,25 @@ float HourAtElevation(const Rendering::SolarFrame& path, float degrees, bool dus
 std::string DayCycleDegreesTickText(float degrees);
 /// "-5.7°", the elevation to a tenth of a degree, as the playhead prints it.
 std::string DayCycleDegreesText(float degrees);
+
+/// Where the open scene's sun stands now, as the Day Cycle surfaces draw their playhead: the hour
+/// the sky renders (the preview hour while one is set), the sun's elevation above the apparent
+/// horizon and its half of the day from the sun state the sky published, and the sky's path.
+struct DayCycleSunNow
+{
+    bool HasSky = false;
+    float Hours = 12.0f;
+    float ElevationDegrees = 90.0f;
+    bool DuskHalf = false;
+    /// The sky's hour places its sun: false while the sun is set by hand or follows a light
+    /// (SkySunIlluminance::FollowedSunLight), when the hour is only a stored number.
+    bool HourPlacesSun = true;
+    Rendering::SolarFrame Path{};
+};
+
+/// The sun now in `world`. `render` and `sky` may be null (a host with no renderer): the elevation
+/// and the half then come from the sky's path at its hour.
+DayCycleSunNow ReadDayCycleSunNow(ECS::World& world, const Engine::Renderer::RenderServices* render,
+                                  const Engine::Renderer::SkyEnvironmentSystem* sky);
 
 } // namespace GameEngine::Editor

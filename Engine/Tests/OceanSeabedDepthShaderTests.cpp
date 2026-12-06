@@ -156,6 +156,13 @@ TEST(OceanSeabedDepthShaderLayout, ReflectedTypesAndOffsetsMatchUploadedParamete
         {"uPlanarReflectionStrength", offsetof(OceanParamsGPU, PlanarReflectionStrength)},
         {"uSurfacePad0", offsetof(OceanParamsGPU, _SurfacePad0)},
         {"uSurfacePad1", offsetof(OceanParamsGPU, _SurfacePad1)},
+        {"uDetailRipplePhase", offsetof(OceanParamsGPU, DetailRipplePhase)},
+        {"uMaterialEdgePhase", offsetof(OceanParamsGPU, MaterialEdgePhase)},
+        {"uCausticsOffset", offsetof(OceanParamsGPU, CausticsOffset)},
+        {"uCausticsDistortionOffset", offsetof(OceanParamsGPU, CausticsDistortionOffset)},
+        {"uDetailNormalOffset", offsetof(OceanParamsGPU, DetailNormalOffset)},
+        {"uFoamTextureOffset", offsetof(OceanParamsGPU, FoamTextureOffset)},
+        {"uFoamCellOffset", offsetof(OceanParamsGPU, FoamCellOffset)},
     };
     for (const auto& [name, offset] : namedOffsets)
     {

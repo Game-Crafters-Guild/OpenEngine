@@ -164,7 +164,7 @@ void* Arena::AllocateArrayBytes(std::size_t count, std::size_t elementBytes, std
 
 void Arena::ReserveDestructorRecord()
 {
-    const UseScope use(*this);
+    GE_SERIAL_USE_SCOPE(m_SerialUse);
     if (m_Destructors.size() == m_Destructors.capacity())
         m_Destructors.reserve(std::max<std::size_t>(64, m_Destructors.capacity() * 2));
 }
@@ -173,7 +173,7 @@ void Arena::RecordDestructor(void* object, void (*destroy)(void*))
 {
     bool recorded = false;
     {
-        const UseScope use(*this);
+        GE_SERIAL_USE_SCOPE(m_SerialUse);
         // The slot reserved before construction may have been taken by a New<U> inside the
         // constructor, so this push can still grow the vector.
         try
@@ -224,7 +224,7 @@ void Arena::RunDestructorsAbove(std::uint32_t count)
     {
         DestructorRecord record;
         {
-            const UseScope use(*this);
+            GE_SERIAL_USE_SCOPE(m_SerialUse);
             if (m_Destructors.size() <= count)
                 return;
             record = m_Destructors.back();
@@ -259,7 +259,7 @@ void Arena::RewindPublishing(Marker marker, bool publishStats)
            "Rewind to a marker taken before a later Rewind or Reset; take the marker again");
     RunDestructorsAbove(marker.DestructorCount);
 
-    const UseScope use(*this);
+    GE_SERIAL_USE_SCOPE(m_SerialUse);
     if (!m_Blocks.empty())
     {
         assert(marker.Block <= m_Current && "Rewind to a marker taken before a later Rewind or Reset");
@@ -296,7 +296,7 @@ void Arena::ResetPublishing(bool publishStats)
 {
     RunDestructorsAbove(0);
 
-    const UseScope use(*this);
+    GE_SERIAL_USE_SCOPE(m_SerialUse);
     if (!m_Blocks.empty())
     {
         Block& current = m_Blocks[m_Current];
@@ -337,7 +337,7 @@ std::size_t Arena::PeakBytesSinceReset() const
 
 void Arena::ReleaseBlocks(std::size_t firstBlockBytes)
 {
-    const UseScope use(*this);
+    GE_SERIAL_USE_SCOPE(m_SerialUse);
     assert(BytesUsed() == 0 && m_Destructors.empty() && "ReleaseBlocks on an arena in use; Reset it first");
     for (const Block& block : m_Blocks)
         ReleaseBlockMemory(block.Data, block.Capacity);

@@ -1,5 +1,5 @@
 #include "Inspectors/ShaderInspector.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include "InspectorRegistry.h"
 
@@ -30,7 +30,6 @@
 #include "UI/StyleProperties.h"
 
 #include <algorithm>
-#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -315,7 +314,7 @@ static bool InferStageFromExtension(const std::string& extLower, std::string& ou
 
 static bool IsIdentifierChar(char c)
 {
-    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+    return IsAsciiAlphanumeric(c) || c == '_';
 }
 
 // The position of the name in the declaration of the function main, or npos.
@@ -372,28 +371,11 @@ static bool SlangStageToStageKey(const std::string& stage, std::string& outStage
 static std::vector<std::string> SplitDefinesCsv(const std::string& text)
 {
     std::vector<std::string> out;
-    std::string cur;
-    auto flush = [&]()
+    for (const std::string_view field : SplitAtAnyOf(text, ",;\n"))
     {
-        std::string t = cur;
-        // trim
-        auto isws = [](unsigned char c) { return std::isspace(c) != 0; };
-        while (!t.empty() && isws((unsigned char)t.front())) t.erase(t.begin());
-        while (!t.empty() && isws((unsigned char)t.back())) t.pop_back();
-        if (!t.empty())
-            out.push_back(t);
-        cur.clear();
-    };
-    for (char c : text)
-    {
-        if (c == ',' || c == ';' || c == '\n')
-        {
-            flush();
-            continue;
-        }
-        cur.push_back(c);
+        if (const std::string_view define = TrimWhitespaceView(field); !define.empty())
+            out.emplace_back(define);
     }
-    flush();
     return out;
 }
 
@@ -654,10 +636,7 @@ static void BuildShaderSourceInspector(UIElement* root, ShaderSourceAsset* src, 
                 creq, Rendering::ShaderSourceKind::SpirV, cres, &err))
         {
             // Ensure the user sees useful diagnostics even when shaderc returns an empty message.
-            std::string shown = err;
-            auto isws = [](unsigned char c) { return std::isspace(c) != 0; };
-            while (!shown.empty() && isws((unsigned char)shown.front())) shown.erase(shown.begin());
-            while (!shown.empty() && isws((unsigned char)shown.back())) shown.pop_back();
+            std::string shown = TrimWhitespace(std::move(err));
             if (shown.empty())
             {
                 shown = "No diagnostics provided.\n"

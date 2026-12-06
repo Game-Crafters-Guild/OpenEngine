@@ -286,6 +286,13 @@ std::vector<uint8_t> LoadComputeStageBytes(const char* pkgPath,
     {
         const std::vector<uint8_t> pkgBytes =
             loader ? loader(pkgPath) : Utils::LoadShaderFile(pkgPath);
+        if (pkgBytes.empty())
+        {
+            if (outError)
+                *outError = std::string("shader package '") + pkgPath + "' was not found: the shader packages are "
+                            "not staged for this program, or the shader path resolver finds none";
+            return {};
+        }
         ShaderPackage pkg{};
         std::string err;
         const ShaderPackageReadResult result = ParseShaderPkgFromBytes(pkgBytes, kind, pkg, &err);
@@ -310,6 +317,11 @@ std::vector<uint8_t> LoadComputeStageBytes(const char* pkgPath,
             *outError = e.what();
         return {};
     }
+}
+
+bool ShaderPackageResolves(const char* pkgPath)
+{
+    return Utils::HasShaderPathResolver() && !Utils::ResolveShaderPath(pkgPath).empty();
 }
 
 bool SaveShaderPkg(const std::filesystem::path& outPath,

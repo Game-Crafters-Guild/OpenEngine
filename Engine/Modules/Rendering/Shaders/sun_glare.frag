@@ -51,7 +51,7 @@ void main()
     vec2 ndc = GE_ViewportUVToYUpNdc(vUV);
     vec4 viewPos = ViewParams.ge_invProj * vec4(ndc, 1.0, 1.0);
     vec3 dirView = normalize(viewPos.xyz / viewPos.w);
-    vec3 dirWS = normalize(mat3(ViewParams.ge_invView) * dirView);
+    vec3 dirWS = normalize(mat3(ViewParams.ge_invViewRel) * dirView);
 
     vec3 sunDir = pc.sunDirRadius.xyz;
     float chordSq = GE_SunGlareChordSq(dirWS, sunDir);

@@ -51,11 +51,6 @@ struct FbxLoaderOptions {
     static constexpr const char* kMirrorAxesKey = kFbxMirrorAxesMetaKey;
 };
 
-// If ModelAsset::UsesAxisImportOptions for this path and the registry has no
-// assets.fbx.mirrorAxes row, write the default "1,0,0" (mirror X). Safe to
-// call on discovery and on first resolve; a present row is left alone.
-void EnsureFbxMirrorAxesMeta(const std::filesystem::path& assetPath);
-
 // Resolve the options a model parse will actually use for `assetPath`: project
 // defaults (ProjectSettings.json) layered under per-asset kv overrides. This is
 // the single source of truth for LoadFBX, LoadGLTF, LoadFromBlendData, the

@@ -40,6 +40,11 @@ struct StrippedSource
 namespace CommentStripper
 {
 StrippedSource Strip(std::string_view source);
+
+// The index of the "//" that opens the line comment of one source line, or npos when it has none.
+// A "//" inside a string, character or raw string literal or a block comment does not count. The line is read
+// alone: a block comment, a raw string or a continued literal that starts on an earlier line is not seen.
+std::size_t LineCommentStart(std::string_view line);
 }
 
 } // namespace GameEngine::ComponentScanner

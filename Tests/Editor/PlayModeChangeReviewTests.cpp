@@ -12,6 +12,8 @@
 #include "UndoRedo/UndoRedoService.h"
 #include "UndoRedo/IEditorCommand.h"
 #include "UndoRedo/DeleteEntitiesCommand.h"
+#include "UndoRedo/SelectionStepCommand.h"
+#include "UI/UIElement.h"
 
 // World::GetComponent<T> / AddComponentImmediate<T> definitions live in the
 // ECS template .inl files; Entity.h only declares them. The Engine.dll exports
@@ -223,8 +225,8 @@ TEST_F(PlayModeChangeReviewTests, AppliedSubtreeDeletionPreservesIdentityAndUndo
     const auto parked = world->CreateHandle(Name{"Undo before Play"});
     world->DestroyEntityImmediate(recycled);
     const auto root = world->CreateHandle(Name{"Root"});
-    ASSERT_EQ(root.index, recycled.index);
-    ASSERT_NE(root.version, recycled.version);
+    ASSERT_EQ(root.Index, recycled.Index);
+    ASSERT_NE(root.Version, recycled.Version);
     const auto child = world->CreateHandle(Name{"Child"}, Parent{root});
     world->DestroyEntityImmediate(gap);
     undo.Execute(std::make_unique<DeleteEntitiesCommand>("Delete before Play", world, nullptr,
@@ -403,6 +405,122 @@ TEST_F(PlayModeChangeReviewTests, StopRequestOutsidePlayIsIgnored)
     pm.Tick(0.016f);
     EXPECT_EQ(pm.GetState(), PlayModeState::Play);
     pm.ExitPlayMode();
+}
+
+// A panel whose selection is one number, as the Assets panel's is a list of paths.
+class SelectionPanel final : public GameEngine::UIElement
+{
+  public:
+    int Selected = 0;
+};
+
+void ApplyPanelSelection(SelectionPanel& panel, const int& selection)
+{
+    panel.Selected = selection;
+}
+
+void CommitPanelSelection(UndoRedoService& undo, SelectionPanel& panel, int selection)
+{
+    GameEngine::Editor::CommitSelectionStep<SelectionPanel, int>(undo, "Assets Selection", panel, &ApplyPanelSelection,
+                                                                 panel.Selected, selection, "Unused.scribe");
+    panel.Selected = selection;
+}
+
+// A selection in Play, such as a click on a file in the Assets panel, changes nothing that Stop could keep, so Stop
+// returns to Edit with no change to review. The panel keeps the selection, and no selection step is left to undo.
+TEST_F(PlayModeChangeReviewTests, ASelectionInPlayLeavesNoChangeToReviewAtStop)
+{
+    UndoRedoService undo;
+    PlayModeManager pm;
+    pm.SetUndoRedo(&undo);
+    auto* world = EngineCore::GetInstance().EnsurePrimaryWorld();
+    ASSERT_NE(world, nullptr);
+    world->Clear();
+    (void)world->CreateEntity();
+    world->ProcessCommands();
+    pm.SetWorld(world);
+    SelectionPanel panel;
+
+    pm.EnterPlayMode();
+    ASSERT_EQ(pm.GetState(), PlayModeState::Play);
+    CommitPanelSelection(undo, panel, 1);
+    pm.ExitPlayMode();
+
+    EXPECT_EQ(pm.GetState(), PlayModeState::Edit);
+    EXPECT_FALSE(pm.HasPendingChanges());
+    EXPECT_EQ(panel.Selected, 1);
+    EXPECT_FALSE(undo.CanUndo());
+    if (pm.GetState() == PlayModeState::ChangeReview)
+        pm.DiscardPendingChanges();
+}
+
+// Selections around a real edit in Play: the review lists the edit only. Discard keeps the panel's selection and
+// leaves nothing to undo.
+TEST_F(PlayModeChangeReviewTests, TheReviewListsOnlyTheRealEditBesideSelectionsAndDiscardLeavesNoSelectionStep)
+{
+    UndoRedoService undo;
+    PlayModeManager pm;
+    pm.SetUndoRedo(&undo);
+    auto* world = EngineCore::GetInstance().EnsurePrimaryWorld();
+    ASSERT_NE(world, nullptr);
+    world->Clear();
+    (void)world->CreateEntity();
+    world->ProcessCommands();
+    pm.SetWorld(world);
+    SelectionPanel panel;
+    int v = 0;
+
+    pm.EnterPlayMode();
+    ASSERT_EQ(pm.GetState(), PlayModeState::Play);
+    CommitPanelSelection(undo, panel, 1);
+    undo.Execute(std::make_unique<SetIntCommand>(&v, 123, "Set V"));
+    CommitPanelSelection(undo, panel, 2);
+    pm.ExitPlayMode();
+
+    ASSERT_EQ(pm.GetState(), PlayModeState::ChangeReview);
+    EXPECT_EQ(pm.GetPendingChangeNames(), std::vector<std::string>{"Set V"});
+    v = 0;
+    pm.DiscardPendingChanges();
+    EXPECT_EQ(pm.GetState(), PlayModeState::Edit);
+    EXPECT_EQ(v, 0);
+    EXPECT_EQ(panel.Selected, 2);
+    EXPECT_FALSE(undo.CanUndo());
+}
+
+// Applying the review replays the real edit only: one undo takes the edit back and does not move the panel's
+// selection.
+TEST_F(PlayModeChangeReviewTests, ApplyingTheReviewReplaysNoSelectionStep)
+{
+    UndoRedoService undo;
+    PlayModeManager pm;
+    pm.SetUndoRedo(&undo);
+    auto* world = EngineCore::GetInstance().EnsurePrimaryWorld();
+    ASSERT_NE(world, nullptr);
+    world->Clear();
+    (void)world->CreateEntity();
+    world->ProcessCommands();
+    pm.SetWorld(world);
+    SelectionPanel panel;
+    int v = 0;
+
+    pm.EnterPlayMode();
+    ASSERT_EQ(pm.GetState(), PlayModeState::Play);
+    CommitPanelSelection(undo, panel, 1);
+    undo.Execute(std::make_unique<SetIntCommand>(&v, 123, "Set V"));
+    CommitPanelSelection(undo, panel, 2);
+    pm.ExitPlayMode();
+
+    ASSERT_EQ(pm.GetState(), PlayModeState::ChangeReview);
+    v = 0;
+    pm.ApplyPendingChanges({});
+    EXPECT_EQ(pm.GetState(), PlayModeState::Edit);
+    EXPECT_EQ(v, 123);
+    EXPECT_EQ(panel.Selected, 2);
+    ASSERT_TRUE(undo.CanUndo());
+    undo.Undo();
+    EXPECT_EQ(v, 0);
+    EXPECT_EQ(panel.Selected, 2);
+    EXPECT_FALSE(undo.CanUndo());
 }
 
 } // namespace

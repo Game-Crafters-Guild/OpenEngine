@@ -4,8 +4,8 @@
 #include "Components/Spline/SplineComponent.h"
 #include "Components/Transform.h"
 #include "ECS/ECS.h"
-#include "Mathematics/Vector2.h"
-#include "Mathematics/Vector3.h"
+#include "Markups/MarkupRegion/MarkupRegionPort.h"
+#include "Mathematics/WorldPosition.h"
 #include "Spline/SplineTypes.h"
 #include "UndoRedo/IEditorCommand.h"
 
@@ -22,19 +22,19 @@ namespace GameEngine::Editor
 {
 class EditorChangeNotifications;
 
-// What a volume mark-up becomes: a region over closed `Knots` (world x, z) `ExtrudeHeight` tall,
-// standing where the volume's base stood, at the knots' label point.
+// What a volume mark-up becomes: a region over the closed `Outline`, `ExtrudeHeight` tall,
+// standing where the volume's base stood, at the outline's label point.
 struct ConvertedRegion
 {
-    std::vector<Mathematics::Vector2> Knots;
+    RegionOutline Outline;
     Spline::SplineType Type = Spline::SplineType::Linear;
     float32 ExtrudeHeight = 8.0f;
 };
 
-// What a volume mark-up becomes: a path through `Points` (world), standing at its first point.
+// What a volume mark-up becomes: a path through `Points` (exact world positions), standing at its first point.
 struct ConvertedPath
 {
-    std::vector<Mathematics::Vector3> Points;
+    std::vector<Mathematics::WorldPosition> Points;
     Spline::SplineType Type = Spline::SplineType::Linear;
 };
 

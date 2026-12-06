@@ -1,5 +1,7 @@
+#include <optional>
 #include <gtest/gtest.h>
 
+#include "TerrainZoneTexelTestAccess.h"
 #include "AssetCore/GUID.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainModifiers.h"
@@ -10,13 +12,24 @@
 #include "Terrain/Heightfield.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/TerrainService.h"
+#include "TerrainECS/TerrainSurface/TerrainSurfaceRuleEval.h"
 #include "TerrainECS/TerrainZoneAuthoring.h"
 #include "TerrainECS/TerrainZonePayload.h"
+#include "JobSystem/WorkStealingThreadPool.h"
+#include "DeathTestChild.h"
+#include "Logger/CallbackSink.h"
+#include "Logger/Logger.h"
+#include "TerrainRowBands.h" // TerrainECS/Source: SplatBandRows
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <future>
 #include <limits>
+#include <memory>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -119,7 +132,7 @@ TerrainZonePayload MakeRampPayload(uint32 dim, float32 scale)
     p.Allocate(ZonePayloadFormat::SculptOffsetR32F, dim, dim);
     for (uint32 zz = 0; zz < dim; ++zz)
         for (uint32 xx = 0; xx < dim; ++xx)
-            p.Offsets[static_cast<size_t>(zz) * dim + xx] =
+            TestZoneTexels::Offset(p, static_cast<size_t>(zz) * dim + xx) =
                 scale * (static_cast<float32>(xx) / static_cast<float32>(dim - 1));
     return p;
 }
@@ -284,28 +297,26 @@ TEST(TerrainZoneBake, CompoundUndoRemovesZoneAndQuiesces)
 TEST(TerrainZonePayload, CodecRoundTripsSculptAndPaint)
 {
     TerrainZonePayload sculpt = MakeRampPayload(17, 3.5f);
-    sculpt.Offsets[3] = -12.25f; // include a negative offset
+    TestZoneTexels::Offset(sculpt, 3) = -12.25f; // include a negative offset
     const std::vector<uint8> sBlob = EncodeZonePayload(sculpt);
     TerrainZonePayload sOut;
     ASSERT_TRUE(DecodeZonePayload(sBlob.data(), sBlob.size(), sOut));
-    EXPECT_EQ(sOut.Format, ZonePayloadFormat::SculptOffsetR32F);
-    EXPECT_EQ(sOut.Width, 17u);
-    EXPECT_EQ(sOut.Height, 17u);
-    ASSERT_EQ(sOut.Offsets.size(), sculpt.Offsets.size());
-    EXPECT_EQ(0, std::memcmp(sOut.Offsets.data(), sculpt.Offsets.data(),
-                             sculpt.Offsets.size() * sizeof(float32)));
+    EXPECT_EQ(sOut.Format(), ZonePayloadFormat::SculptOffsetR32F);
+    EXPECT_EQ(sOut.Width(), 17u);
+    EXPECT_EQ(sOut.Height(), 17u);
+    EXPECT_EQ(TestZoneTexels::Rows<float32>(sOut), TestZoneTexels::Rows<float32>(sculpt));
 
     TerrainZonePayload paint;
     paint.Allocate(ZonePayloadFormat::PaintMaskR8, 9, 5);
-    for (size_t i = 0; i < paint.Mask.size(); ++i)
-        paint.Mask[i] = static_cast<uint8>(i * 7u);
+    for (size_t i = 0; i < paint.TexelCount(); ++i)
+        TestZoneTexels::Mask(paint, i) = static_cast<uint8>(i * 7u);
     const std::vector<uint8> pBlob = EncodeZonePayload(paint);
     TerrainZonePayload pOut;
     ASSERT_TRUE(DecodeZonePayload(pBlob.data(), pBlob.size(), pOut));
-    EXPECT_EQ(pOut.Format, ZonePayloadFormat::PaintMaskR8);
-    EXPECT_EQ(pOut.Width, 9u);
-    EXPECT_EQ(pOut.Height, 5u);
-    EXPECT_EQ(pOut.Mask, paint.Mask);
+    EXPECT_EQ(pOut.Format(), ZonePayloadFormat::PaintMaskR8);
+    EXPECT_EQ(pOut.Width(), 9u);
+    EXPECT_EQ(pOut.Height(), 5u);
+    EXPECT_EQ(TestZoneTexels::Rows<uint8>(pOut), TestZoneTexels::Rows<uint8>(paint));
 }
 
 // A colour payload carries four floats per texel (straight colour and weight) through the
@@ -314,18 +325,17 @@ TEST(TerrainZonePayload, CodecRoundTripsColor)
 {
     TerrainZonePayload color;
     color.Allocate(ZonePayloadFormat::ColorRGBA32F, 7, 3);
-    ASSERT_EQ(color.Color.size(), 7u * 3u * kZonePayloadColorChannels);
-    for (size_t i = 0; i < color.Color.size(); ++i)
-        color.Color[i] = static_cast<float32>(i) * 0.0013f;
+    ASSERT_EQ((color.TexelCount() * kZonePayloadColorChannels), 7u * 3u * kZonePayloadColorChannels);
+    for (size_t i = 0; i < (color.TexelCount() * kZonePayloadColorChannels); ++i)
+        TestZoneTexels::Color(color, i) = static_cast<float32>(i) * 0.0013f;
     const std::vector<uint8> blob = EncodeZonePayload(color);
     TerrainZonePayload out;
     ASSERT_TRUE(DecodeZonePayload(blob.data(), blob.size(), out));
-    EXPECT_EQ(out.Format, ZonePayloadFormat::ColorRGBA32F);
-    EXPECT_EQ(out.Width, 7u);
-    EXPECT_EQ(out.Height, 3u);
-    EXPECT_EQ(out.Color, color.Color);
-    EXPECT_TRUE(out.Mask.empty());
-    EXPECT_TRUE(out.Offsets.empty());
+    EXPECT_EQ(out.Format(), ZonePayloadFormat::ColorRGBA32F);
+    EXPECT_EQ(out.Width(), 7u);
+    EXPECT_EQ(out.Height(), 3u);
+    EXPECT_EQ(TestZoneTexels::Rows<float32>(out), TestZoneTexels::Rows<float32>(color));
+    EXPECT_EQ(out.Format(), ZonePayloadFormat::ColorRGBA32F);
 }
 
 TEST(TerrainZonePayload, DecodeRejectsGarbage)
@@ -351,11 +361,11 @@ TEST(TerrainZonePayload, DecodeRejectsNonFiniteColor)
         {
             TerrainZonePayload color;
             color.Allocate(ZonePayloadFormat::ColorRGBA32F, 2, 2);
-            color.Color[kZonePayloadColorChannels + channel] = bad;
+            TestZoneTexels::Color(color, kZonePayloadColorChannels + channel) = bad;
             const std::vector<uint8> blob = EncodeZonePayload(color);
             TerrainZonePayload out;
             EXPECT_FALSE(DecodeZonePayload(blob.data(), blob.size(), out)) << "channel " << channel;
-            EXPECT_TRUE(out.Color.empty());
+            EXPECT_FALSE(out.TexelView().IsLoaded());
         }
     }
 }
@@ -409,16 +419,16 @@ TEST(TerrainZoneBake, SamplesPayloadInZoneLocalUV_Rotated90)
     ECS::World world;
     EnableZoneLifecycle(world);
     CreateFlatTerrainEntity(world, handle, Components::TerrainBaseSource::Flat);
-    // Yaw = +90 deg: the payload's local +X (increasing U) maps to world +Z.
+    // Yaw = +90 deg turns +Z toward +X, so the zone's local +X (increasing U) is world -Z.
     CreateSculptZone(world, payload, kExtent, kExtent,
                      MakeYRotScaleXf(0.0f, 0.0f, 1.57079632679f, 1.0f, 1.0f));
 
     TerrainModifierSystem system;
     system.Update(world, 1.0f / 60.0f);
 
-    // Local +X now runs along world +Z: world (0,+16) -> u=0.75 -> 0.75.
-    EXPECT_NEAR(SampleAtWorld(data->Heightfield, 0.0f, 16.0f), 0.75f, 1e-3f);
-    EXPECT_NEAR(SampleAtWorld(data->Heightfield, 0.0f, -16.0f), 0.25f, 1e-3f);
+    // Local +X runs along world -Z: world (0,-16) -> u=0.75 -> 0.75.
+    EXPECT_NEAR(SampleAtWorld(data->Heightfield, 0.0f, -16.0f), 0.75f, 1e-3f);
+    EXPECT_NEAR(SampleAtWorld(data->Heightfield, 0.0f, 16.0f), 0.25f, 1e-3f);
     // World +X now runs along local ±Z (constant U=0.5) -> center offset 0.5.
     EXPECT_NEAR(SampleAtWorld(data->Heightfield, 16.0f, 0.0f), 0.5f, 1e-3f);
 }
@@ -480,12 +490,12 @@ TEST(TerrainZoneBake, PayloadStrokeDirtiesSubRectNotWholeZone)
     const uint64 cursor = dataA->HeightfieldVersion;
 
     // Stroke: bump a small interior texel block near the payload center.
-    TerrainZonePayload* p = svc.GetZonePayload(payload);
-    ASSERT_NE(p, nullptr);
+    std::optional<ZoneTexelWriter> writer = svc.EditZoneTexels(payload);
+    ASSERT_TRUE(writer.has_value());
     const int32 dabMin = 58, dabMax = 63; // texels (of 121) — a tiny footprint
     for (int32 tz = dabMin; tz < dabMax; ++tz)
         for (int32 tx = dabMin; tx < dabMax; ++tx)
-            p->Offsets[static_cast<size_t>(tz) * p->Width + tx] += 20.0f;
+            writer->Offset(static_cast<uint32>(tx), static_cast<uint32>(tz)) += 20.0f;
     svc.NotifyZonePayloadEdited(payload, dabMin, dabMin, dabMax, dabMax);
 
     systemA.Update(worldA, 1.0f / 60.0f); // region re-bake of the dab
@@ -565,7 +575,7 @@ TEST(TerrainZoneBake, PaintZoneWritesLayerWeight)
     // Full-strength mask over the whole payload.
     TerrainZonePayload mask;
     mask.Allocate(ZonePayloadFormat::PaintMaskR8, 33, 33);
-    std::fill(mask.Mask.begin(), mask.Mask.end(), static_cast<uint8>(255));
+    TestZoneTexels::Fill<uint8>(mask, static_cast<uint8>(255));
     const GUID payload = GUID::Generate();
     svc.SeedZonePayloadForTests(payload, std::move(mask));
 
@@ -604,6 +614,54 @@ TEST(TerrainZoneBake, PaintZoneWritesLayerWeight)
     EXPECT_GT(data->Splatmap[base + 2], data->Splatmap[obase + 2]);
 }
 
+// A paint zone turned +90 degrees about +Y: +Z turns toward +X, so the mask's painted half
+// (local -X) lies at world +Z and its empty half at world -Z.
+TEST(TerrainZoneBake, TurnedPaintZoneTurnsWithItsEntity)
+{
+    ScopedTerrainService scoped;
+    auto& svc = TerrainService::Get();
+    const TerrainHandle handle = CreateFlatTerrain(svc);
+    auto* data = svc.GetTerrainData(handle);
+
+    constexpr uint32 kMaskDim = 33;
+    TerrainZonePayload mask;
+    mask.Allocate(ZonePayloadFormat::PaintMaskR8, kMaskDim, kMaskDim);
+    for (uint32 z = 0; z < kMaskDim; ++z)
+        for (uint32 x = 0; x < kMaskDim / 2; ++x)
+            TestZoneTexels::Mask(mask, static_cast<size_t>(z) * kMaskDim + x) = 255;
+    const GUID payload = GUID::Generate();
+    svc.SeedZonePayloadForTests(payload, std::move(mask));
+
+    ECS::World world;
+    EnableZoneLifecycle(world);
+    CreateFlatTerrainEntity(world, handle, Components::TerrainBaseSource::Flat);
+
+    auto e = world.CreateEntity();
+    Components::TerrainPaintZone z{};
+    z.ExtentX = 24.0f;
+    z.ExtentZ = 24.0f;
+    z.Falloff = 0.0f;
+    z.Priority = 1000.0f;
+    z.LayerIndex = 2; // dirt
+    z.Strength = 1.0f;
+    z.PayloadRef.Set(payload);
+    world.AddComponentImmediate<Components::TerrainPaintZone>(e, z);
+    world.AddComponentImmediate<Components::WorldTransform>(
+        e, MakeYRotScaleXf(0.0f, 0.0f, 1.57079632679f, 1.0f, 1.0f));
+
+    TerrainModifierSystem system;
+    system.Update(world, 1.0f / 60.0f);
+
+    const uint32 cx = static_cast<uint32>(SampleForWorldX(0.0f));
+    const auto dirtAtZ = [data, cx](float32 worldZ)
+    {
+        const uint32 sz = static_cast<uint32>(SampleForWorldX(worldZ));
+        return data->Splatmap[(static_cast<size_t>(sz) * data->SplatmapWidth + cx) * 4 + 2];
+    };
+    EXPECT_GT(dirtAtZ(12.0f), 100) << "the painted half is not at world +Z: the zone turns against its entity";
+    EXPECT_LT(dirtAtZ(-12.0f), 100) << "the empty half is painted at world -Z: the zone turns against its entity";
+}
+
 // A paint zone reads an R8 mask and nothing else: pointed at a colour payload (four floats per
 // texel), it paints nothing, so the splat equals the splat of the same terrain with no zone.
 TEST(TerrainZoneBake, ColorPayloadNeverReachesAPaintZone)
@@ -615,7 +673,7 @@ TEST(TerrainZoneBake, ColorPayloadNeverReachesAPaintZone)
 
     TerrainZonePayload color;
     color.Allocate(ZonePayloadFormat::ColorRGBA32F, 33, 33);
-    std::fill(color.Color.begin(), color.Color.end(), 1.0f);
+    TestZoneTexels::Fill<float32>(color, 1.0f);
     const GUID payload = GUID::Generate();
     svc.SeedZonePayloadForTests(payload, std::move(color));
 
@@ -642,6 +700,67 @@ TEST(TerrainZoneBake, ColorPayloadNeverReachesAPaintZone)
     system.Update(world, 1.0f / 60.0f);
 
     EXPECT_EQ(data->Splatmap, withoutZone);
+}
+
+namespace
+{
+void TickZoneScene(ECS::World& world, TerrainModifierSystem& system, int32 ticks)
+{
+    for (int32 i = 0; i < ticks; ++i)
+    {
+        system.Update(world, 1.0f / 60.0f);
+        world.SwapLifecycleEvents();
+    }
+}
+
+// Bakes a ramp sculpt zone on flat terrain and returns the heights. The payload source stands in for
+// the asset registry: with registersLate, the payload registers only after the zone's first gathers.
+std::vector<float32> BakeRampZoneHeights(bool registersLate)
+{
+    ScopedTerrainService scoped;
+    auto& svc = TerrainService::Get();
+    const TerrainHandle handle = CreateFlatTerrain(svc);
+    const auto* data = svc.GetTerrainData(handle);
+
+    const GUID payload = GUID::Generate();
+    bool registered = !registersLate;
+    svc.SetZonePayloadSourceForTests([&registered, payload](const GUID& guid, TerrainZonePayload& out) {
+        if (!registered || guid != payload)
+            return false;
+        out = MakeRampPayload(33, 32.0f);
+        return true;
+    });
+
+    ECS::World world;
+    EnableZoneLifecycle(world);
+    CreateFlatTerrainEntity(world, handle, Components::TerrainBaseSource::Flat);
+    CreateSculptZone(world, payload, 16.0f, 16.0f, MakeYRotScaleXf(0.0f, 0.0f, 0.0f, 1.0f, 1.0f));
+
+    TerrainModifierSystem system;
+    TickZoneScene(world, system, 4);
+    if (registersLate)
+    {
+        EXPECT_EQ(SampleAtWorld(data->Heightfield, 0.0f, 0.0f), 0.0f) << "the zone baked before its payload registered";
+        registered = true;
+        svc.EnqueueAssetInvalidation(payload);
+        TickZoneScene(world, system, 4);
+    }
+    const float32* samples = data->Heightfield.GetRawSamples();
+    return std::vector<float32>(samples, samples + data->Heightfield.GetSampleCount());
+}
+} // namespace
+
+// A .tzone made or repaired while its scene is open: the zone's gather finds no payload, then the
+// payload registers. Its asset event must reach the bake, as if the payload was there from the start.
+TEST(TerrainZoneBake, PayloadRegisteredAfterItsZoneReachesTheBake)
+{
+    const std::vector<float32> fromStart = BakeRampZoneHeights(false);
+    const std::vector<float32> late = BakeRampZoneHeights(true);
+    ASSERT_EQ(late.size(), fromStart.size());
+    EXPECT_TRUE(std::any_of(fromStart.begin(), fromStart.end(), [](float32 h) { return h != 0.0f; }))
+        << "the ramp zone baked nothing, so the comparison below proves nothing";
+    EXPECT_EQ(std::memcmp(late.data(), fromStart.data(), late.size() * sizeof(float32)), 0)
+        << "a payload registered after its zone's gather never reached the bake";
 }
 
 // ---------------------------------------------------------------------------
@@ -692,18 +811,18 @@ TEST(TerrainZoneAuthoring, RegrowPreservesExistingTexels)
     old.Allocate(ZonePayloadFormat::SculptOffsetR32F, oldDim, oldDim);
     // Distinctive center value.
     const uint32 cc = oldDim / 2;
-    old.Offsets[static_cast<size_t>(cc) * oldDim + cc] = 7.0f;
+    TestZoneTexels::Offset(old, static_cast<size_t>(cc) * oldDim + cc) = 7.0f;
 
     // Grow the footprint symmetrically; density is constant, so the old center
     // texel must survive at the new center.
     ZoneFootprint newFp{0.0f, 0.0f, 16.0f, 16.0f};
     const uint32 newDim = PayloadDimForExtent(16.0f, s); // 33
     TerrainZonePayload grown = RegrowPayload(old, oldFp, newFp, newDim, newDim);
-    ASSERT_EQ(grown.Width, newDim);
+    ASSERT_EQ(grown.Width(), newDim);
     const uint32 nc = newDim / 2;
-    EXPECT_FLOAT_EQ(grown.Offsets[static_cast<size_t>(nc) * newDim + nc], 7.0f);
+    EXPECT_FLOAT_EQ(TestZoneTexels::Offset(grown, static_cast<size_t>(nc) * newDim + nc), 7.0f);
     // A corner far from the old data stays zero.
-    EXPECT_FLOAT_EQ(grown.Offsets[0], 0.0f);
+    EXPECT_FLOAT_EQ(TestZoneTexels::Offset(grown, 0), 0.0f);
 }
 
 // A regrown colour payload keeps every channel of the old block and is identity (weight 0,
@@ -716,25 +835,26 @@ TEST(TerrainZoneAuthoring, RegrowColorIsIdentityOutsideTheOldBlock)
     const uint32 oldDim = PayloadDimForExtent(8.0f, s); // 17
     TerrainZonePayload old;
     old.Allocate(ZonePayloadFormat::ColorRGBA32F, oldDim, oldDim);
-    for (size_t i = 0; i < old.Color.size(); i += kZonePayloadColorChannels)
+    for (size_t i = 0; i < (old.TexelCount() * kZonePayloadColorChannels); i += kZonePayloadColorChannels)
     {
-        old.Color[i + 0] = 0.25f;
-        old.Color[i + 1] = 0.5f;
-        old.Color[i + 2] = 0.75f;
-        old.Color[i + 3] = 0.6f;
+        TestZoneTexels::Color(old, i + 0) = 0.25f;
+        TestZoneTexels::Color(old, i + 1) = 0.5f;
+        TestZoneTexels::Color(old, i + 2) = 0.75f;
+        TestZoneTexels::Color(old, i + 3) = 0.6f;
     }
 
     const ZoneFootprint newFp{0.0f, 0.0f, 16.0f, 16.0f};
     const uint32 newDim = PayloadDimForExtent(16.0f, s); // 33
     const TerrainZonePayload grown = RegrowPayload(old, oldFp, newFp, newDim, newDim);
-    ASSERT_EQ(grown.Format, ZonePayloadFormat::ColorRGBA32F);
-    ASSERT_EQ(grown.Color.size(), static_cast<size_t>(newDim) * newDim * kZonePayloadColorChannels);
+    ASSERT_EQ(grown.Format(), ZonePayloadFormat::ColorRGBA32F);
+    ASSERT_EQ((grown.TexelCount() * kZonePayloadColorChannels), static_cast<size_t>(newDim) * newDim * kZonePayloadColorChannels);
     const uint32 lo = (newDim - oldDim) / 2;
     const uint32 hi = lo + oldDim - 1;
     for (uint32 z = 0; z < newDim; ++z)
         for (uint32 x = 0; x < newDim; ++x)
         {
-            const float32* t = &grown.Color[(static_cast<size_t>(z) * newDim + x) * kZonePayloadColorChannels];
+            const float32* t =
+                reinterpret_cast<const float32*>(TestZoneTexels::TexelBytes(grown, static_cast<size_t>(z) * newDim + x));
             const bool inside = x >= lo && x <= hi && z >= lo && z <= hi;
             if (inside)
             {
@@ -757,18 +877,18 @@ namespace
 void LowerZoneDab(TerrainZonePayload& payload, const ZoneFootprint& fp, float32 hitX, float32 hitZ,
                   float32 radius, float32 strength)
 {
-    for (uint32 tz = 0; tz < payload.Height; ++tz)
-        for (uint32 tx = 0; tx < payload.Width; ++tx)
+    for (uint32 tz = 0; tz < payload.Height(); ++tz)
+        for (uint32 tx = 0; tx < payload.Width(); ++tx)
         {
             const float32 worldX = fp.CenterX - fp.ExtentX
-                + static_cast<float32>(tx) * 2.0f * fp.ExtentX / static_cast<float32>(payload.Width - 1);
+                + static_cast<float32>(tx) * 2.0f * fp.ExtentX / static_cast<float32>(payload.Width() - 1);
             const float32 worldZ = fp.CenterZ - fp.ExtentZ
-                + static_cast<float32>(tz) * 2.0f * fp.ExtentZ / static_cast<float32>(payload.Height - 1);
+                + static_cast<float32>(tz) * 2.0f * fp.ExtentZ / static_cast<float32>(payload.Height() - 1);
             const float32 distance = std::hypot(worldX - hitX, worldZ - hitZ);
             if (distance > radius)
                 continue;
             const float32 t = 1.0f - distance / radius;
-            payload.Offsets[static_cast<size_t>(tz) * payload.Width + tx] -= strength * Math::SmoothStep(0.0f, 1.0f, t);
+            TestZoneTexels::Offset(payload, static_cast<size_t>(tz) * payload.Width() + tx) -= strength * Math::SmoothStep(0.0f, 1.0f, t);
         }
 }
 
@@ -777,11 +897,11 @@ float32 LargestRowStep(const TerrainZonePayload& payload, const ZoneFootprint& f
 {
     float32 tx = 0.0f;
     float32 tz = 0.0f;
-    WorldToPayloadTexel(fp, payload.Width, payload.Height, fp.CenterX, worldZ, tx, tz);
-    const size_t row = static_cast<size_t>(std::lround(tz)) * payload.Width;
+    WorldToPayloadTexel(fp, payload.Width(), payload.Height(), fp.CenterX, worldZ, tx, tz);
+    const size_t row = static_cast<size_t>(std::lround(tz)) * payload.Width();
     float32 largest = 0.0f;
-    for (uint32 x = 1; x < payload.Width; ++x)
-        largest = std::max(largest, std::abs(payload.Offsets[row + x] - payload.Offsets[row + x - 1]));
+    for (uint32 x = 1; x < payload.Width(); ++x)
+        largest = std::max(largest, std::abs(TestZoneTexels::Offset(payload, row + x) - TestZoneTexels::Offset(payload, row + x - 1)));
     return largest;
 }
 } // namespace
@@ -874,7 +994,7 @@ TEST(TerrainZoneAuthoring, RegrowAcrossSpacingsLeavesNoHole)
     constexpr uint32 kHeight = 9;
     TerrainZonePayload old;
     old.Allocate(ZonePayloadFormat::SculptOffsetR32F, kOldWidth, kHeight);
-    std::fill(old.Offsets.begin(), old.Offsets.end(), -1.0f);
+    TestZoneTexels::Fill<float32>(old, -1.0f);
 
     const TerrainZonePayload grown = RegrowPayload(old, oldFp, newFp, kNewWidth, kHeight);
     const float32 oldMaxX = oldFp.CenterX + oldFp.ExtentX;
@@ -884,7 +1004,7 @@ TEST(TerrainZoneAuthoring, RegrowAcrossSpacingsLeavesNoHole)
             + static_cast<float32>(x) * 2.0f * newFp.ExtentX / static_cast<float32>(kNewWidth - 1);
         if (worldX > oldMaxX)
             continue;
-        EXPECT_EQ(grown.Offsets[static_cast<size_t>(kHeight / 2) * kNewWidth + x], -1.0f) << "texel " << x;
+        EXPECT_EQ(TestZoneTexels::Offset(grown, static_cast<size_t>(kHeight / 2) * kNewWidth + x), -1.0f) << "texel " << x;
     }
 }
 
@@ -902,23 +1022,24 @@ TEST(TerrainZoneStore, EditEpochAndDirtyAccumulate)
     EXPECT_GT(svc.GetZonePayloadEditEpoch(), epoch0);
 
     const uint64 epoch1 = svc.GetZonePayloadEditEpoch();
+    const uint64 ensured = svc.GetZonePayload(g)->DataVersion;
     svc.NotifyZonePayloadEdited(g, 2, 2, 5, 5);
     svc.NotifyZonePayloadEdited(g, 8, 8, 11, 11);
     EXPECT_GT(svc.GetZonePayloadEditEpoch(), epoch1);
 
-    TerrainZonePayload* p = svc.GetZonePayload(g);
+    const TerrainZonePayload* p = svc.GetZonePayload(g);
     ASSERT_NE(p, nullptr);
-    EXPECT_TRUE(p->DirtyAny);
-    EXPECT_EQ(p->DirtyMinX, 2);
-    EXPECT_EQ(p->DirtyMaxX, 11); // union of the two dabs
-    EXPECT_GE(p->DataVersion, 3u);
+    EXPECT_EQ(p->DataVersion, svc.GetZonePayloadEditEpoch());
+    const TerrainService::ZonePayloadRepair repair = svc.ZonePayloadRepairSince(g, ensured);
+    EXPECT_FALSE(repair.Whole);
+    EXPECT_EQ(repair.Texels.MinX, 2);
+    EXPECT_EQ(repair.Texels.MaxX, 11); // union of the two dabs
 
-    svc.ClearZonePayloadDirty(g);
-    EXPECT_FALSE(svc.GetZonePayload(g)->DirtyAny);
+    EXPECT_TRUE(svc.ZonePayloadRepairSince(g, p->DataVersion).Texels.IsEmpty()) << "a reader of the last dab repairs nothing";
 }
 
-// SetZonePayload (undo/redo restore path): monotonic version, no dirty rect,
-// epoch bump so the next bake re-applies the whole footprint.
+// SetZonePayload (undo/redo restore path): a newer version that logs the whole payload,
+// so a reader before it repairs the whole footprint.
 TEST(TerrainZoneStore, SetZonePayloadRestoresWholePayloadMonotonically)
 {
     ScopedTerrainService scoped;
@@ -932,12 +1053,12 @@ TEST(TerrainZoneStore, SetZonePayloadRestoresWholePayloadMonotonically)
     const uint64 epoch = svc.GetZonePayloadEditEpoch();
     svc.SetZonePayload(g, restore);
 
-    TerrainZonePayload* p = svc.GetZonePayload(g);
+    const TerrainZonePayload* p = svc.GetZonePayload(g);
     ASSERT_NE(p, nullptr);
     EXPECT_GT(p->DataVersion, vBefore);   // monotonic: the bake diff sees a change
-    EXPECT_FALSE(p->DirtyAny);            // no sub-rect: whole footprint re-bakes
+    EXPECT_TRUE(svc.ZonePayloadRepairSince(g, vBefore).Texels.Contains({0, 0, 8, 8}));
     EXPECT_GT(svc.GetZonePayloadEditEpoch(), epoch);
-    EXPECT_FLOAT_EQ(p->Offsets[7], 5.0f); // ramp u=1 -> 5
+    EXPECT_FLOAT_EQ(TestZoneTexels::Offset(*p, 7), 5.0f); // ramp u=1 -> 5
 }
 
 TEST(TerrainZoneStore, PlaySnapshotRestoresPayload)
@@ -949,12 +1070,240 @@ TEST(TerrainZoneStore, PlaySnapshotRestoresPayload)
 
     svc.SnapshotZonePayloadsForPlay();
     // Mutate during "Play".
-    svc.GetZonePayload(g)->Offsets[0] = 999.0f;
+    svc.EditZoneTexels(g)->Offset(0, 0) = 999.0f;
     svc.NotifyZonePayloadEdited(g, 0, 0, 1, 1);
-    EXPECT_FLOAT_EQ(svc.GetZonePayload(g)->Offsets[0], 999.0f);
+    EXPECT_FLOAT_EQ(TestZoneTexels::Offset(*svc.GetZonePayload(g), 0), 999.0f);
 
     const uint64 epochBefore = svc.GetZonePayloadEditEpoch();
     svc.RestoreZonePayloadsFromPlaySnapshot();
-    EXPECT_FLOAT_EQ(svc.GetZonePayload(g)->Offsets[0], 0.0f); // ramp u=0 -> 0
+    EXPECT_FLOAT_EQ(TestZoneTexels::Offset(*svc.GetZonePayload(g), 0), 0.0f); // ramp u=0 -> 0
     EXPECT_GT(svc.GetZonePayloadEditEpoch(), epochBefore);    // bake re-reads
+}
+
+#if GE_DEBUG_INSTRUMENTATION
+// The one-caller check (TerrainService::CallerScope). Each death test makes its service inside the
+// statement that dies, so the home thread is the thread that runs the statement. The threadsafe style runs
+// the statement in a new process on every platform, not in a fork of a process with threads.
+#if GTEST_HAS_DEATH_TEST
+namespace
+{
+// A death-test child has an uninitialized logger, so the check's message reaches no sink.
+// Route it to stderr, which the death test matches.
+void RouteLogsToStderrAndSuppressDialogs()
+{
+    TestUtils::SuppressCrtDialogsInDeathTestChild();
+    Logger::Log::Initialize({Logger::LogLevel::Warning, false});
+    auto sink = std::make_unique<Logger::CallbackSink>();
+    sink->RegisterCallback([](const Logger::LogMessage& message) {
+        std::fputs(message.Message.c_str(), stderr);
+        std::fputc('\n', stderr);
+    });
+    Logger::Log::AddSink(std::move(sink));
+}
+
+// The rule and the fix that close the message of a checked call's abort.
+const std::string kHomeThreadRule = "the zone store. Outside a system update, call the terrain service on the thread "
+                                    "that created it, or hold a TerrainService::CallerScope around the calls";
+} // namespace
+
+TEST(TerrainOneCallerDeathTest, OverlappingCallersAreBothNamed)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            RouteLogsToStderrAndSuppressDialogs();
+            TerrainService service;
+            const TerrainService::CallerScope modifiers(&service, "TerrainModifiers");
+            const TerrainService::CallerScope extraction(&service, "TerrainExtraction");
+        },
+        "caller scope TerrainExtraction opened while TerrainModifiers holds the heightmap cache and the zone store. "
+        "One caller scope is open at a time; order the two systems with a dependency");
+}
+
+TEST(TerrainOneCallerDeathTest, WorkerCallInsideAScopeFails)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            RouteLogsToStderrAndSuppressDialogs();
+            TerrainService service;
+            const TerrainService::CallerScope modifiers(&service, "TerrainModifiers");
+            std::thread worker([&service] { service.GetZonePayload(GUID::Generate()); });
+            worker.join();
+        },
+        "GetZonePayload .no scope, not the home thread. while TerrainModifiers holds the heightmap cache and " +
+            kHomeThreadRule);
+}
+
+// A scope is open on another thread and the home thread calls with no scope: the abort names both.
+TEST(TerrainOneCallerDeathTest, AHomeThreadCallWhileAnotherThreadHoldsAScopeFails)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            RouteLogsToStderrAndSuppressDialogs();
+            TerrainService service;
+            std::promise<void> opened;
+            std::promise<void> release;
+            std::thread worker([&] {
+                const TerrainService::CallerScope modifiers(&service, "TerrainModifiers");
+                opened.set_value();
+                release.get_future().wait();
+            });
+            opened.get_future().wait();
+            (void)service.GetZonePayload(GUID::Generate());
+            release.set_value();
+            worker.join();
+        },
+        "GetZonePayload .no scope, home thread. while TerrainModifiers holds the heightmap cache and " +
+            kHomeThreadRule);
+}
+
+// With no scope open, a call from a thread that is not the home thread fails.
+TEST(TerrainOneCallerDeathTest, AnUnscopedCallOffTheHomeThreadFails)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            RouteLogsToStderrAndSuppressDialogs();
+            TerrainService service;
+            std::thread other([&service] { (void)service.GetZonePayload(GUID::Generate()); });
+            other.join();
+        },
+        "GetZonePayload .no scope, not the home thread. while the home thread holds the heightmap cache and " +
+            kHomeThreadRule);
+}
+
+// A reader is checked too: another caller can change the map it reads.
+TEST(TerrainOneCallerDeathTest, WorkerReadInsideAScopeFails)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            RouteLogsToStderrAndSuppressDialogs();
+            TerrainService service;
+            const TerrainService::CallerScope modifiers(&service, "TerrainModifiers");
+            std::thread worker([&service] { (void)service.GetHeightmapContentVersion(GUID::Generate()); });
+            worker.join();
+        },
+        "GetHeightmapContentVersion .no scope, not the home thread. while TerrainModifiers holds the heightmap cache "
+        "and " +
+            kHomeThreadRule);
+}
+
+// A texel writer is a store call: it can replace the payload's table. A worker with no scope fails.
+TEST(TerrainOneCallerDeathTest, ATexelWriterOffTheScopeThreadFails)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            RouteLogsToStderrAndSuppressDialogs();
+            TerrainService service;
+            const TerrainService::CallerScope modifiers(&service, "TerrainModifiers");
+            std::thread worker([&service] { (void)service.EditZoneTexels(GUID::Generate()); });
+            worker.join();
+        },
+        "EditZoneTexels .no scope, not the home thread. while TerrainModifiers holds the heightmap cache and " +
+            kHomeThreadRule);
+}
+#endif
+
+// Callers in turn pass: the home thread, a scope on the home thread, a scope on another thread,
+// then the home thread again after that scope closed.
+TEST(TerrainOneCaller, CallersInTurnPass)
+{
+    TerrainService service;
+    const GUID payload = GUID::Generate();
+    EXPECT_EQ(service.GetZonePayload(payload), nullptr);
+    {
+        const TerrainService::CallerScope extraction(&service, "TerrainExtraction");
+        EXPECT_EQ(service.GetZonePayload(payload), nullptr);
+    }
+    std::thread worker([&service, payload] {
+        const TerrainService::CallerScope modifiers(&service, "TerrainModifiers");
+        service.EnsureZonePayload(payload, ZonePayloadFormat::PaintMaskR8, 2, 2);
+    });
+    worker.join();
+    EXPECT_NE(service.GetZonePayload(payload), nullptr);
+}
+#endif
+
+// A full bake under a sculpt zone and a paint zone on a world with a job pool, as the scheduler runs it:
+// the update runs on a pool worker and its row bands run on the pool. Where the one-caller check is on,
+// a band that calls the heightmap cache or the zone store aborts.
+TEST(TerrainOneCaller, APooledFullBakeOfBothZoneKindsRunsItsBandsOnWorkers)
+{
+    ScopedTerrainService scoped;
+    auto& svc = TerrainService::Get();
+    constexpr uint32 kDim = 513; // 263,169 samples: above the parallel bake threshold
+    constexpr float32 kDimSpacing = kWorldSize / static_cast<float32>(kDim - 1);
+    Terrain::TerrainConfig cfg = MakeTestConfig();
+    cfg.HeightmapWidth = kDim;
+    cfg.HeightmapHeight = kDim;
+    const TerrainHandle handle = svc.CreateTerrain(cfg);
+    auto* data = svc.GetTerrainData(handle);
+    FillHeightfieldBaseRegion(data->Heightfield, Components::TerrainBaseSource::Flat, nullptr, 0, 0,
+                              static_cast<int32>(kDim) - 1, static_cast<int32>(kDim) - 1);
+    data->MarkFullDirty();
+    svc.RebuildQuadtree(handle);
+    data->ResetSplatmapAndCommitRange();
+
+    const GUID sculpt = GUID::Generate();
+    svc.SeedZonePayloadForTests(sculpt, MakeRampPayload(33, 64.0f)); // offset(u) = 64*u world units
+    TerrainZonePayload mask;
+    mask.Allocate(ZonePayloadFormat::PaintMaskR8, 33, 33);
+    TestZoneTexels::Fill(mask, static_cast<uint8>(255));
+    const GUID paint = GUID::Generate();
+    svc.SeedZonePayloadForTests(paint, std::move(mask));
+
+    // Declared before the pool: the job can still be inside set_value() after the wait returns.
+    std::promise<void> started;
+    JobSystem::WorkStealingThreadPool pool(4);
+    ECS::World world;
+    world.SetJobSystem(&pool);
+    EnableZoneLifecycle(world);
+    CreateFlatTerrainEntity(world, handle, Components::TerrainBaseSource::Flat);
+    CreateSculptZone(world, sculpt, 32.0f, 32.0f, MakeYRotScaleXf(-60.0f, 0.0f, 0.0f, 1.0f, 1.0f));
+    const auto paintZone = world.CreateEntity();
+    Components::TerrainPaintZone zone{};
+    zone.ExtentX = 24.0f;
+    zone.ExtentZ = 24.0f;
+    zone.Falloff = 0.0f;
+    zone.Priority = 1000.0f;
+    zone.LayerIndex = 2; // dirt
+    zone.Strength = 1.0f;
+    zone.PayloadRef.Set(paint);
+    world.AddComponentImmediate<Components::TerrainPaintZone>(paintZone, zone);
+    world.AddComponentImmediate<Components::WorldTransform>(paintZone,
+                                                            MakeYRotScaleXf(60.0f, 0.0f, 0.0f, 1.0f, 1.0f));
+
+    TerrainModifierSystem system;
+    JobSystem::JobCounter counter;
+    auto workerStarted = started.get_future();
+    pool.Run(
+        [&]() {
+            started.set_value();
+            system.Update(world, 1.0f / 60.0f); // the first bake of an open: full
+        },
+        counter);
+    workerStarted.wait();
+    pool.Wait(counter);
+
+    // The splat pass bakes last. Its rows go in SplatBandRows bands, and a short last band joins the band
+    // before it. The count follows that rule, and the pool must split the pass into more than one band.
+    const auto splatBandRows = static_cast<uint32>(SplatBandRows(SurfaceRuleBorderRadius(kDimSpacing)));
+    ASSERT_EQ(data->SplatmapHeight, kDim);
+    EXPECT_EQ(system.GetLastBakeBandCountForTests(), kDim / splatBandRows);
+    EXPECT_GT(system.GetLastBakeBandCountForTests(), 1u) << "the pool ran the splat pass as one band";
+    // The sculpt zone's center: u=0.5 -> offset 32 -> 32/64 = 0.5.
+    const uint32 sculptX = static_cast<uint32>(std::lround((-60.0f - kOrigin) / kDimSpacing));
+    const uint32 centerZ = static_cast<uint32>(std::lround(-kOrigin / kDimSpacing));
+    EXPECT_NEAR(data->Heightfield.GetSample(sculptX, centerZ), 0.5f, 1e-3f);
+    // The paint zone's center: layer 2 (dirt) gains a large share of the weight.
+    const float32 splatPerMeter = static_cast<float32>(data->SplatmapWidth - 1) / kWorldSize;
+    const size_t paintX = static_cast<size_t>(std::lround((60.0f - kOrigin) * splatPerMeter));
+    const size_t paintZ = static_cast<size_t>(std::lround(-kOrigin * splatPerMeter));
+    const size_t texel = (paintZ * data->SplatmapWidth + paintX) * 4;
+    ASSERT_LT(texel + 3, data->Splatmap.size());
+    EXPECT_GT(data->Splatmap[texel + 2], 100);
 }

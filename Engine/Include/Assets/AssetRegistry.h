@@ -7,7 +7,9 @@
 #include "AssetCore/Result.h"
 #include "AssetCore/SnapshotFingerprint.h"
 #include "AssetCore/AssetIgnoreRules.h"
+#include "FileSystem/FileIdentity.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Types/FlatMap.h"
 #include "Types/Types.h"
 #include <array>
 #include <atomic>
@@ -35,6 +37,7 @@ namespace AssetDatabase
 class IAssetStore;
 class IAssetDbCache;
 struct AssetRecord;
+struct FolderShipRuleRecord;
 struct ReconcileScanNewFile;
 struct ReconcileHeal;
 
@@ -45,6 +48,22 @@ struct ReconcileHeal;
 // resolve the include. std::function only needs IAssetDbCache forward-declared.
 using AssetDbCacheFactory = std::function<std::unique_ptr<IAssetDbCache>()>;
 } // namespace AssetDatabase
+
+/// How a directory scan ended.
+enum class AssetScanStatus : uint8
+{
+    Complete,  ///< every file of the tree was found, processed and registered
+    Failed,    ///< a stage of the scan failed; the result's Error says why
+    Cancelled, ///< the registry stopped the scan first; batches it registered before the stop stay registered
+};
+
+/// The outcome of a directory scan: the count of files it registered when Complete, else why it stopped.
+struct AssetScanResult
+{
+    AssetScanStatus Status = AssetScanStatus::Failed;
+    size_t RegisteredCount = 0;
+    std::string Error;
+};
 
 /// Well-known source alias constants.
 /// Use collision-safe names to avoid shadowing local constants in editor modules.
@@ -94,9 +113,14 @@ struct AssetSourceDesc
     // Convention: project ~100, editor ~50, mods ~25.
     int32_t Priority = 0;
 
+    // Folders under Root, relative to it, that hold the source's own interface files (icons,
+    // layouts, style sheets) and no content a user assigns to a field. The files stay registered
+    // and loadable. Wired: AssetSearchProvider does not list them in an asset picker.
+    std::vector<std::filesystem::path> InterfaceFolders;
+
     // ------------------------------------------------------------------
     // Mount lifecycle flags. Defaults preserve standard project-mount
-    // behaviour; MakePackageMount sets the read-only/immutable shape used by
+    // behavior; MakePackageMount sets the read-only/immutable shape used by
     // the packaged Player. Each flag's "Wired:" note below says where it takes
     // effect at runtime.
     // ------------------------------------------------------------------
@@ -129,7 +153,7 @@ struct AssetSourceDesc
     bool StoreIsSharedAcrossProcesses = false;
 
     // Whether the render path may INFER this source's texture import settings —
-    // the colour space a data-slot bind writes into the source's store when none
+    // the color space a data-slot bind records for this session when none
     // is set, and the cook usage every bind widens to serve its slot
     // (WidenTextureCookUsage). False for every published package: its settings
     // are authored and committed with it, so drawing one of its meshes must never
@@ -251,7 +275,7 @@ AssetIndexRecord ToAssetIndexRecord(const AssetMetadata& metadata);
 // SetupSourceStore loads <root>/.assetmanifest as the source's JSONL store;
 // the lifecycle flags (RequiresScan/IsImmutable/AcceptsMetadataWrites/
 // IsReadOnly/TracksTombstones/RegisterFileWatcher) handle the
-// read-only-immutable behaviour.
+// read-only-immutable behavior.
 inline AssetSourceDesc MakePackageMount(std::string alias,
                                         std::filesystem::path root,
                                         int32_t priority = 25)
@@ -286,10 +310,11 @@ inline AssetSourceDesc MakePackageMount(std::string alias,
  *  - An asset's GUID is DERIVED deterministically from its source alias + canonical
  *    relative path (GUID::Derive) for derived-identity mounts (editor, packages,
  *    mods); for the project mount the same derived id is the default while the
- *    AssetDatabase (AssetDatabase.assetdb) acts as a git-friendly CACHE of
- *    type/KV metadata, NOT the source of truth for identity. No asset has a
- *    ".meta" sidecar file beside it carrying its GUID or settings. The
- *    ".meta" extension is filtered in exactly one authoritative place —
+ *    AssetDatabase (AssetDatabase.assetdb) is a committed, git-friendly file of
+ *    type/KV metadata and folder ship rules. It is NOT the source of truth for
+ *    identity, but its settings exist nowhere else, so it is not delete-safe.
+ *    No asset has a ".meta" sidecar file beside it carrying its GUID or
+ *    settings. The ".meta" extension is filtered in exactly one authoritative place —
  *    AssetIgnoreRules (AssetCore/AssetIgnoreRules.cpp), which every scan /
  *    registration enumeration path consults — so .meta files are never registered.
  *  - Per-asset key/value metadata (e.g. the texture color-space and swizzle
@@ -298,9 +323,8 @@ inline AssetSourceDesc MakePackageMount(std::string alias,
  *    SetMetaValue. "Meta" in those names refers to DB metadata, not a file.
  *
  * The REAL sidecars that DO exist are a separate, unrelated concept: the
- * humanoid-rig JSON written next to a model (ModelAsset SidecarPathForModel) and
- * per-action animation clips (ModelAssetLoadBlend, <stem>__<action>.anim.json).
- * Those are authored/derived content products, not identity sidecars.
+ * humanoid-rig JSON written next to a model (ModelAsset SidecarPathForModel).
+ * It is an authored/derived content product, not an identity sidecar.
  */
 class AssetRegistry
 {
@@ -346,6 +370,8 @@ class AssetRegistry
 
     /**
      * @brief Shutdown registry (flushes all source stores, clears all state).
+     * Waits until each source's background save in flight ends, because one store has one writer at a time.
+     * Do not call it from inside a save of a source store.
      */
     void Shutdown();
 
@@ -450,6 +476,38 @@ class AssetRegistry
         const std::function<void(const AssetDatabase::AssetRecord&)>& visitor) const;
 
     /**
+     * @brief The folder ship rules that the store of one source holds. Empty when the alias is
+     * unknown or the source has no store.
+     */
+    std::vector<AssetDatabase::FolderShipRuleRecord> ListSourceFolderShipRules(std::string_view sourceAlias) const;
+
+    /**
+     * @brief The lines of one source's store that name a folder ship rule but hold no valid one, as written.
+     * Empty when the alias is unknown or the source has no store.
+     */
+    std::vector<std::string> ListSourceUnreadableFolderShipRules(std::string_view sourceAlias) const;
+
+    /**
+     * @brief The source that holds the absolute `path`, and `path` relative to its root in the spelling of `path`.
+     * Where roots nest, the first source by priority whose root holds `path` wins.
+     * False when no registered source holds `path`.
+     */
+    bool TryFindSourceOf(const std::filesystem::path& path, std::string& outAlias, std::string& outRelativePath) const;
+
+    /**
+     * @brief Sets the ship rule text of `folder` (relative to the root of `sourceAlias`; "" is the root) in the
+     * store of that source, and marks the store for a save. False when the alias is unknown, the source takes no
+     * metadata writes, or the store refuses the text.
+     */
+    bool SetSourceFolderShipRule(std::string_view sourceAlias, const std::string& folder, const std::string& ship);
+
+    /**
+     * @brief Removes the ship rule of `folder` from the store of `sourceAlias`, and marks the store for a save.
+     * True when the folder has no rule after the call.
+     */
+    bool ClearSourceFolderShipRule(std::string_view sourceAlias, const std::string& folder);
+
+    /**
      * @brief Deterministic GUID for a path under a derived-identity source,
      * computed WITHOUT the source being registered. Exactly the derivation a
      * mounted derived-identity source (project, dev packages) performs, so a
@@ -494,6 +552,37 @@ class AssetRegistry
      * whether TryGetCacheRoot answers: a manifest mount has a cache root too.
      */
     bool AcceptsDerivedRecords(const std::filesystem::path& absPath) const;
+
+    /**
+     * @brief FNV-1a-64 of every byte of absPath, or nullopt when it cannot be read. A project file whose size, write
+     * time and file id equal its record is not read (an edit that keeps all three is not seen). A record lasts the
+     * session, or longer with the fingerprint cache. Any thread may call it; a read blocks it but takes no registry lock.
+     */
+    std::optional<uint64_t> TryGetWholeFileHash(const std::filesystem::path& absPath) const;
+
+    /// What the registry holds in memory for a project file's whole-file hash.
+    struct WholeFileRecord
+    {
+        FileSystem::FileFacts Facts;
+        /// The hash of every byte at Facts that TryGetWholeFileHash returns; nullopt when no load asked for it.
+        std::optional<uint64_t> WholeFileHash;
+        /// The fingerprint that the scan records (SnapshotFingerprint::ReadHash); empty when none.
+        std::string Fingerprint;
+    };
+
+    /**
+     * @brief The record of the project file absPath, or nullopt. Reads no file and takes the registry's shared lock.
+     * The record is current only while the file's facts equal record.Facts.
+     */
+    std::optional<WholeFileRecord> FindWholeFileRecord(const std::filesystem::path& absPath) const;
+
+    /**
+     * @brief Records the facts, whole-file hash and fingerprint of the project file absPath under one writer lock;
+     * any other file records nothing. Reads no file. When the record had other facts and guid is not null, queues
+     * the cache row that Shutdown writes. A texture load's step records what its reads found here.
+     */
+    void RecordWholeFileHash(const GUID& guid, const std::filesystem::path& absPath, const FileSystem::FileFacts& facts,
+                             uint64_t wholeFileHash, std::string fingerprint) const;
 
     /**
      * @brief Set parser registry for asset type detection
@@ -564,10 +653,51 @@ class AssetRegistry
      * (the !hadExisting set) are appended with the fingerprints computed for
      * the cache batch — the scan tail feeds them to
      * ReconcileDerivedSourceAfterScan as rename-heal candidates.
+     *
+     * scanReadMark is the Mark() of the ScanRead that the scan which read the batch opened.
+     * The batch then skips each path that the registry removed or bound again after that read.
      */
     size_t RegisterAssetMetadataBatch(
         Vector<AssetMetadata>&& batch,
-        std::vector<AssetDatabase::ReconcileScanNewFile>* outDerivedNewFiles);
+        std::vector<AssetDatabase::ReconcileScanNewFile>* outDerivedNewFiles,
+        std::optional<uint64_t> scanReadMark = std::nullopt);
+
+    /**
+     * @brief One open scan read of the disk. It ends at End() or at its destruction, once.
+     *
+     * While a read is open, the registry records each path that it removes or binds again, so that
+     * RegisterAssetMetadataBatch does not change the binding of a path changed after the read.
+     * A move hands the read on; the moved-from object ends nothing.
+     */
+    class ScanRead
+    {
+      public:
+        ScanRead(ScanRead&& other) noexcept;
+        ~ScanRead() { End(); }
+        ScanRead(const ScanRead&) = delete;
+        ScanRead& operator=(const ScanRead&) = delete;
+        ScanRead& operator=(ScanRead&&) = delete;
+
+        /// The read mark that RegisterAssetMetadataBatch takes.
+        uint64_t Mark() const { return m_Mark; }
+        /// Ends the read. Later calls do nothing.
+        void End();
+
+      private:
+        friend class AssetRegistry;
+        ScanRead(AssetRegistry& registry, uint64_t mark) : m_Registry(&registry), m_Mark(mark) {}
+        AssetRegistry* m_Registry;
+        uint64_t m_Mark;
+    };
+
+    /// Opens a scan read before the scan reads the disk.
+    ScanRead BeginScanRead();
+
+    /**
+     * @brief Test hook: RegisterAssetMetadataBatch calls it after its first path check and before
+     * its store and cache writes, with no lock held. Empty in production. Set it while no scan runs.
+     */
+    void SetBeforeBatchStoreWritesForTest(std::function<void()> hook) { m_BeforeBatchStoreWritesForTest = std::move(hook); }
 
     /**
      * @brief Number of warm-start snapshot records loaded for a source.
@@ -647,6 +777,12 @@ class AssetRegistry
     bool TryGetAssetMetadata(const GUID& guid, AssetMetadata& outMetadata) const;
 
     /**
+     * @brief True when TryGetAssetMetadata finds a record for this GUID: directly, through a
+     * redirect, or through a redirect to it. Copies no metadata.
+     */
+    bool HasAssetMetadata(const GUID& guid) const;
+
+    /**
      * @brief Get asset metadata by path
      */
     bool TryGetAssetMetadata(const std::filesystem::path& path, AssetMetadata& outMetadata) const;
@@ -655,6 +791,12 @@ class AssetRegistry
      * @brief Get GUID for asset path
      */
     GUID GetAssetGUID(const std::filesystem::path& path) const;
+
+    /**
+     * @brief GUID registered at path as spelled, or null. Reads only the path map: unlike GetAssetGUID, it does not
+     * resolve the symbolic links of a path under no source root, so it reads no file.
+     */
+    GUID FindRegisteredGuid(const std::filesystem::path& path) const;
 
     /**
      * @brief Get an existing GUID for an on-disk asset path, or create one if absent.
@@ -691,9 +833,19 @@ class AssetRegistry
 
     /**
      * @brief Resolve a GUID through any configured redirects.
-     * If no redirect exists, returns the input GUID.
+     * If no redirect exists, returns the input GUID. A table of loaded assets keys by
+     * ResolveRecordGuid instead: after a rename, the record keeps the GUID this resolves away from.
      */
     GUID ResolveGuid(const GUID& guid) const;
+
+    /**
+     * @brief The GUID that holds the record of the asset `guid` names: the GUID that
+     * TryGetAssetMetadata(guid) returns in AssetMetadata::Guid. The asset manager keeps a loaded
+     * asset under this GUID. A rename keeps the record under the old GUID for the session and
+     * redirects the old GUID to the new path's GUID, so both GUIDs resolve to the old one. When
+     * no record exists, the result is ResolveGuid(guid).
+     */
+    GUID ResolveRecordGuid(const GUID& guid) const;
 
     /**
      * @brief Every GUID whose redirect chain leads to `resolvedGuid`, directly or through other
@@ -758,6 +910,15 @@ class AssetRegistry
     Vector<GUID> RefreshDependencies(const GUID& assetGuid);
 
     /**
+     * @brief Re-extract this asset's dependencies from its file NOW and return its edges
+     * (kind + field locator + target), path-form edges resolved as RefreshDependencies resolves them.
+     *
+     * For a consumer that must know which field holds a reference and must be right whether or
+     * not the derived cache is available. A file that no parser handles gives edges with a target only.
+     */
+    std::vector<DepEdge> RefreshDependencyEdges(const GUID& assetGuid);
+
+    /**
      * @brief Get the assets that reference this asset (reverse edge query).
      * Returns an empty list if the derived cache is unavailable.
      */
@@ -770,6 +931,7 @@ class AssetRegistry
      * Edges with `Target.IsNull() && !TargetPath.empty()` after this call are
      * unresolved — the path-target wasn't found in any mount. Phase 4 retarget
      * UX uses this signal to show "missing reference" rows.
+     * Reads the derived cache only: returns an empty list if the cache is unavailable.
      */
     std::vector<DepEdge> GetResolvedDependencyEdges(const GUID& assetGuid) const;
 
@@ -932,9 +1094,44 @@ class AssetRegistry
     void ScanDirectory(const std::filesystem::path& directory, bool recursive = true);
 
     /**
-     * @brief Scan directory for assets asynchronously
+     * @brief Scan a directory for assets on the job system. The future reports Complete with the count
+     * registered, Failed with the error text, or Cancelled when Shutdown stopped the scan.
      */
-    std::future<size_t> ScanDirectoryAsync(const std::filesystem::path& directory, bool recursive = true);
+    std::future<AssetScanResult> ScanDirectoryAsync(const std::filesystem::path& directory, bool recursive = true);
+
+    /// An asset that a reload of the project's .assetignore took out of the registry or registered.
+    struct IgnoreRulesAsset
+    {
+        GUID Guid;
+        std::filesystem::path Path;
+    };
+
+    /// The assets that a reload of the project's .assetignore took out of the registry and those it registered.
+    struct IgnoreRulesChange
+    {
+        std::vector<IgnoreRulesAsset> Removed;
+        std::vector<IgnoreRulesAsset> Added;
+    };
+
+    /// What happened to the project's .assetignore: written (created or changed) or removed.
+    enum class IgnoreFileEdit
+    {
+        Written,
+        Removed,
+    };
+
+    /**
+     * @brief Load <project asset root>/.assetignore again and apply it.
+     *
+     * Records that the new rules ignore leave the registry, its store and its cache; files
+     * that the old rules ignored and the new rules do not are registered. Returns each asset
+     * that left and each that came. A file that cannot be read keeps the current rules, with a
+     * warning. A missing file keeps them too, unless @p edit is Removed: then only the built-in
+     * rules apply. Does nothing when the rules did not change. Another root's file is read only
+     * at its mount: an open scans another root with the built-in or the project's rules.
+     * Runs on the calling thread; one reload runs at a time, and a second caller waits.
+     */
+    IgnoreRulesChange ReloadProjectIgnoreRules(IgnoreFileEdit edit);
 
     /**
      * @brief Load asset metadata asynchronously
@@ -953,6 +1150,14 @@ class AssetRegistry
     bool TryGetMetaValue(const std::filesystem::path& assetPath,
                          const std::string& key,
                          std::string& outValue) const;
+
+    /**
+     * @brief TryGetMetaValue from what the registry holds, for a thread that must not reach the disk
+     * (FileSystem::NoFileIoScope): nullopt for a path under no source root, which TryGetMetaValue resolves
+     * through its symbolic links on the disk; else whether the key was found.
+     */
+    std::optional<bool> TryGetMetaValueWithoutDisk(const std::filesystem::path& assetPath, const std::string& key,
+                                                   std::string& outValue) const;
 
     /**
      * @brief Where this asset's import settings come from and what may be done
@@ -981,10 +1186,40 @@ class AssetRegistry
      */
     bool RemoveMetaValue(const std::filesystem::path& assetPath, const std::string& key);
 
+    /// Moves on each kv write (SetMetaValue, RemoveMetaValue) and each change of the set of assets (a registration,
+    /// a mount, a rebind, a store load, a removal): the routes by which TryGetMetaValue can answer differently. A
+    /// reader of a per-asset setting reads it again only when the count moved.
+    uint64 GetMetaValueChangeCount() const { return m_MetaValueChanges.load(std::memory_order_relaxed); }
+
+    /**
+     * @brief Hold a value for `key` that the engine works out again in each session, such as a
+     * texture setting inferred from the materials that bind it. It is never saved. A write of the
+     * same key through SetMetaValue or RemoveMetaValue drops it, so a stored choice made later wins.
+     */
+    void SetSessionMetaValue(const GUID& guid, const std::string& key, const std::string& value);
+
+    /**
+     * @brief The session value of `key` (SetSessionMetaValue), else the stored value (TryGetMetaValue).
+     * Code that applies a setting reads this. Code that shows or copies what the file holds reads
+     * TryGetMetaValue.
+     */
+    bool TryGetSessionOrStoredMetaValue(const std::filesystem::path& assetPath, const std::string& key,
+                                        std::string& outValue) const;
+
+    /**
+     * @brief TryGetSessionOrStoredMetaValue for a thread that must not reach the disk (FileSystem::NoFileIoScope):
+     * nullopt when a session value exists and the registry holds no GUID at `assetPath` as spelled, else as
+     * TryGetMetaValueWithoutDisk after the session value.
+     */
+    std::optional<bool> TryGetSessionOrStoredMetaValueWithoutDisk(const std::filesystem::path& assetPath,
+                                                                  const std::string& key, std::string& outValue) const;
+
     /**
      * @brief Journal a container's subasset derive keys (kSubassetDeriveKeysKvKey
      * kv row) so a container rename can cascade redirects for the identities
-     * derived from its GUID, and clear any redirect that shadows one of THIS
+     * derived from its GUID. The row is a union: a call adds only the keys the
+     * row lacks, keeps every stored key, stores the row sorted when it adds a
+     * key, and writes nothing when it adds none. It also clears any redirect that shadows one of THIS
      * container's own derived subasset identities (the subasset analog of the
      * stale-redirect-on-registration rule) — unless the container itself still
      * carries an outgoing redirect (live-rename residue), in which case its
@@ -1006,6 +1241,8 @@ class AssetRegistry
 
     /**
      * @brief Save the authoritative asset database to disk.
+     * Waits until a flush of the project store in flight ends, because one store has one writer at a time.
+     * Do not call it from a frame path or from inside a save of the project store.
      */
     bool SaveToFile(const std::filesystem::path& path);
 
@@ -1064,7 +1301,8 @@ class AssetRegistry
 
     /**
      * @brief Classify an asset type for a path, using ParserRegistry sniffing when available.
-     * Falls back to extension-based inference when no parser matches.
+     * Falls back to the type registry's extension table when no parser matches or the parser reads
+     * several types (its type is Unknown).
      */
     AssetType ClassifyAssetType(const std::filesystem::path& path) const;
 
@@ -1085,12 +1323,8 @@ class AssetRegistry
      *        `directory` (or the project source if directory is the project root).
      *
      * Returns an empty map when no source covers the directory or the source
-     * has no snapshot loaded. Used by the async scan path to short-circuit
-     * per-file processing for files whose (mtime, size) match the snapshot
-     * — those files are already populated in the registry maps from
-     * PopulateHotCachesFromSource at Initialize time, so there's nothing for
-     * the scan to do. Lock-once cost up front beats per-file lookups under
-     * the registry mutex.
+     * has no snapshot loaded. The scan skips a file whose (mtime, size) match
+     * and whose store row existed at load, without a lock on the registry.
      */
     std::unordered_map<std::string, SnapshotFingerprint>
         CopySnapshotByPathForRoot(const std::filesystem::path& directory) const;
@@ -1101,8 +1335,9 @@ class AssetRegistry
      *        subtree recursion: when the on-disk dir's mtime matches the
      *        snapshot's recorded mtime, the subtree is skipped.
      *
-     * Returns an empty map when no source covers the directory or the
-     * source has no snapshot loaded (cold-start).
+     * Returns an empty map when no source covers the directory, the source has
+     * no snapshot loaded (cold start), or the store lacked a file that the
+     * snapshot names (the scan then walks every folder once).
      */
     std::unordered_map<std::string, int64_t>
         CopyDirectoryMtimesByPathForRoot(const std::filesystem::path& directory) const;
@@ -1158,6 +1393,8 @@ class AssetRegistry
         bool RejectOverlappingRoots = false;
         uint32_t GhostRetentionSessions = 0;
         bool CollectNeverHealableGhosts = false;
+        // AssetSourceDesc::InterfaceFolders, relative to Root.
+        std::vector<std::filesystem::path> InterfaceFolders;
 
         // Persistent store (null when no DB is configured for this source)
         UniquePtr<AssetDatabase::IAssetStore> Store;
@@ -1174,14 +1411,13 @@ class AssetRegistry
         // auto-tagger retries on every bind, so the reason is stated once.
         std::atomic<bool> MetaWriteRefusalLogged{false};
         std::atomic<bool> StoreDirty{false};
-        // True while an async flush is in flight; prevents concurrent flushes
-        // and keeps main thread non-blocking in TickPersistence.
+        // The source's one-writer claim: true while a writer of the store holds it (FlushClaim in AssetRegistry.cpp).
         std::atomic<bool> FlushInProgress{false};
         std::mutex StoreFlushMutex;
         std::chrono::steady_clock::time_point LastStoreFlush{};
 
         AssetIgnoreRules IgnoreRules;
-        std::future<size_t> StartupScanFuture;
+        std::future<AssetScanResult> StartupScanFuture;
 
         // Phase 5: warm-start snapshot loaded at mount setup. Keyed by the
         // FOLDED canonical relative path, so a record and the disk file it
@@ -1189,7 +1425,8 @@ class AssetRegistry
         // because nothing rebuilds a path from these keys — the value holds
         // everything a lookup needs. Consumed by the reconcile path (delta
         // scan) so files whose fingerprints match disk are skipped instead of
-        // re-stat'd. Empty when no snapshot existed or it failed to load.
+        // re-stat'd. Empty at mount when no snapshot loaded. TryGetWholeFileHash
+        // adds and updates entries under the registry's writer lock.
         std::unordered_map<std::string, SnapshotFingerprint> SnapshotByPath;
 
         // C.1: per-directory mtimes from the warm-start snapshot. Keyed by the
@@ -1202,13 +1439,29 @@ class AssetRegistry
         // is unchanged since the snapshot was written.
         std::unordered_map<std::string, int64_t> SnapshotDirMtimeByPath;
 
-        // F.5: cache mutation count captured immediately after the snapshot
-        // was loaded. At Shutdown, if Cache->GetMutationCount() still equals
-        // this baseline AND StoreDirty == false, the on-disk snapshot is
-        // current and the write can be skipped (saves ~400ms at 50K).
-        // 0 means "no baseline captured" (cold start) — the gate doesn't
-        // fire and the snapshot is written normally.
+        // The cache's mutation count when the snapshot loaded; 0 when no snapshot loaded.
+        // Shutdown keeps the snapshot file when the count is the same, the store is clean
+        // and SnapshotNamesFilesTheStoreLacks is false.
         uint64_t SnapshotLoadTimeMutationCount = 0;
+
+        // True when the warm-start snapshot names a file that the store does not hold.
+        // Shutdown then writes the snapshot again, also when the session changed nothing.
+        bool SnapshotNamesFilesTheStoreLacks = false;
+
+        // True when TryGetWholeFileHash recorded a hash in SnapshotByPath this session; set and read under
+        // the registry's writer lock. Shutdown then writes the snapshot again, also when the cache did not change.
+        bool SnapshotGainedWholeFileHashes = false;
+
+        // A cache row that TryGetWholeFileHash refreshed. Shutdown writes it before the snapshot, unless the cache
+        // row no longer has ReplacedFacts. Added under the registry's writer lock, only when the source has a cache.
+        struct RefreshedFingerprintRow
+        {
+            GUID Guid;
+            FileSystem::FileFacts Facts;
+            std::string Fingerprint;
+            FileSystem::FileFacts ReplacedFacts;
+        };
+        std::vector<RefreshedFingerprintRow> RefreshedFingerprintRows;
 
         // Block D diagnostic: how many files the most recent reconcile pass
         // skipped re-hashing for because the snapshot's stat matched disk.
@@ -1240,21 +1493,50 @@ class AssetRegistry
     SharedPtr<SourceEntry> ProjectSourcePinned() const;
 
   private:
+    // The type of the file at the normalized path `normPath`: the parser's type, else the extension table's. Takes no
+    // lock, so a caller that holds the registry lock can call it.
+    AssetType ClassifyNormalizedPath(ParserRegistry* parserRegistry, const std::filesystem::path& normPath) const;
+
+    // TryGetMetaValue and TryGetMetaValueWithoutDisk; nullopt only when resolvesLinks is false and the answer
+    // needs the disk.
+    std::optional<bool> FindMetaValue(const std::filesystem::path& assetPath, const std::string& key,
+                                      std::string& outValue, bool resolvesLinks) const;
+
     // Persist durable identity-ish fields to the authoritative store (not a sidecar file).
     bool SaveAssetMetadata(const AssetMetadata& metadata);
 
     // SetMetaValue with `value`, RemoveMetaValue with null.
     bool WriteMetaValue(const std::filesystem::path& assetPath, const std::string& key, const std::string* value);
+    // Sets `*ship` as the rule of `folder` in the store of `sourceAlias`, or clears it when `ship` is null.
+    bool WriteSourceFolderShipRule(std::string_view sourceAlias, const std::string& folder, const std::string* ship);
 
     // Find the source whose root contains the given absolute path.
     // Returns nullptr if no source matches. Iterates by priority (descending).
     SourceEntry* FindSourceForPath(const std::filesystem::path& absPath);
     const SourceEntry* FindSourceForPath(const std::filesystem::path& absPath) const;
 
-    // The absolute path with its symbolic links resolved, when its spelling is under no
-    // source root and the resolved path is under one. A path spelled under a source root
-    // gives nullopt with no filesystem access. Takes the registry lock: do not hold it.
+    // A path spelled under no source root whose resolved path is under one: the resolved path, or under a
+    // root spelled through a symbolic link, the path spelled under that root. A path spelled under a source
+    // root gives nullopt with no filesystem access. Takes the registry lock: do not hold it.
     std::optional<std::filesystem::path> TryResolveIntoSource(const std::filesystem::path& path) const;
+
+    // The project bound of a model load: AssetSourceScope reads it.
+    friend class AssetSourceScope;
+
+    // True when the absolute path `path` lies in an asset source, by its spelling or with its symbolic links
+    // resolved. An export ships only such files. It resolves only a path on the drive of a source (for a share,
+    // its server), so it reads no other drive or machine. Takes the registry lock: do not hold it.
+    bool IsInsideAssetSource(const std::filesystem::path& path) const;
+
+    // True when the absolute path `path` has the root of a source's root folder, as spelled or with its symbolic
+    // links resolved: on Windows its drive (for a share, its server), elsewhere the one root of every path.
+    // Reads no file system. Takes the registry lock: do not hold it.
+    bool IsOnAssetSourceDrive(const std::filesystem::path& path) const;
+
+    // The warning for the asset at `asset` that names `file` outside every asset source: it names both files and
+    // tells the user to move `file` into the project's assets. It is given once per pair for this registry. It
+    // resolves the links of `file` only on the drive of a source (for a share, its server).
+    void WarnFileOutsideProject(const std::filesystem::path& asset, const std::filesystem::path& file) const;
 
     // Find source entry by alias. Returns nullptr if not found.
     SourceEntry* FindSourceByAlias(std::string_view alias);
@@ -1318,6 +1600,18 @@ class AssetRegistry
     mutable std::unordered_map<GUID, GUID> m_SubassetContainers;
     mutable bool m_SubassetContainersBuilt = false;
     void ForgetSubassetContainers();
+
+    // SetSessionMetaValue's values: ResolveGuid(asset GUID) -> key -> value, never saved, so a
+    // redirected GUID and the path's GUID find one entry. Its own mutex, never taken while holding
+    // m_RegistryMutex.
+    mutable std::mutex m_SessionMetaMutex;
+    FlatMap<GUID, FlatMap<std::string, std::string>> m_SessionMetaValues;
+    void ForgetSessionMetaValue(const GUID& guid, const std::string& key);
+    // The session value of `key` at `assetPath`; nullopt only when resolvesLinks is false and the GUID at the path is
+    // known only through the disk.
+    std::optional<bool> FindSessionMetaValue(const std::filesystem::path& assetPath, const std::string& key,
+                                             std::string& outValue, bool resolvesLinks) const;
+    std::unique_lock<std::mutex> LockSessionMetaValues() const;
 
     // ------------------------------------------------------------------
     // Project-source inline accessors.
@@ -1540,6 +1834,9 @@ class AssetRegistry
     // the path speaks for itself again, and the alias must not resurface
     // once that registration is gone. Guarded by m_RegistryMutex.
     FastHashMap<GUID, GUID> m_GuidRemaps;
+    // !m_GuidRemaps.empty(), for a read without m_RegistryMutex. Written in the writer section of each
+    // m_GuidRemaps change; a stale `true` only costs ResolveRecordGuid its locked lookup.
+    std::atomic<bool> m_HasGuidRemaps{false};
 
     // S10 atomic path→GUID claim table: pending first-registration identity
     // reservations, arbitrated under the writer lock BEFORE any store write.
@@ -1552,18 +1849,49 @@ class AssetRegistry
     // unregistered. Guarded by m_RegistryMutex.
     FastHashMap<std::string, GUID, PathKeyHash, std::equal_to<>> m_PathClaims;
 
+    // Path key -> change number of the last change of its binding while a scan read is open (BeginScanRead).
+    // A scan commit skips a path whose number is above the scan's read mark. Guarded by m_RegistryMutex.
+    FastHashMap<std::string, uint64_t, PathKeyHash, std::equal_to<>> m_PathChangesDuringScanReads;
+    uint64_t m_PathChangeCount = 0;
+    size_t m_OpenScanReads = 0;
+    void EndScanRead();
+    // Every site that removes a path's binding, or binds a path that a scan can hold under another GUID, calls this
+    // with the writer lock held.
+    void RecordPathChangeLocked(std::string_view pathKey);
+    bool IsPathChangedAfterLocked(std::string_view pathKey, std::optional<uint64_t> scanReadMark) const;
+    // Writes again what an unregister wrote to the source's store and cache for guid at rel.
+    void RewriteUnregisterTombstone(SourceEntry& source, const GUID& guid, const std::string& rel);
+    // Writes guid to the source's store and cache again as the maps hold it: the live record with its type at its path
+    // in the source, spelled as the maps hold it (as SaveAssetMetadata writes it); else the unregister's tombstone at
+    // rel, unless another record holds path. Writes again until the maps did not change during a write.
+    void RewriteRecordFromMaps(SourceEntry& source, const GUID& guid, const std::filesystem::path& path,
+                               const std::string& rel, bool persistent, const std::filesystem::path& projectRoot);
+    std::function<void()> m_BeforeBatchStoreWritesForTest;
+
     // Overlay-aware map accessors. Caller must hold m_RegistryMutex (shared
     // for finds/iteration/count, exclusive for mutation and claims).
     const GUID* FindPathGuidLocked(std::string_view pathKey) const;
+    // The GUID bound at a path as spelled, project-relative or absolute. An absolute, ASCII, lexically normal path
+    // is keyed in a stack buffer and asks for no memory.
+    const GUID* FindGuidAtPathLocked(const std::filesystem::path& path) const;
     const AssetMetadata* FindAssetLocked(const GUID& guid) const;
+    // TryGetAssetMetadata(guid) for a caller that holds m_RegistryMutex. A shared_mutex is not
+    // recursive: a second shared lock on one thread waits behind a queued writer.
+    bool TryGetAssetMetadataLocked(const GUID& guid, AssetMetadata& outMetadata) const;
     // Primary maps only — no S10c alias chase. Occupancy questions (the
     // derive-collision guard, the heal's migration target) must see the maps
     // as they are: an alias is shadowed by a real registration, so a GUID
     // reachable only through m_GuidRemaps is free, not occupied.
     const AssetMetadata* FindAssetPrimaryLocked(const GUID& guid) const;
     AssetMetadata* FindAssetMutableLocked(const GUID& guid);
+    // ResolveSessionAlias without the lock: follows the remap aliases from @p guid to the
+    // first GUID with a primary record. The caller holds m_RegistryMutex.
+    GUID ChaseSessionAliasLocked(const GUID& guid) const;
     bool ErasePathMappingLocked(std::string_view pathKey);
     bool EraseAssetEntryLocked(const GUID& guid);
+    // Erases the in-memory record of @p guid, bound at @p normPath (NormalizePathForMap form):
+    // its source owner, its path mapping, its resident index and its entry. Caller holds the write lock.
+    void EraseAssetRecordLocked(const GUID& guid, const std::filesystem::path& normPath);
     // S12: exact registry occupancy — global shard records + published
     // overlay records (the same union GetAssetCount always reported).
     // Mutated ONLY under the writer lock at the same compile-enforced choke
@@ -1589,6 +1917,9 @@ class AssetRegistry
             m_AssetCount.fetch_add(static_cast<size_t>(delta), std::memory_order_relaxed);
         else if (delta < 0)
             m_AssetCount.fetch_sub(static_cast<size_t>(-delta), std::memory_order_relaxed);
+        // A record that arrives or leaves changes what TryGetMetaValue answers for its asset.
+        if (delta != 0)
+            m_MetaValueChanges.fetch_add(1u, std::memory_order_relaxed);
     }
 
     template <typename F>
@@ -1618,18 +1949,17 @@ class AssetRegistry
     // — when neither exists — @p candidate, recorded as the new claim.
     GUID ClaimPathGuidLocked(const std::string& pathKey, const GUID& candidate);
 
-    // Commit one record into the GLOBAL maps only (the pre-S10
-    // CommitMetadataToMapsLocked body). By value: the drain loop moves
-    // records straight from its overlay into the shard (no deep
-    // AssetMetadata copy under the lock); lvalue callers pay the same one
-    // copy they always did, at the call site.
-    //
-    // S12: returns the net occupancy delta (+1 fresh insert, 0 refresh,
-    // -1 when the destination-path evict removed another record and this
-    // one refreshed, etc.). [[nodiscard]] so every caller must fold it into
-    // m_AssetCount via ApplyAssetCountDelta — batched with any paired
-    // overlay erase so the counter never transiently dips mid-record.
-    [[nodiscard]] ptrdiff_t CommitToGlobalMapsLocked(AssetMetadata md);
+    // OccupancyDelta is the net change of the record count, which every caller
+    // folds into m_AssetCount through ApplyAssetCountDelta. Guid is the GUID the record committed
+    // under: a record with a superseded GUID commits under the GUID its remaps lead to.
+    struct GlobalMapsCommit
+    {
+        ptrdiff_t OccupancyDelta = 0;
+        GUID Guid;
+    };
+    // Commits one record into the global maps only. By value: the drain moves
+    // records from its overlay into the shard with no deep copy under the lock.
+    [[nodiscard]] GlobalMapsCommit CommitToGlobalMapsLocked(AssetMetadata md);
 
     // Drain the published overlay for @p alias into the global maps in
     // writer sections bounded by kSpliceDrainBudget. Takes its own locks;
@@ -1702,6 +2032,12 @@ class AssetRegistry
     // Folders that an ignore rule skips and RegisterAsset has warned about, one Warning
     // per folder per project. Guarded by m_MissingAssetLogMutex.
     FastHashSet<std::string> m_IgnoredFolderWarnings;
+    // Unsupported audio files warned about on registration, once per path.
+    // Guarded by m_MissingAssetLogMutex.
+    FastHashSet<std::string> m_UnsupportedAssetWarnings;
+    void WarnUnsupportedAssetOnce(const std::filesystem::path& path,
+                                  std::string_view name,
+                                  std::string_view extension);
     // FindIgnoredFolder's answer per parent folder of a project file, so a folder's marker files
     // are read once. ScanDirectory and RebindSource clear it. Guarded by m_MissingAssetLogMutex.
     FastHashMap<std::string, std::optional<AssetIgnoreRules::IgnoredFolder>> m_IgnoredFolderByParent;
@@ -1721,13 +2057,33 @@ class AssetRegistry
     // 8 ResolveRedirect store probes per lookup even with zero redirects.
     // Maintained on redirect add/remove/load; read relaxed on the lookup
     // hot path. False negatives are impossible (every mutation path
-    // refreshes it); a stale `true` only costs the old probe behaviour.
+    // refreshes it); a stale `true` only costs the old probe behavior.
     std::atomic<bool> m_ProjectHasRedirects{false};
+    // The same for the stores of the other sources, which only the record lookup's reverse step
+    // reads. Kept at mount, unmount and the scan's heals; a stale `true` only costs that step.
+    std::atomic<bool> m_OtherSourceHasRedirects{false};
+    // Recompute m_OtherSourceHasRedirects from every store but the project's. Caller holds
+    // m_RegistryMutex.
+    void RefreshOtherSourceRedirectFlagLocked();
+
+    // Moves after each kv write that a store accepted (WriteMetaValue), on each nonzero ApplyAssetCountDelta, on each
+    // erase in EraseAssetEntryLocked, on each path eviction, and at the resets in Shutdown and LoadFromFile. Relaxed: a
+    // reader that sees it move reads after it through the registry's or the store's lock, which orders that read.
+    std::atomic<uint64> m_MetaValueChanges{0};
 
     // Recompute m_ProjectHasRedirects from the project store. Caller must
     // hold m_RegistryMutex (shared or exclusive) for the ProjectStore()
     // dereference.
     void RefreshProjectRedirectFlagLocked();
+
+    // The record of the asset that `guid` names: the record at the end of guid's redirect chain, the record
+    // of guid itself, else the record of a GUID whose redirect chain leads to that end. `outChainEnd` receives the
+    // chain's last GUID (guid when the project has no redirects). Caller holds m_RegistryMutex.
+    const AssetMetadata* FindAssetMetadataLocked(const GUID& guid, GUID& outChainEnd) const;
+    // The record of the first GUID in `store` whose redirect chain leads to `target`; allocates nothing.
+    // Caller holds m_RegistryMutex.
+    const AssetMetadata* FindRedirectSourceRecordLocked(const AssetDatabase::IAssetStore* store,
+                                                        const GUID& target) const;
 
     // Registration-time stale-redirect clearing (#965): a (re)registered GUID
     // that is a redirect SOURCE is shadowed by that redirect whenever the
@@ -1758,6 +2114,14 @@ class AssetRegistry
     // Guards all registry state below (maps, init flags, and async coordinator).
     // Shared lock for reads; unique lock for mutations.
     mutable std::shared_mutex m_RegistryMutex;
+
+    // Held across a whole ReloadProjectIgnoreRules, so the rules of the file read last are the
+    // rules applied. Taken before m_RegistryMutex, never while it is held.
+    std::mutex m_IgnoreRulesReloadMutex;
+
+    // The asset and file pairs that WarnFileOutsideProject reported, so a load, a scan and a reload warn once.
+    mutable std::mutex m_OutsideFileWarnMutex;
+    mutable FastHashSet<std::string> m_OutsideFilesWarned;
 
     // Job system integration
     JobSystem::WorkStealingThreadPool* m_JobSystem = nullptr;

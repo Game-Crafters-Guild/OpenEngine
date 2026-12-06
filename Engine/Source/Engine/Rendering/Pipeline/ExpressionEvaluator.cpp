@@ -138,11 +138,11 @@ class Parser
 
     static bool IsIdentStart(char c)
     {
-        return (c == '_') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        return IsAsciiLetter(c) || c == '_';
     }
     static bool IsIdentChar(char c)
     {
-        return IsIdentStart(c) || (c >= '0' && c <= '9');
+        return IsAsciiAlphanumeric(c) || c == '_';
     }
 
     std::string ParseIdent()
@@ -165,7 +165,7 @@ class Parser
         while (m_Pos < m_S.size())
         {
             const char c = m_S[m_Pos];
-            if (c >= '0' && c <= '9')
+            if (IsAsciiDigit(c))
             {
                 sawDigit = true;
                 ++m_Pos;

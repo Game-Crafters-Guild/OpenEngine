@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <clocale>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -97,6 +98,53 @@ UniversalSearchEntry MakeCommand(const std::string& label)
     entry.Label = label;
     entry.Provider = "Test";
     return entry;
+}
+
+UniversalSearchEntry MakePanelEntry(const std::string& label)
+{
+    UniversalSearchEntry entry;
+    entry.Kind = UniversalSearchKind::Panel;
+    entry.Label = label;
+    entry.Provider = "Test";
+    return entry;
+}
+
+// A project folder that holds one code file; the folder goes with the object.
+struct CodeProject
+{
+    CodeProject(const char* label, const std::string& fileName, const std::string& text)
+        : Root(MakeTempRoot(label))
+    {
+        std::ofstream source(Root / fileName, std::ios::binary);
+        source << text;
+    }
+
+    ~CodeProject()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(Root, ec);
+    }
+
+    std::filesystem::path Root;
+};
+
+// The labels that `query` finds once the code index of `root` holds `expected`; the labels of the last
+// search when the index does not hold it before the timeout.
+std::vector<std::string> SearchCodeIndex(ProviderHarness& harness, const std::filesystem::path& root,
+                                         const std::string& query, const std::string& expected)
+{
+    harness.Provider.StartCodeIndex(root);
+    std::vector<std::string> labels;
+    const auto deadline = std::chrono::steady_clock::now() + kSearchTimeout;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        harness.Provider.RefreshRuntimeEntries();
+        labels = RunSearch(harness.Provider, query);
+        if (Contains(labels, expected))
+            break;
+        std::this_thread::sleep_for(kCodeIndexPollInterval);
+    }
+    return labels;
 }
 
 // Parks the lexical drain job the first time it copies a gated action off the
@@ -197,6 +245,78 @@ TEST(UniversalSearchProvider, CodeIndexJobPublishesProjectFiles)
 
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
+}
+
+TEST(UniversalSearchProvider, SpacesBeforeTheKindSignKeepTheKind)
+{
+    ProviderHarness harness;
+    harness.Provider.AddEntry(MakeCommand("Frobnicate Widgets"));
+    harness.Provider.AddEntry(MakePanelEntry("Frobnicate Panel"));
+
+    const std::vector<std::string> labels = RunSearch(harness.Provider, "  >frob");
+
+    EXPECT_TRUE(Contains(labels, "Frobnicate Widgets"));
+    EXPECT_FALSE(Contains(labels, "Frobnicate Panel"));
+}
+
+TEST(UniversalSearchProvider, AnIndentedCommentLineIsIndexedAsAComment)
+{
+    const CodeProject project("indented-comment", "Notes.cpp", "int a = 0;\n    // the widget cache warms here\n");
+    ProviderHarness harness;
+
+    const std::vector<std::string> labels =
+        SearchCodeIndex(harness, project.Root, "comment:widget cache warms", "the widget cache warms here");
+
+    EXPECT_TRUE(Contains(labels, "the widget cache warms here"));
+}
+
+TEST(UniversalSearchProvider, AKindPrefixInCapitalsKeepsItsKind)
+{
+    const CodeProject project("file-prefix", "WidgetFactory.cpp", "int MakeWidget() { return 1; }\n");
+    ProviderHarness harness;
+    harness.Provider.AddEntry(MakeCommand("WidgetFactory Command"));
+
+    const std::vector<std::string> labels =
+        SearchCodeIndex(harness, project.Root, "FILE:WidgetFactory", "WidgetFactory.cpp");
+
+    EXPECT_TRUE(Contains(labels, "WidgetFactory.cpp"));
+    EXPECT_FALSE(Contains(labels, "WidgetFactory Command"));
+}
+
+TEST(UniversalSearchProvider, TheCodePrefixInCapitalsKeepsTheCodeKinds)
+{
+    const CodeProject project("code-prefix", "WidgetFactory.cpp", "int MakeWidget() { return 1; }\n");
+    ProviderHarness harness;
+    harness.Provider.AddEntry(MakeCommand("WidgetFactory Command"));
+
+    const std::vector<std::string> labels =
+        SearchCodeIndex(harness, project.Root, "CODE:WidgetFactory", "WidgetFactory.cpp");
+
+    EXPECT_TRUE(Contains(labels, "WidgetFactory.cpp"));
+    EXPECT_FALSE(Contains(labels, "WidgetFactory Command"));
+}
+
+// An identifier holds ASCII letters, digits and '_' only, so a byte over 127 ends it.
+TEST(UniversalSearchProvider, AFunctionNameInTheCodeIndexEndsAtAByteOverAscii)
+{
+    ASSERT_STREQ(std::setlocale(LC_CTYPE, nullptr), "C");
+    const CodeProject project("function-name", "Cafe.cpp", "int Caf\xC3\xA9Run() { return 1; }\n");
+    ProviderHarness harness;
+
+    const std::vector<std::string> labels = SearchCodeIndex(harness, project.Root, "function:Run", "Run");
+
+    EXPECT_TRUE(Contains(labels, "Run"));
+}
+
+TEST(UniversalSearchProvider, AClassNameInTheCodeIndexEndsAtAByteOverAscii)
+{
+    ASSERT_STREQ(std::setlocale(LC_CTYPE, nullptr), "C");
+    const CodeProject project("class-name", "Cafe.h", "class Caf\xC3\xA9Widget {\n};\n");
+    ProviderHarness harness;
+
+    const std::vector<std::string> labels = SearchCodeIndex(harness, project.Root, "class:Caf", "Caf");
+
+    EXPECT_TRUE(Contains(labels, "Caf"));
 }
 
 TEST(UniversalSearchProvider, DestructionWaitsForQueuedSearches)

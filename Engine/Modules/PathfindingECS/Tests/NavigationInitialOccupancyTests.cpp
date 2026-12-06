@@ -57,7 +57,7 @@ class InitialOccupancy : public ::testing::Test
             for (uint32 x = 0; x < kWidth; ++x)
             {
                 map->SetCellBlocked(x, z, false);
-                map->SetCellHeight(x, z, 0.0f);
+                map->SetCellLocalHeight(x, z, 0.0f);
                 map->SetCellCost(x, z, 1.0f);
             }
         Testing::AdoptGridMap(*world, mapHandle);
@@ -88,8 +88,8 @@ class InitialOccupancy : public ::testing::Test
         state.NavMapGeneration = mapHandle.Generation;
         state.HasDestination = request;
         state.PathDirty = request;
-        state.DestinationX = goalX;
-        state.DestinationZ = goalZ;
+        state.Destination.X = goalX;
+        state.Destination.Z = goalZ;
         Components::Transform local{};
         Components::WorldTransform global{};
         local.Position = global.Position = Mathematics::WorldPosition{x, 0.0, z};
@@ -122,14 +122,14 @@ class InitialOccupancy : public ::testing::Test
         return ids;
     }
 
-    std::vector<Pathfinding::PathPoint> Points(ECS::Entity actor)
+    std::vector<Mathematics::WorldPosition> Points(ECS::Entity actor)
     {
         const auto* state = actor.Get<Components::NavigationAgentState>();
         EXPECT_EQ(state->Status, Pathfinding::PathStatus::Complete);
         EXPECT_NE(state->PathGeneration, 0u);
         const Pathfinding::PathHandle path{state->PathIndex, state->PathGeneration};
         auto& buffer = NavigationService::TryGet()->GetPathBuffer();
-        std::vector<Pathfinding::PathPoint> result(buffer.GetPointCount(path));
+        std::vector<Mathematics::WorldPosition> result(buffer.GetPointCount(path));
         buffer.CopyPoints(path, result.data(), static_cast<uint32>(result.size()));
         return result;
     }
@@ -145,7 +145,8 @@ class InitialOccupancy : public ::testing::Test
         for (const auto& p : points)
         {
             uint32 x{}, z{};
-            const bool onMap = map->WorldToCell(p.X, p.Z, x, z);
+            const Mathematics::Vector3 local = map->GetSettings().ToLocal(p);
+            const bool onMap = map->LocalToCell(local, x, z);
             route << " (" << p.X << "," << p.Z << ")";
             if (onMap && x == cellX && z == cellZ)
                 crosses = true;
@@ -169,8 +170,7 @@ class InitialOccupancy : public ::testing::Test
         const auto* agent = actor.Get<Components::NavigationAgent>();
         const auto* xf = actor.Get<Components::WorldTransform>();
         auto* state = actor.GetForWrite<Components::NavigationAgentState>();
-        const Mathematics::Vector3 position = xf->GetPosition() - Mathematics::WorldPosition{};
-        StampNavigationAgentOccupancy(*agent, *state, position.x, position.z, 0.0f);
+        StampNavigationAgentOccupancy(*agent, *state, xf->GetPosition(), 0.0f);
     }
 
     std::unique_ptr<ECS::World> world;
@@ -240,7 +240,8 @@ TEST_F(InitialOccupancy, NearbyStaticObstacleStillConstrainsTheRequester)
     for (const auto& point : Points(requester))
     {
         uint32 x{}, z{};
-        ASSERT_TRUE(map->WorldToCell(point.X, point.Z, x, z));
+        const Mathematics::Vector3 local = map->GetSettings().ToLocal(point);
+        ASSERT_TRUE(map->LocalToCell(local, x, z));
         EXPECT_FALSE(map->IsCellBlocked(x, z));
     }
 }
@@ -281,7 +282,7 @@ TEST_F(InitialOccupancy, NativeMovingCorridorSurvivesAnotherActorsFirstRequest)
     auto peer = Actor(kPeerId, 2.5f, 2.5f, true, 12.5f, 2.5f);
     pathfinding.Update(*world, kDt);
     movement.Update(*world, kDt);
-    ASSERT_GT(peer.Get<Components::WorldTransform>()->GetPosition().X, 2.5f);
+    ASSERT_GT(Testing::SimulatedPosition(peer).X, 2.5f);
     ASSERT_TRUE(peer.Get<Components::NavigationAgentState>()->HasDestination);
     ASSERT_FALSE(peer.Get<Components::NavigationAgentState>()->PathDirty);
     struct Cell
@@ -456,15 +457,15 @@ TEST_F(InitialOccupancy, DirtyReplannerDropsOnlyItsOwnNativeCorridor)
     auto steady = Actor(303, 2.5f, 8.5f, true, 12.5f, 8.5f);
     pathfinding.Update(*world, kDt);
     movement.Update(*world, kDt);
-    ASSERT_GT(dirty.Get<Components::WorldTransform>()->GetPosition().X, 2.5f);
-    ASSERT_GT(steady.Get<Components::WorldTransform>()->GetPosition().X, 2.5f);
+    ASSERT_GT(Testing::SimulatedPosition(dirty).X, 2.5f);
+    ASSERT_GT(Testing::SimulatedPosition(steady).X, 2.5f);
     ASSERT_EQ(map->GetCellReservation(4, 2).AgentId, kPeerId);
     ASSERT_EQ(map->GetCellReservation(4, 2).Occupancy, 0u);
     const auto other = map->GetCellReservation(4, 8);
     ASSERT_EQ(other.AgentId, 303u);
     ASSERT_EQ(other.Occupancy, 0u);
     auto* state = dirty.GetForWrite<Components::NavigationAgentState>();
-    state->DestinationZ = 5.5f;
+    state->Destination.Z = 5.5f;
     state->PathDirty = true;
     pathfinding.Update(*world, kDt);
     EXPECT_EQ(map->GetCellReservation(4, 2).AgentId, 0u);

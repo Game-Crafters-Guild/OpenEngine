@@ -1,4 +1,5 @@
 #include "Editor/Settings/Render/RenderPipelineSettings.h"
+#include "Editor/Assets/AssetRelativePath.h"
 #include "Editor/Settings/SettingsStore.h"
 
 #include "Assets/AssetManager.h"
@@ -12,41 +13,6 @@
 
 namespace
 {
-
-std::string TryMakeAssetRelativePathString(const GameEngine::AssetManager& assetManager,
-                                           const std::filesystem::path& absoluteAssetPath)
-{
-    if (absoluteAssetPath.empty() || !absoluteAssetPath.is_absolute())
-        return {};
-
-    auto tryRel = [&](const std::filesystem::path& root) -> std::string
-    {
-        if (root.empty())
-            return {};
-
-        std::error_code ec;
-        std::filesystem::path rel = std::filesystem::relative(absoluteAssetPath, root, ec);
-        if (ec)
-            return {};
-
-        const std::string s = rel.generic_string();
-        if (s.empty() || s == "." || s.rfind("..", 0) == 0)
-            return {};
-
-        return s;
-    };
-
-    if (std::string s = tryRel(assetManager.GetAssetRoot()); !s.empty())
-        return s;
-
-    for (const auto& source : assetManager.GetRegisteredSources())
-    {
-        if (std::string s = tryRel(source.Root); !s.empty())
-            return s;
-    }
-
-    return {};
-}
 
 std::filesystem::path TryExtractRenderPipelinesTail(const std::filesystem::path& absolutePath)
 {
@@ -105,22 +71,24 @@ std::filesystem::path NormalizeConfiguredRenderPipelinePath(const std::filesyste
     {
         std::string generic = normalized.generic_string();
         constexpr const char* kAssetsPrefix = "Assets/";
-        if (generic.rfind(kAssetsPrefix, 0) == 0)
+        if (generic.starts_with(kAssetsPrefix))
         {
             normalized = std::filesystem::path(generic.substr(std::char_traits<char>::length(kAssetsPrefix))).lexically_normal();
             outWasMigrated = true;
         }
 
         generic = normalized.generic_string();
-        if (generic.empty() || generic == "." || generic.rfind("..", 0) == 0)
+        if (generic.empty() || generic == "." || generic.starts_with(".."))
             return {};
         return normalized;
     }
 
     outWasMigrated = true;
 
-    if (const std::string rel = TryMakeAssetRelativePathString(assetManager, normalized); !rel.empty())
-        return std::filesystem::path(rel).lexically_normal();
+    // A path that is an asset root itself names no pipeline.
+    if (const std::string relative = TryMakeAssetRelativePathString(assetManager, normalized);
+        !relative.empty() && relative != ".")
+        return std::filesystem::path(relative).lexically_normal();
 
     if (const std::filesystem::path tail = TryExtractRenderPipelinesTail(normalized); !tail.empty() &&
         DoesRelativeAssetExist(assetManager, tail))

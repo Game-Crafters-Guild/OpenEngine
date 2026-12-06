@@ -20,15 +20,17 @@ struct TilePose; // SplineLayout/TileLayout.h
 // parent-local and its label says which slot it fills.
 
 // Placed pieces are children of the placer, so their Transform column is
-// PARENT-LOCAL, while layout produces WORLD poses. TransformHierarchySystem
-// computes World = Parent.World * Local, so Local = inverse(Parent.World) * Pose.
+// PARENT-LOCAL, while layout produces poses in the placer's build frame (world
+// axes about its anchor). TransformHierarchySystem computes World = Parent.World
+// * Local, so Local = inverse(Parent.Frame) * Pose, with Parent.Frame the
+// placer's matrix relative to the same anchor.
 //
 // Inverting once per rebuild keeps the per-piece cost at one 4x4 multiply.
 // A placer whose world matrix is not invertible (a zeroed scale) inverts to
 // non-finite values; identity is returned instead, so the pieces collapse with
 // their parent rather than writing NaNs into the transform graph and on into
 // bounds and culling.
-Mathematics::Matrix4x4 InvertPlacerWorld(const float32* placerWorldMatrix);
+Mathematics::Matrix4x4 InvertPlacerWorld(const Mathematics::Matrix4x4& placerWorld);
 
 // `axis` names which of the piece's own local horizontal axes runs along the
 // path; it lands on the pose's Forward and the other lands across travel. Both

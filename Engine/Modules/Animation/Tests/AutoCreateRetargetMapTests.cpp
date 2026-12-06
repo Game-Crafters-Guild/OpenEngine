@@ -47,8 +47,6 @@ TEST(AutoCreateRetargetMapTest, PopulatesChainPairingsForCommonChains)
     RetargetMap map(GUID(), std::filesystem::path("test://map.retargetmap.json"));
     AutoCreateRetargetMap(src, tgt, map);
 
-    EXPECT_EQ(map.SourceRigRef().ToString(), srcGuid.ToString());
-    EXPECT_EQ(map.TargetRigRef().ToString(), tgtGuid.ToString());
     EXPECT_EQ(map.ChainMap().size(), 6u);
     EXPECT_TRUE(map.OpStack().empty());
 

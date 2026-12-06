@@ -6,8 +6,13 @@
 #include "Engine/Build/CancellableShellProcess.h"
 #include "Logger/Logger.h"
 #include "Platform/Process.h"
+#include "Types/FormatNumber.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <string>
@@ -72,10 +77,48 @@ std::string NotTheCliVerdict(std::string_view cli)
     return "This program is not " + std::string(cli) + ": ";
 }
 
+// The finding for `executable` that printed more than kMaxCommandOutputBytes for `command`.
+std::string TooLongText(const std::string& executable, std::string_view command)
+{
+    return "The program at " + executable + " printed more than " +
+           FormatByteSize(CliSessionProvider::kMaxCommandOutputBytes) + " for \"" + std::string(command) + "\"";
+}
+
+// The argument every CLI answers with its version.
+constexpr std::string_view kVersionArgument = "--version";
+
+// The finding for a configured `executable` path that names no file.
+std::string NotThereText(std::string_view program, const std::string& executable)
+{
+    return std::string(program) + " is not at " + executable;
+}
+
+// `executable` is a path, not a bare name, and no file is there.
+bool NamesNoFile(const std::string& executable)
+{
+    const std::filesystem::path path = PathFromUtf8(executable);
+    std::error_code error;
+    return path.has_parent_path() && !std::filesystem::is_regular_file(path, error);
+}
+
+#if defined(_WIN32)
+constexpr const char* kProgramExtension = ".exe";
+#else
+constexpr const char* kProgramExtension = "";
+#endif
+
+// `path` as UTF-8 with this platform's separators, as a user types it into the executable field.
+// PathToUtf8 replaces half of a surrogate pair, so u8string() cannot throw on the result.
+std::string NativeUtf8(const std::filesystem::path& path)
+{
+    std::filesystem::path shown = PathFromUtf8(PathToUtf8(path));
+    shown.make_preferred();
+    const std::u8string utf8 = shown.u8string();
+    return std::string(utf8.begin(), utf8.end());
+}
+
 // The oldest Node.js the MCP server supports (mcp/package.json "engines").
 constexpr int kMinimumNodeMajor = 20;
-
-constexpr std::string_view kLoggedInStep = "Logged in";
 
 std::vector<Platform::EnvironmentEdit> StrippedEnvironment()
 {
@@ -229,6 +272,36 @@ SetupStatus CliSessionProvider::CheckSetup(const CancelToken& cancel, SetupSurfa
     return status;
 }
 
+std::optional<SetupStep> CliSessionProvider::FindSetupProblemWithoutRunning(
+    std::span<const std::filesystem::path> pathFolders) const
+{
+    SetupStep step{.Name = std::string(DisplayName()), .State = SetupStepState::Failed,
+                   .Fix = ProgramFix(SetupSurface::PanelNotice), .PicksProgram = true, .Program = m_Executable};
+    const std::string program(DisplayName());
+    if (m_Executable.empty())
+    {
+        step.Found = "No " + program + " executable is set.";
+        return step;
+    }
+    if (IsCommandScript(m_Executable))
+    {
+        step.Found = m_Executable + " is a command script, which the editor does not run.";
+        return step;
+    }
+    if (PathFromUtf8(m_Executable).has_parent_path())
+    {
+        if (!NamesNoFile(m_Executable))
+            return std::nullopt;
+        step.Found = NotThereText(program, m_Executable) + ".";
+        return step;
+    }
+    for (const Platform::FoundProgram& found : Platform::FindPrograms(m_Executable, pathFolders))
+        if (found.Kind == Platform::FoundProgramKind::Executable)
+            return std::nullopt;
+    step.Found = "No " + m_Executable + " program is on PATH.";
+    return step;
+}
+
 std::vector<SetupStep> CliSessionProvider::SetupPlan() const
 {
     const std::string program(DisplayName());
@@ -309,7 +382,14 @@ void CliSessionProvider::RunTurn(const AgentTurnRequest& request, AgentTurnEvent
     launch.Arguments = TurnArguments(attached);
     launch.WorkingDirectory = m_WorkingDirectory;
     launch.Environment = StrippedEnvironment();
-    launch.StdinPayload = request.UserText;
+    launch.StdinPayload = TurnInput(attached);
+    if (std::string refusal = TurnRefusal(attached, launch.StdinPayload); !refusal.empty())
+    {
+        turn.Result.Outcome = TurnOutcome::Failed;
+        turn.Result.Error = std::move(refusal);
+        events.OnFinished(turn.Result);
+        return;
+    }
 
     CancellableShellProcess process;
     const ShellProcessResult run = process.Run(
@@ -330,7 +410,7 @@ void CliSessionProvider::RunTurn(const AgentTurnRequest& request, AgentTurnEvent
         result.Outcome = TurnOutcome::Failed;
         result.Error = NotStartedMessage();
     }
-    else if (run.overlongStdoutLines > 0)
+    else if (!turn.Completed && run.overlongStdoutLines > 0)
     {
         result.Outcome = TurnOutcome::Failed;
         result.Error = "The reply exceeded 1 MiB in one line, so it could not be read whole.";
@@ -343,6 +423,14 @@ void CliSessionProvider::RunTurn(const AgentTurnRequest& request, AgentTurnEvent
         const std::string reason = LastLine(run.stderrTail);
         result.Error += reason.empty() ? "." : ": " + reason;
         result.SessionNotFound = !request.SessionId.empty() && IsUnknownSessionError(run.stderrTail);
+    }
+    else if (run.overlongStdoutLines > 0)
+    {
+        // The turn completed, so its result record was read. A line over the limit is dropped and
+        // logged; it does not fail the turn.
+        Logger::Log::Info("AI Assistant: {} printed {} line(s) longer than {} bytes in a completed turn; "
+                          "they were left out.",
+                          DisplayName(), run.overlongStdoutLines, kMaxProcessStdoutLineBytes);
     }
     events.OnFinished(result);
 }
@@ -372,31 +460,46 @@ CliSessionProvider::CommandOutput CliSessionProvider::RunProgram(const std::stri
     launch.Environment = StrippedEnvironment();
 
     const auto deadline = std::chrono::steady_clock::now() + kCheckTimeout;
+    // Set by the line callback, read by the cancel poll, which may run on another thread.
+    std::atomic<bool> tooLong = false;
     CancellableShellProcess process;
     const ShellProcessResult run = process.Run(
-        launch, [&cancel, deadline] { return cancel.IsCancelled() || std::chrono::steady_clock::now() >= deadline; },
-        [&output](const std::string& line)
+        launch,
+        [&cancel, &tooLong, deadline]
+        { return cancel.IsCancelled() || tooLong.load() || std::chrono::steady_clock::now() >= deadline; },
+        [&output, &tooLong](const std::string& line)
         {
+            if (tooLong.load())
+                return;
             output.Stdout += line;
             output.Stdout += '\n';
+            if (output.Stdout.size() > kMaxCommandOutputBytes)
+                tooLong.store(true);
         });
     output.ExitCode = run.exitCode;
     output.Stderr = run.stderrTail;
     output.FirstOutput = FirstNonEmptyLine(output.Stdout);
     if (output.FirstOutput.empty())
         output.FirstOutput = FirstNonEmptyLine(output.Stderr);
+    const std::string command = std::filesystem::path(executable).stem().string() + " " + Join(arguments, " ");
     if (run.cancelled && cancel.IsCancelled())
     {
         output.Failure = "Stopped";
     }
+    // A line past kMaxProcessStdoutLineBytes never reaches the line callback: its count says it.
+    else if (tooLong.load() || run.overlongStdoutLines > 0)
+    {
+        output.TooLong = true;
+        output.Failure = TooLongText(executable, command);
+    }
     else if (run.cancelled)
     {
         output.TimedOut = true;
-        output.Failure = NoAnswerText(executable, std::filesystem::path(executable).stem().string() + " " +
-                                                      Join(arguments, " "));
+        output.Failure = NoAnswerText(executable, command);
     }
     else if (run.exitCode == -1)
     {
+        output.NotThere = !executable.empty() && NamesNoFile(executable);
         output.Failure = executable.empty() ? "No " + std::string(program) + " executable is set"
                                             : "Could not start " + std::string(program) + " at " + executable;
     }
@@ -405,23 +508,37 @@ CliSessionProvider::CommandOutput CliSessionProvider::RunProgram(const std::stri
 
 std::string CliSessionProvider::ProgramFix(SetupSurface surface) const
 {
-    if (surface == SetupSurface::Panel)
-        return "The " + std::string(DisplayName()) + " executable field is in Settings > AI Assistant: pick " +
-               ProgramToPick() + " there, or " + InstallSource() + ".";
-    return "Click Browse to pick " + ProgramToPick() + ", or " + InstallSource() + ".";
+    switch (surface)
+    {
+    case SetupSurface::SettingsPage:
+        return "Click Find it or Browse to pick " + ProgramToPick() + ", or " + InstallSource() + ".";
+    case SetupSurface::PanelNotice:
+        return "Click Set up to find it, or " + InstallSource() + ", then click Check.";
+    case SetupSurface::Panel:
+        break;
+    }
+    return "The " + std::string(DisplayName()) + " executable field is in Settings > AI Assistant: pick " +
+           ProgramToPick() + " there, or " + InstallSource() + ".";
 }
 
-std::string CliSessionProvider::LoginFix(std::string_view command, SetupSurface surface)
+std::string CliSessionProvider::ProgramFile() const
 {
-    const char* then = surface == SetupSurface::SettingsPage ? "click Check again" : "send the prompt again";
+    return std::string(ProgramName()) + kProgramExtension;
+}
+
+std::string CliSessionProvider::TerminalFix(std::string_view command, SetupSurface surface)
+{
+    const char* then = surface == SetupSurface::SettingsPage  ? "click Check again"
+                       : surface == SetupSurface::PanelNotice ? "click Check"
+                                                              : "send the prompt again";
     return "Run \"" + std::string(command) + "\" in a terminal, then " + then + ".";
 }
 
 std::optional<SetupStep> CliSessionProvider::FailedProgramStep(const CommandOutput& output, std::string_view command,
                                                                SetupSurface surface) const
 {
-    SetupStep step{.Name = std::string(DisplayName()), .State = SetupStepState::Failed, .Program = m_Executable,
-                   .ExitCode = output.ExitCode, .FirstOutput = output.FirstOutput};
+    SetupStep step{.Name = std::string(DisplayName()), .State = SetupStepState::Failed, .PicksProgram = true,
+                   .Program = m_Executable, .ExitCode = output.ExitCode, .FirstOutput = output.FirstOutput};
     bool printedNothing = false;
     if (output.TimedOut)
     {
@@ -429,6 +546,12 @@ std::optional<SetupStep> CliSessionProvider::FailedProgramStep(const CommandOutp
         step.Found = NoAnswerText(m_Executable, command) + ".";
         step.Fix = "If this is " + std::string(DisplayName()) + ", run \"" + std::string(command) +
                    "\" in a terminal to see what it waits for. " + ProgramFix(surface);
+        step.PicksProgram = false;
+    }
+    else if (output.NotThere)
+    {
+        step.Found = NotThereText(DisplayName(), m_Executable) + ".";
+        step.Fix = ProgramFix(surface);
     }
     else if (!output.Failure.empty())
     {
@@ -452,8 +575,8 @@ std::optional<SetupStep> CliSessionProvider::FailedProgramStep(const CommandOutp
 
 SetupStep CliSessionProvider::NotTheCliStep(const CommandOutput& output, SetupSurface surface) const
 {
-    SetupStep step{.Name = std::string(DisplayName()), .State = SetupStepState::Failed, .Program = m_Executable,
-                   .ExitCode = output.ExitCode, .FirstOutput = output.FirstOutput};
+    SetupStep step{.Name = std::string(DisplayName()), .State = SetupStepState::Failed, .PicksProgram = true,
+                   .Program = m_Executable, .ExitCode = output.ExitCode, .FirstOutput = output.FirstOutput};
     step.Found = NotTheCliVerdict(DisplayName()) + m_Executable + " answered \"" + output.FirstOutput +
                  "\" when asked for its version.";
     step.Fix = ProgramFix(surface);
@@ -478,6 +601,114 @@ std::filesystem::path CliSessionProvider::DataDirectory(const char* variable, co
         return named;
     const std::filesystem::path home = EnvironmentPath(kHomeVariable);
     return home.empty() ? std::filesystem::path() : home / folder;
+}
+
+CliSessionProvider::SearchRoots CliSessionProvider::SearchRoots::FromProcess()
+{
+    SearchRoots roots{.PathFolders = Platform::PathFolders({}), .Home = EnvironmentPath(kHomeVariable)};
+#if defined(_WIN32)
+    roots.AppData = EnvironmentPath("APPDATA");
+#elif defined(__APPLE__)
+    roots.SystemFolders = {"/opt/homebrew/bin", "/usr/local/bin"};
+#endif
+    return roots;
+}
+
+std::vector<ProgramCandidate> CliSessionProvider::FindCandidates(const SearchRoots& roots,
+                                                                 const CancelToken& cancel) const
+{
+    std::vector<std::filesystem::path> folders = roots.PathFolders;
+    const std::vector<std::filesystem::path> installs = InstallFolders(roots);
+    folders.insert(folders.end(), installs.begin(), installs.end());
+    std::vector<ProgramCandidate> candidates;
+    for (const Platform::FoundProgram& found : Platform::FindPrograms(ProgramName(), folders))
+    {
+        if (cancel.IsCancelled())
+            break;
+        candidates.push_back(CheckCandidate(found, cancel));
+    }
+    std::stable_partition(candidates.begin(), candidates.end(),
+                          [](const ProgramCandidate& candidate) { return candidate.Usable; });
+    return candidates;
+}
+
+ProgramCandidate CliSessionProvider::CheckCandidate(const Platform::FoundProgram& found,
+                                                    const CancelToken& cancel) const
+{
+    ProgramCandidate candidate{.Path = NativeUtf8(found.Path)};
+    const std::string name(DisplayName());
+    if (found.Kind == Platform::FoundProgramKind::CommandScript)
+    {
+        candidate.Reason =
+            "A command script, which the editor does not run. Use " + ProgramFile() + "; " + InstallSource() + ".";
+        return candidate;
+    }
+    const std::string useInstead = " Use " + ProgramToPick() + " instead.";
+    if (found.Kind == Platform::FoundProgramKind::AppExecutionAlias)
+    {
+        candidate.Reason = "An app alias that opens an installed app, not " + name + "." + useInstead;
+        return candidate;
+    }
+    if (std::string other = OtherAppAt(candidate.Path); !other.empty())
+    {
+        candidate.Reason = std::move(other) + useInstead;
+        return candidate;
+    }
+
+    const std::string command = std::string(ProgramName()) + " " + std::string(kVersionArgument);
+    const CommandOutput output = RunProgram(candidate.Path, name, {std::string(kVersionArgument)}, cancel);
+    if (output.TimedOut)
+        candidate.Reason = "Did not answer \"" + command + "\" within " + std::to_string(kCheckTimeout.count()) +
+                           " s. Run \"" + command + "\" in a terminal to see what it waits for.";
+    else if (output.TooLong)
+        candidate.Reason = "Printed more than " + FormatByteSize(kMaxCommandOutputBytes) + " for \"" + command +
+                           "\": this is not " + name + "." + useInstead;
+    else if (output.ExitCode == -1 && !cancel.IsCancelled())
+        candidate.Reason = "Could not start this program." + useInstead;
+    else if (!output.Failure.empty())
+        candidate.Reason = output.Failure + ".";
+    else if (output.FirstOutput.empty())
+        candidate.Reason = "Printed nothing for \"" + command + "\": this is not " + name + "." + useInstead;
+    else
+    {
+        candidate.Version = CandidateVersion(output);
+        candidate.Reason = VersionRefusal(output);
+        candidate.Usable = candidate.Reason.empty();
+    }
+    return candidate;
+}
+
+std::string CliSessionProvider::NoCandidateText() const
+{
+    return std::string(DisplayName()) + " was not found on PATH or in its install folders. " + InstallText();
+}
+
+std::string CliSessionProvider::NoOtherCandidateText() const
+{
+    return "No other copy of " + std::string(DisplayName()) + " was found on PATH or in its install folders.";
+}
+
+std::string CliSessionProvider::NothingFoundFix() const
+{
+    return InstallProgramText() + ", or click Browse... to pick " + ProgramFile() + ".";
+}
+
+std::string CliSessionProvider::CandidateVersion(const CommandOutput& output) const
+{
+    return RemoveControlCharacters(output.FirstOutput);
+}
+
+std::string CliSessionProvider::InstallText() const
+{
+    std::string source = InstallSource();
+    if (!source.empty())
+        source[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(source[0])));
+    return source + ", then click Find it again.";
+}
+
+std::string CliSessionProvider::OtherAppAt(std::string_view) const
+{
+    return {};
 }
 
 std::string CliSessionProvider::NotStartedMessage() const

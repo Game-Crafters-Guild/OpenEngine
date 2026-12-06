@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "Types/FlatMap.h"
 #include "Types/ScopedSubscription.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Rendering/Core/AccelerationStructure.h"
@@ -283,9 +284,16 @@ class SceneAccelerationStructureService
     // gpuMeshIndex values already written into m_MeshGeometryBuffer — avoids
     // re-uploading every Ready mesh's row every frame.
     std::unordered_map<uint32_t, bool> m_MeshGeometryPublished;
-    // See PublishMeshGeometry's doc: bind-pose attribute rows for skinned
-    // meshes (no pool BLAS), keyed by gpuMeshIndex, refreshed by the sweep.
-    std::unordered_map<uint32_t, MeshGeometryDescGPU> m_SkinnedAttributeRows;
+    // Geometry rows with no BLAS of their own, keyed by gpuMeshIndex and refreshed by the sweep: bind-pose rows for
+    // skinned meshes (PublishMeshGeometry), and the source rows of derived mesh rows.
+    std::unordered_map<uint32_t, MeshGeometryDescGPU> m_AttributeRows;
+    // A derived mesh row (MeshGPURegistry::AcquireDerivedRow) draws its source's geometry: it builds no BLAS, reads its
+    // source's, and gets its source's geometry row. Derived gpuMeshIndex -> source gpuMeshIndex, refilled each sweep.
+    FlatMap<uint32_t, uint32_t> m_SourceOfDerivedRow;
+    // The map of the sweep before, swapped in so that a warm sweep does not allocate.
+    FlatMap<uint32_t, uint32_t> m_LastSweepSourceOfDerivedRow;
+    // The index whose BLAS `gpuMeshIndex` reads: its source's for a derived row, else its own.
+    uint32_t BlasIndexOf(uint32_t gpuMeshIndex) const;
     struct RetiredBuffer
     {
         Rendering::BufferHandle Buffer{};

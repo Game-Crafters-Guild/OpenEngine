@@ -1,17 +1,23 @@
-// The animation panel across a layout reconcile that destroys elements and creates new ones:
-// the panel holds no destroyed element, wires each new control once, and keeps the
-// controls and views the reconcile did not replace.
+// The animation panel bound to its layout. Across a reconcile that destroys and creates elements, it
+// holds no destroyed element, wires each new control once and keeps what was not replaced. A marker
+// drag on its timeline view stops at time 0. Its properties search is the shared search field.
 
 #include <gtest/gtest.h>
 
 #include "Assets/AssetManager.h"
 #include "Core/Engine.h"
 #include "Panels/Animation/AnimationWindowPanel.h"
+#include "Panels/TimeComposite/TimeCompositeView.h"
+#include "ScopedEditorUserDataRoot.h"
 #include "StagedTestPaths.h"
 #include "TestTempDir.h"
 #include "UI/Assets/UILayoutAsset.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/IntField.h"
+#include "UI/Controls/Label.h"
+#include "UI/Controls/SearchFieldWithFilter.h"
+#include "UI/Controls/TextField.h"
+#include "UI/EditorSearchBars.h"
 #include "UI/Internal/LayoutAccess.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
@@ -25,6 +31,8 @@
 #include <sstream>
 #include <string>
 #include <thread>
+
+#include <nlohmann/json.hpp>
 
 using namespace GameEngine;
 
@@ -72,14 +80,16 @@ bool WaitUntil(const std::function<bool()>& condition, std::chrono::seconds budg
     return true;
 }
 
-void SendMouse(UIElement& element, EventId id, float x)
+void SendMouse(UIElement& element, EventId id, float x, float y, bool buttonDown)
 {
     UIEvent e{};
     e.Id = id;
     e.Target = &element;
     e.CurrentTarget = &element;
     e.Button = 0;
+    e.ButtonDown = buttonDown;
     e.X = x;
+    e.Y = y;
     element.DispatchEvent(e);
 }
 
@@ -295,8 +305,8 @@ TEST_F(AnimationPanelReconcileTests, AReconcileKeepsTheViewsAndToolbarValues)
     EXPECT_EQ(curves->GetCurveViewMode(), viewMode) << "the reconcile reset the curves view";
 }
 
-// A reconcile that replaces the properties search field, then the panel's destruction:
-// the destructor must not read the destroyed field. An AddressSanitizer build reports it.
+// A reconcile that replaces the properties search, then the panel's destruction: the destruction
+// reads no destroyed search. An AddressSanitizer build reports it.
 TEST_F(AnimationPanelReconcileTests, DestroyingThePanelAfterAReconcileReadsNoDestroyedElement)
 {
     MountedPanel mounted;
@@ -306,8 +316,96 @@ TEST_F(AnimationPanelReconcileTests, DestroyingThePanelAfterAReconcileReadsNoDes
 
     mounted.ReplaceElement("AnimationWindowPropertiesSearch");
 
-    ASSERT_EQ(search.Get(), nullptr) << "the reconcile kept the search field, so this test proves nothing";
+    ASSERT_EQ(search.Get(), nullptr) << "the reconcile kept the search, so this test proves nothing";
     mounted.Manager.SetRoot(nullptr);
+}
+
+// A reconcile that removes the properties search, then a change of the search-bar focus outline:
+// the change reaches no destroyed search. An AddressSanitizer build reports it.
+TEST_F(AnimationPanelReconcileTests, AFocusOutlineChangeAfterTheSearchIsRemovedReadsNoDestroyedSearch)
+{
+    const TestUtils::ScopedTempDir userData(TestUtils::MakeUniqueTempDirectory("animation_panel_search_outline"));
+    const ScopedEditorUserDataRoot userDataRoot(userData.Path());
+    MountedPanel mounted;
+    ASSERT_TRUE(mounted.Bind());
+    UIElement::WeakRef<> search = mounted.Panel->FindById<UIElement>("AnimationWindowPropertiesSearch"_sid);
+    ASSERT_NE(search.Get(), nullptr);
+
+    mounted.Reconcile(ReplaceOnce(s_PristineLayout, "id=\"AnimationWindowPropertiesSearch\"",
+                                  "id=\"AnimationWindowPropertiesSearchRenamed\""));
+
+    ASSERT_EQ(search.Get(), nullptr) << "the reconcile kept the search, so this test proves nothing";
+    const bool outline = EditorSearchBars::GetAccentFocusOutline();
+    EditorSearchBars::SetAccentFocusOutline(!outline);
+    EditorSearchBars::SetAccentFocusOutline(outline);
+}
+
+// A reconcile that replaces the properties search while a query filters the tree: the new search
+// shows the query.
+TEST_F(AnimationPanelReconcileTests, AReplacedSearchShowsTheQueryThatStillFilters)
+{
+    MountedPanel mounted;
+    ASSERT_TRUE(mounted.Bind());
+    auto* search = dynamic_cast<SearchFieldWithFilter*>(mounted.Panel->FindById("AnimationWindowPropertiesSearch"_sid));
+    ASSERT_NE(search, nullptr);
+    const UIElement::WeakRef<SearchFieldWithFilter> searchRef = UIElement::MakeWeakRef(search);
+    ASSERT_TRUE(search->GetField()->OnChar('k'));
+
+    mounted.ReplaceElement("AnimationWindowPropertiesSearch");
+
+    auto* replaced = dynamic_cast<SearchFieldWithFilter*>(mounted.Panel->FindById("AnimationWindowPropertiesSearch"_sid));
+    ASSERT_NE(replaced, nullptr);
+    ASSERT_EQ(searchRef.Get(), nullptr) << "the reconcile kept the search, so this test proves nothing";
+    EXPECT_EQ(replaced->GetValue(), "k") << "the new search is empty while the query still filters the tree";
+    EXPECT_FALSE(replaced->GetClearButton()->HasClass("hidden")) << "the new search offers no clear for its query";
+}
+
+// A reconcile that keeps the properties search keeps the field the control built and its query.
+TEST_F(AnimationPanelReconcileTests, AKeptSearchKeepsItsFieldAndQuery)
+{
+    MountedPanel mounted;
+    ASSERT_TRUE(mounted.Bind());
+    auto* search = dynamic_cast<SearchFieldWithFilter*>(mounted.Panel->FindById("AnimationWindowPropertiesSearch"_sid));
+    ASSERT_NE(search, nullptr);
+    TextField* field = search->GetField();
+    ASSERT_TRUE(field->OnChar('k'));
+
+    mounted.Reconcile(ReplaceOnce(s_PristineLayout, "id=\"AnimationWindowRecord\"", "id=\"AnimationWindowRecordRenamed\""));
+
+    ASSERT_EQ(mounted.Panel->FindById("AnimationWindowPropertiesSearch"_sid), search) << "the reconcile replaced the search";
+    EXPECT_EQ(search->GetField(), field);
+    EXPECT_EQ(mounted.Panel->FindById("AnimationWindowPropertiesSearchField"_sid), field)
+        << "the reconcile removed the field the control built";
+    EXPECT_EQ(field->GetValue(), "k");
+}
+
+// The properties search is the shared search field: its query field shows the "Search" hint, and a
+// typed query shows the clear button, which empties the query again.
+TEST_F(AnimationPanelReconcileTests, ThePropertiesSearchIsTheSharedSearchWithItsHint)
+{
+    MountedPanel mounted;
+    ASSERT_TRUE(mounted.Bind());
+    auto* search = dynamic_cast<SearchFieldWithFilter*>(mounted.Panel->FindById("AnimationWindowPropertiesSearch"_sid));
+    ASSERT_NE(search, nullptr) << "the properties search is not the shared search field";
+    TextField* field = search->GetField();
+    ASSERT_EQ(mounted.Panel->FindById("AnimationWindowPropertiesSearchField"_sid), field);
+
+    const Label* hint = nullptr;
+    for (const auto& child : field->GetChildren())
+    {
+        if (child->HasClass("field-placeholder"))
+            hint = dynamic_cast<const Label*>(child.get());
+    }
+    ASSERT_NE(hint, nullptr) << "the search shows no hint";
+    EXPECT_EQ(hint->GetText(), "Search");
+
+    ASSERT_TRUE(field->OnChar('k'));
+    Button* clear = search->GetClearButton();
+    ASSERT_NE(clear, nullptr);
+    EXPECT_FALSE(clear->HasClass("hidden")) << "a typed query shows no clear button";
+    Click(*clear);
+    EXPECT_EQ(field->GetValue(), "");
+    EXPECT_TRUE(clear->HasClass("hidden"));
 }
 
 // A reconcile that replaces a curve option field and keeps its drag label: a drag on the
@@ -326,7 +424,43 @@ TEST_F(AnimationPanelReconcileTests, AKeptDragLabelDragsTheReplacedField)
     auto* field = dynamic_cast<IntField*>(mounted.Panel->FindById("AnimationWindowNoiseFreqMin"_sid));
     ASSERT_NE(field, nullptr);
     const int before = field->GetValue();
-    SendMouse(*label, kEventMouseDown, 0.0f);
-    SendMouse(*label, kEventMouseMove, 100.0f);
+    SendMouse(*label, kEventMouseDown, 0.0f, 0.0f, false);
+    SendMouse(*label, kEventMouseMove, 100.0f, 0.0f, false);
     EXPECT_NE(field->GetValue(), before) << "the kept label does not drag the replaced field";
+}
+
+// A track marker dragged past the left edge of the timeline view stops at time 0, so the saved
+// file loads again.
+TEST_F(AnimationPanelReconcileTests, ATrackMarkerDraggedPastTheStartStopsAtZero)
+{
+    MountedPanel mounted;
+    ASSERT_TRUE(mounted.Bind());
+    const std::filesystem::path dir = TestUtils::MakeUniqueTempDirectory("timeline_marker_drag");
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path path = dir / "Marker.timeline";
+    WriteText(path, R"({"schemaVersion": 1, "tracks": [{"type": "property", "name": "Glow", "enabled": true,)"
+                    R"( "markers": [{"time": 1.0, "name": "Hit"}]}]})");
+    ASSERT_TRUE(mounted.Panel->OpenTimeline(path));
+    TimeCompositeView* view = mounted.Panel->GetTimeCompositeView();
+    ASSERT_NE(view, nullptr);
+
+    // 100 px per second from x = 0, one 24 px row from y = 0: the marker is at x = 100.
+    UILayoutAccess::SetLastLayoutRect(*view, 0.0f, 0.0f, 1000.0f, 200.0f);
+    view->SetTimeRange(0.0f, 10.0f);
+    view->SetHeaderOffset(0.0f);
+    view->SetRowHeight(24.0f);
+    // A press 3 px right of the marker, then a drag past the left edge.
+    SendMouse(*view, kEventMouseDown, 103.0f, 12.0f, false);
+    SendMouse(*view, kEventMouseMove, -50.0f, 12.0f, true);
+    SendMouse(*view, kEventMouseUp, -50.0f, 12.0f, false);
+    const bool saved = mounted.Panel->SaveCurrentTimeline();
+    const nlohmann::json document = nlohmann::json::parse(ReadText(path), nullptr, false);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+
+    ASSERT_TRUE(saved);
+    ASSERT_TRUE(document.is_object()) << "the saved file is not JSON";
+    const float time = document.at("tracks").at(0).at("markers").at(0).at("time").get<float>();
+    EXPECT_NE(time, 1.0f) << "the drag did not move the marker, so this test proves nothing";
+    EXPECT_EQ(time, 0.0f);
 }

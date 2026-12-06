@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <stdexcept>
 #include <vector>
 
 #include "UIRgTestHarness.h"
@@ -176,7 +177,7 @@ TEST(UIMouseButtonDispatchTests, CancelPressTerminatesTheGestureWithoutActivatin
     ASSERT_EQ(f.Events[0], kEventMouseDown);
     ASSERT_TRUE(f.Ui->IsMouseDown());
 
-    f.Ui->CancelPress();
+    f.Ui->CancelPress(PointerCancelCause::PointerStreamEnded);
 
     EXPECT_EQ(f.Cancels, 1) << "the armed control must be told the gesture died";
     EXPECT_FALSE(f.Ui->IsMouseDown()) << "cancel disarms the press";
@@ -287,4 +288,35 @@ TEST(UIMouseButtonDispatchTests, PressHitTestsTheCurrentPositionNotLastFrameHove
     EXPECT_TRUE(f.Events.empty())
         << "the press was dispatched to the stale hover instead of the current position";
     EXPECT_EQ(f.Clicks, 0);
+}
+
+namespace
+{
+
+// The dispatch depth is one counter for the whole process. A failed run of the test below
+// leaves it raised, so this lowers it at the end of the test and no later test inherits it.
+struct LowerDispatchDepthAtExit
+{
+    ~LowerDispatchDepthAtExit()
+    {
+        while (UIElement::IsInEventDispatch())
+            UIElement::SetInEventDispatch(false);
+    }
+};
+
+} // namespace
+
+// A press handler that throws leaves the dispatch: the depth must fall back, or every later
+// RemoveChild defers as if a dispatch were still running.
+TEST(UIMouseButtonDispatchTests, AThrowingPressHandlerLeavesNoDispatchDepthRaised)
+{
+    DispatchFixture f;
+    if (!f.Init())
+        GTEST_SKIP() << "Device init failed";
+    LowerDispatchDepthAtExit lowerAtExit;
+    ASSERT_FALSE(UIElement::IsInEventDispatch());
+    f.Btn->RegisterEventHandler(kEventMouseDown, [](UIEvent&) { throw std::runtime_error("press handler"); });
+
+    EXPECT_THROW(f.Ui->OnMouseButton(0, true), std::runtime_error);
+    EXPECT_FALSE(UIElement::IsInEventDispatch());
 }

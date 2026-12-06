@@ -132,3 +132,27 @@ TEST(HumanoidRigEdit, CapturePoseFromPreview_RejectsMismatchedSize)
 // Engine/Tests/HumanoidRigEditClipBakeTests.cpp where the Engine library is
 // already linked. Keep the Animation-module test executable a pure
 // data-and-math suite.
+
+// The inspector's Bone # field: shown for a repeated name or a later bone of a name; a
+// commit writes the occurrence and clears the cached index; an equal value writes nothing.
+TEST(HumanoidRigEdit, SourceBoneOccurrence_ShownForARepeatedName_SetOnlyWhenItChanges)
+{
+    HumanoidRig rig(GUID(), std::filesystem::path("test://occurrence.humanoidrig.json"));
+    rig.BoneMapMutable() = {
+        {HumanBone::LeftThumbProximal, "Thumb_01", 1, Mathematics::Quaternion::Identity(), 0},
+        {HumanBone::RightThumbProximal, "Thumb_01", 3, Mathematics::Quaternion::Identity(), 0},
+        {HumanBone::Head, "Head", 5, Mathematics::Quaternion::Identity(), 0}};
+    EXPECT_TRUE(SourceNameRepeats(rig, rig.BoneMap()[0]));
+    EXPECT_FALSE(SourceNameRepeats(rig, rig.BoneMap()[2]));
+
+    EXPECT_FALSE(SetSourceBoneOccurrence(rig, HumanBone::RightThumbProximal, 0)) << "an equal value writes nothing";
+    EXPECT_EQ(rig.BoneMap()[1].CachedSourceIndex, 3u);
+    EXPECT_FALSE(SetSourceBoneOccurrence(rig, HumanBone::Hips, 1)) << "the rig has no Hips row";
+    EXPECT_TRUE(SetSourceBoneOccurrence(rig, HumanBone::RightThumbProximal, 1));
+    EXPECT_EQ(rig.BoneMap()[1].SourceBoneOccurrence, 1u);
+    EXPECT_EQ(rig.BoneMap()[1].CachedSourceIndex, ~0u);
+
+    rig.BoneMapMutable()[1].SourceBoneName = "Thumb_02";
+    EXPECT_TRUE(SourceNameRepeats(rig, rig.BoneMap()[1])) << "a row that maps a later bone of its name";
+    EXPECT_FALSE(SourceNameRepeats(rig, rig.BoneMap()[0])) << "no other row maps its name";
+}

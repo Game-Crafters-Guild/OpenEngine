@@ -64,6 +64,7 @@ class WebGpuCommandList : public CommandList
     void CopyBuffer(BufferHandle src, BufferHandle dst, size_t size, size_t srcOffset = 0,
                     size_t dstOffset = 0) override;
     void CopyTexture(TextureHandle src, TextureHandle dst) override;
+    void CopyTextureLayer(TextureHandle src, uint32_t srcLayer, TextureHandle dst, uint32_t dstLayer) override;
     void FillBuffer(BufferHandle dst, size_t offset, size_t size, uint32_t value) override;
     void CopyTextureToBuffer(TextureHandle srcTexture, BufferHandle dstBuffer, uint32_t width, uint32_t height,
                              uint32_t SrcX = 0, uint32_t SrcY = 0, size_t DstOffsetBytes = 0,
@@ -72,7 +73,7 @@ class WebGpuCommandList : public CommandList
                                         uint32_t width, uint32_t height, uint32_t SrcX = 0, uint32_t SrcY = 0,
                                         size_t DstOffsetBytes = 0, size_t dstRowPitchBytes = 0, uint32_t depth = 1,
                                         size_t dstSlicePitchBytes = 0) override;
-    void ClearColorImageSubresource(TextureHandle texture, uint32_t mip, uint32_t layer, const float rgba[4]) override;
+    void ClearColorImageSubresource(TextureHandle texture, uint32_t mip, uint32_t layer, const ColorLinear& color) override;
     void CopyBufferToTextureSubresource(BufferHandle srcBuffer, TextureHandle dstTexture, uint32_t mip, uint32_t layer,
                                         uint32_t width, uint32_t height, size_t srcOffsetBytes = 0,
                                         size_t srcRowPitchBytes = 0, uint32_t depth = 1, size_t srcSlicePitchBytes = 0,
@@ -95,7 +96,6 @@ class WebGpuCommandList : public CommandList
     void EndEvent() override;
     void SetMarker(const char* name) override;
 
-    void ClearRenderTarget(TextureHandle target, float r, float g, float b, float a) override;
     void GetTextureSize(TextureHandle texture, uint32_t& outWidth, uint32_t& outHeight) override;
 
     // Hands the finished command buffer (+1) to the caller; the device owns the

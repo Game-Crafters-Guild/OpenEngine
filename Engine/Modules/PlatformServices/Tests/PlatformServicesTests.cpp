@@ -1,18 +1,27 @@
 #include "PlatformServices/PlatformProviderV1.h"
 #include "PlatformServices/PlatformServices.h"
 
+#include "Logger/CallbackSink.h"
+#include "Logger/Logger.h"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #ifdef _WIN32
 #include <process.h>
+#include <share.h>
 #else
 #include <unistd.h>
 #endif
@@ -393,6 +402,238 @@ TEST_F(PlatformServicesTest, AchievementsPersistAcrossReinitialize)
     ASSERT_EQ(PS::Get().GetAchievementState("ach-first", state), PS::Result::Ok);
     EXPECT_TRUE(state.Unlocked);
 }
+
+#if !defined(__EMSCRIPTEN__)
+// Removing every write permission makes a file read-only on Windows too.
+constexpr auto kAllWrite =
+    std::filesystem::perms::owner_write | std::filesystem::perms::group_write | std::filesystem::perms::others_write;
+
+std::filesystem::path AchievementsStorePath()
+{
+    return TestSaveRoot() / "achievements.state";
+}
+
+std::string ReadAll(const std::filesystem::path& path)
+{
+    std::ifstream stream(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+}
+
+void ReinitializeServices()
+{
+    PS::Get().Shutdown();
+    PS::Config config;
+    config.AppName = "PlatformServicesTests";
+    config.SaveRootOverride = TestSaveRoot();
+    ASSERT_EQ(PS::Get().Initialize(config), PS::Result::Ok);
+}
+
+// Counts the warnings that contain `text`, from the construction until Count.
+class WarningCounter
+{
+  public:
+    explicit WarningCounter(std::string text) : m_Text(std::move(text))
+    {
+        Logger::Log::Initialize({Logger::LogLevel::Debug, false});
+        auto sink = std::make_unique<Logger::CallbackSink>();
+        m_Sink = sink.get();
+        Logger::Log::AddSink(std::move(sink));
+        m_CallbackId = m_Sink->RegisterCallback([this](const Logger::LogMessage& message) { Record(message); });
+    }
+
+    ~WarningCounter() { m_Sink->UnregisterCallback(m_CallbackId); }
+
+    WarningCounter(const WarningCounter&) = delete;
+    WarningCounter& operator=(const WarningCounter&) = delete;
+
+    int Count()
+    {
+        Logger::Log::Flush();
+        return m_Count.load();
+    }
+
+  private:
+    void Record(const Logger::LogMessage& message)
+    {
+        if (message.Level == Logger::LogLevel::Warning && message.Message.find(m_Text) != std::string::npos)
+            ++m_Count;
+    }
+
+    std::string m_Text;
+    Logger::CallbackSink* m_Sink = nullptr;
+    std::uint64_t m_CallbackId = 0;
+    std::atomic<int> m_Count{0};
+};
+
+// Keeps a file open so that no other open can read it, until destruction. On POSIX, takes the
+// read permissions away instead.
+class UnreadableFileScope
+{
+  public:
+    explicit UnreadableFileScope(std::filesystem::path path) : m_Path(std::move(path))
+    {
+#ifdef _WIN32
+        m_Holder = _wfsopen(m_Path.c_str(), L"rb", _SH_DENYRW);
+#else
+        std::filesystem::permissions(m_Path, kAllRead, std::filesystem::perm_options::remove);
+#endif
+    }
+
+    ~UnreadableFileScope() { Release(); }
+
+    UnreadableFileScope(const UnreadableFileScope&) = delete;
+    UnreadableFileScope& operator=(const UnreadableFileScope&) = delete;
+
+    void Release()
+    {
+#ifdef _WIN32
+        if (m_Holder != nullptr)
+            std::fclose(m_Holder);
+        m_Holder = nullptr;
+#else
+        std::filesystem::permissions(m_Path, std::filesystem::perms::owner_read, std::filesystem::perm_options::add);
+#endif
+    }
+
+  private:
+#ifndef _WIN32
+    static constexpr auto kAllRead =
+        std::filesystem::perms::owner_read | std::filesystem::perms::group_read | std::filesystem::perms::others_read;
+#endif
+
+    std::filesystem::path m_Path;
+#ifdef _WIN32
+    FILE* m_Holder = nullptr;
+#endif
+};
+
+TEST_F(PlatformServicesTest, AFailedAchievementsSaveIsReportedAndKeepsTheStoredFile)
+{
+    ASSERT_EQ(PS::Get().UnlockAchievement("ach-first"), PS::Result::Ok);
+    const std::string stored = ReadAll(AchievementsStorePath());
+    std::filesystem::permissions(AchievementsStorePath(), kAllWrite, std::filesystem::perm_options::remove);
+
+    EXPECT_EQ(PS::Get().UnlockAchievement("ach-second"), PS::Result::IOError);
+    EXPECT_EQ(PS::Get().SetAchievementProgress("ach-collect", 4, 10), PS::Result::IOError);
+    EXPECT_EQ(ReadAll(AchievementsStorePath()), stored);
+
+    ReinitializeServices();
+    PS::AchievementState state;
+    EXPECT_EQ(PS::Get().GetAchievementState("ach-first", state), PS::Result::Ok);
+    EXPECT_TRUE(state.Unlocked);
+    EXPECT_EQ(PS::Get().GetAchievementState("ach-second", state), PS::Result::Ok);
+    EXPECT_FALSE(state.Unlocked) << "a failed save must not be stored";
+    std::filesystem::permissions(AchievementsStorePath(), std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+}
+
+TEST_F(PlatformServicesTest, AFailedAchievementsWriteIsReportedWithTheStoreFile)
+{
+    // A file in the place of the save folder makes the temporary write fail.
+    std::filesystem::remove_all(TestSaveRoot());
+    { std::ofstream(TestSaveRoot(), std::ios::binary) << "not a folder"; }
+    WarningCounter storeWarnings("achievements.state");
+
+    EXPECT_EQ(PS::Get().UnlockAchievement("ach-first"), PS::Result::IOError);
+    EXPECT_EQ(storeWarnings.Count(), 1);
+}
+
+TEST_F(PlatformServicesTest, RepeatedFailedAchievementsSavesLogOneProviderWarning)
+{
+    ASSERT_EQ(PS::Get().UnlockAchievement("ach-first"), PS::Result::Ok);
+    std::filesystem::permissions(AchievementsStorePath(), kAllWrite, std::filesystem::perm_options::remove);
+    WarningCounter providerWarnings("Local provider");
+
+    EXPECT_EQ(PS::Get().UnlockAchievement("ach-second"), PS::Result::IOError);
+    EXPECT_EQ(PS::Get().SetAchievementProgress("ach-collect", 4, 10), PS::Result::IOError);
+    EXPECT_EQ(providerWarnings.Count(), 1);
+
+    std::filesystem::permissions(AchievementsStorePath(), std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+}
+
+TEST_F(PlatformServicesTest, AGoodAchievementsSaveEndsAFailureSoTheNextFailureWarnsAgain)
+{
+    ASSERT_EQ(PS::Get().UnlockAchievement("ach-first"), PS::Result::Ok);
+    WarningCounter providerWarnings("Local provider");
+    std::filesystem::permissions(AchievementsStorePath(), kAllWrite, std::filesystem::perm_options::remove);
+    EXPECT_EQ(PS::Get().UnlockAchievement("ach-second"), PS::Result::IOError);
+    std::filesystem::permissions(AchievementsStorePath(), std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+    EXPECT_EQ(PS::Get().UnlockAchievement("ach-second"), PS::Result::Ok);
+
+    std::filesystem::permissions(AchievementsStorePath(), kAllWrite, std::filesystem::perm_options::remove);
+    EXPECT_EQ(PS::Get().SetAchievementProgress("ach-collect", 4, 10), PS::Result::IOError);
+    std::filesystem::permissions(AchievementsStorePath(), std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+    EXPECT_EQ(providerWarnings.Count(), 2);
+}
+
+TEST_F(PlatformServicesTest, AFailedAchievementsSaveIsStoredAtShutdown)
+{
+    ASSERT_EQ(PS::Get().UnlockAchievement("ach-first"), PS::Result::Ok);
+    std::filesystem::permissions(AchievementsStorePath(), kAllWrite, std::filesystem::perm_options::remove);
+    EXPECT_EQ(PS::Get().UnlockAchievement("ach-second"), PS::Result::IOError);
+    std::filesystem::permissions(AchievementsStorePath(), std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+
+    ReinitializeServices();
+    PS::AchievementState state;
+    ASSERT_EQ(PS::Get().GetAchievementState("ach-second", state), PS::Result::Ok);
+    EXPECT_TRUE(state.Unlocked);
+}
+
+TEST_F(PlatformServicesTest, AnAchievementsStoreThatCannotBeReadAtStartIsNotReplaced)
+{
+    ASSERT_EQ(PS::Get().UnlockAchievement("ach-first"), PS::Result::Ok);
+    PS::Get().Shutdown();
+    UnreadableFileScope unreadable(AchievementsStorePath());
+    PS::Config config;
+    config.AppName = "PlatformServicesTests";
+    config.SaveRootOverride = TestSaveRoot();
+    ASSERT_EQ(PS::Get().Initialize(config), PS::Result::Ok);
+
+    PS::AchievementState state;
+    EXPECT_EQ(PS::Get().GetAchievementState("ach-first", state), PS::Result::IOError);
+    EXPECT_EQ(PS::Get().UnlockAchievement("ach-second"), PS::Result::IOError);
+    unreadable.Release();
+    EXPECT_EQ(PS::Get().UnlockAchievement("ach-second"), PS::Result::Ok);
+
+    ReinitializeServices();
+    ASSERT_EQ(PS::Get().GetAchievementState("ach-first", state), PS::Result::Ok);
+    EXPECT_TRUE(state.Unlocked) << "a store that could not be read must not be replaced";
+    ASSERT_EQ(PS::Get().GetAchievementState("ach-second", state), PS::Result::Ok);
+    EXPECT_TRUE(state.Unlocked);
+}
+
+TEST_F(PlatformServicesTest, TheNextAchievementsSaveStoresWhatAFailedSaveLeftInMemory)
+{
+    ASSERT_EQ(PS::Get().UnlockAchievement("ach-first"), PS::Result::Ok);
+    std::filesystem::permissions(AchievementsStorePath(), kAllWrite, std::filesystem::perm_options::remove);
+    EXPECT_EQ(PS::Get().UnlockAchievement("ach-second"), PS::Result::IOError);
+    std::filesystem::permissions(AchievementsStorePath(), std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add);
+
+    ASSERT_EQ(PS::Get().SetAchievementProgress("ach-collect", 4, 10), PS::Result::Ok);
+    ReinitializeServices();
+    PS::AchievementState state;
+    ASSERT_EQ(PS::Get().GetAchievementState("ach-second", state), PS::Result::Ok);
+    EXPECT_TRUE(state.Unlocked);
+    ASSERT_EQ(PS::Get().GetAchievementState("ach-collect", state), PS::Result::Ok);
+    EXPECT_EQ(state.Current, 4u);
+}
+
+TEST_F(PlatformServicesTest, AnAchievementsStoreLineWithANonNumberFieldIsSkipped)
+{
+    { std::ofstream(AchievementsStorePath(), std::ios::binary) << "1|x|10|ach-bad\n1|3|3|ach-good\n"; }
+    ReinitializeServices();
+    PS::AchievementState state;
+    ASSERT_EQ(PS::Get().GetAchievementState("ach-bad", state), PS::Result::Ok);
+    EXPECT_FALSE(state.Unlocked);
+    ASSERT_EQ(PS::Get().GetAchievementState("ach-good", state), PS::Result::Ok);
+    EXPECT_TRUE(state.Unlocked);
+}
+#endif
 
 TEST_F(PlatformServicesTest, CommitRejectsInvalidSlotName)
 {

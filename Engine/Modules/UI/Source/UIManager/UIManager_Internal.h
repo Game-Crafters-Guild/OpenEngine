@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory_resource>
@@ -18,6 +20,7 @@
 #include <vector>
 
 #if defined(GE_HAVE_YOGA) && GE_HAVE_YOGA
+#include "UI/Layout/YogaLayout.h"
 #include <yoga/Yoga.h>
 #endif
 
@@ -47,7 +50,7 @@ struct GameEngine::UIManager::CascadeShareCache
     {
         // Verification key. Sheet identity is the interned PersistentSheetSetId
         // (stable for the pass and identical for identical sheet lists), NOT
-        // the ctx.flatSheets span pointer — that thread_local grows mid-pass
+        // the ctx.flatSheets span pointer — that table grows mid-pass
         // and a reallocated address could theoretically alias a freed one.
         UIElement* Parent = nullptr;
         const std::type_info* Type = nullptr;
@@ -207,29 +210,29 @@ struct ScopedSectionTimer
 
 // Per-frame shared mutable state for methods extracted from Update().
 // Constructed on Update()'s stack after the stylesheet setup block (~line 1650).
-// Holds only references to thread_local or stack-local data -- no ownership.
+// Holds only references to Update()'s locals, most of them on its scratch scope -- no ownership.
 struct UpdateContext
 {
     // Stylesheet resolution (flat table for per-element sheet sets)
-    std::vector<const GameEngine::Stylesheet*>& flatSheets;
+    std::pmr::vector<const GameEngine::Stylesheet*>& flatSheets;
     // Step 4: parallel-indexed handles. Mirrors flatSheets so the
     // interner's Intern() (which now takes handle spans) can be fed
     // from the full-rebuild's per-element resolved sheet set without
     // rebuilding handles from scratch. flatHandles[i].get() ==
     // flatSheets[i] is an invariant.
     std::vector<GameEngine::StylesheetHandle>& flatHandles;
-    std::vector<const GameEngine::StylesheetRuleIndex*>& flatIndices;
-    std::vector<SheetSetRef>& sheetSetRefs;
-    std::vector<GameEngine::StylesheetHandle>& rootSheets;
+    std::pmr::vector<const GameEngine::StylesheetRuleIndex*>& flatIndices;
+    std::pmr::vector<SheetSetRef>& sheetSetRefs;
+    std::pmr::vector<GameEngine::StylesheetHandle>& rootSheets;
     int32_t rootSheetSetIdx = -1;
 
     // Stylesheet analysis (populated during tree build)
-    std::unordered_set<const GameEngine::Stylesheet*>& analysisSheets;
+    std::pmr::unordered_set<const GameEngine::Stylesheet*>& analysisSheets;
     uint64_t& analysisSheetHash;
 
     // Typed node lists (rebuilt after each tree build)
-    std::vector<GameEngine::ScrollView*>& scrollViews;
-    std::vector<LayoutOverridePatchRec>& layoutOverrideNodes;
+    std::pmr::vector<GameEngine::ScrollView*>& scrollViews;
+    std::pmr::vector<LayoutOverridePatchRec>& layoutOverrideNodes;
 
     // Per-frame dirty counters (references to Update() locals)
     uint32_t& dirtyStyleSeen;
@@ -320,6 +323,12 @@ struct UpdateContext
     // References to vectors on Update's scratch scope.
     std::pmr::vector<GameEngine::UIElement*>& hoverLeft;
     std::pmr::vector<GameEngine::UIElement*>& hoverEntered;
+
+    // Yoga build scratch on Update's scope. BuildYogaRecursive keeps each node's ordered children
+    // above the stack's entry size; CollectYogaInputs merges one element's local sheets at a time.
+    std::pmr::vector<GameEngine::UILayout::YogaAdapter::ChildWithOrder>& orderedChildren;
+    std::pmr::vector<const GameEngine::Stylesheet*>& mergedSheets;
+    std::pmr::vector<GameEngine::StylesheetHandle>& mergedHandles;
 
     // Event dispatch outputs.
     uint64_t treeGenBeforeEvents = 0;
@@ -412,6 +421,87 @@ inline ContentBox ComputeContentBox(float elX, float elY, float elW, float elH,
     };
 }
 
+// Appends the children of `parent` to `out` in paint order. An element paints
+// before its children, and a z-index orders an element only among its siblings;
+// equal values keep tree order. The paint and the pointer hit test both use it.
+template <typename ElementVector>
+inline void AppendChildrenInPaintOrder(const GameEngine::UIElement& parent, ElementVector& out)
+{
+    const size_t base = out.size();
+    bool needsSort = false;
+    for (const auto& child : parent.GetChildren())
+    {
+        out.push_back(child.get());
+        if (child->GetResolvedStyle().Layout.ZIndex != 0)
+            needsSort = true;
+    }
+    if (!needsSort)
+        return;
+    std::stable_sort(out.begin() + static_cast<std::ptrdiff_t>(base), out.end(),
+                     [](const GameEngine::UIElement* first, const GameEngine::UIElement* second) {
+                         return first->GetResolvedStyle().Layout.ZIndex < second->GetResolvedStyle().Layout.ZIndex;
+                     });
+}
+
+// Visits deferred overlays in paint order: those that the main tree walk found,
+// lowest layer first, then each overlay found while an overlay paints, in the
+// order found, whatever its layer. The paint and the pointer hit test both use it.
+template <typename OverlayVector, typename VisitOverlay>
+inline void VisitOverlaysInPaintOrder(OverlayVector& overlays, VisitOverlay&& visit)
+{
+    using Overlay = typename OverlayVector::value_type;
+    std::stable_sort(overlays.begin(), overlays.end(), [](const Overlay& first, const Overlay& second) {
+        return static_cast<uint8_t>(first.Layer) < static_cast<uint8_t>(second.Layer);
+    });
+    // Indexed, and the entry copied: a visit can append to `overlays`.
+    for (size_t index = 0; index < overlays.size(); ++index)
+    {
+        const Overlay overlay = overlays[index];
+        visit(overlay);
+    }
+}
+
+// Padding-box mask rect for every overflow clip slot: the element rect
+// inset by its border (scale = physical px per CSS-logical px). Shared by
+// first emission and the drain's slot rewrite so the mask never changes
+// shape between the two.
+inline void InsetToPaddingBox(const GameEngine::Box4& borderWidth, float scale,
+                              float& x, float& y, float& w, float& h)
+{
+    const float bL = borderWidth.Left * scale;
+    const float bT = borderWidth.Top * scale;
+    x += bL;
+    y += bT;
+    w = std::max(0.0f, w - bL - borderWidth.Right * scale);
+    h = std::max(0.0f, h - bT - borderWidth.Bottom * scale);
+}
+
+// Chrome pixel-snaps every painted box: each edge lands on the nearest device-pixel gridline (round, half away from
+// zero) and the extent is the difference of the snapped edges. Layout stays on the 1/64 grid; only paint snaps.
+// BorderEdgeSnapTests pins the rules against the fixtures in Engine/Modules/UI/Tests/ChromeReference/border-edge.
+inline void SnapPaintRect(float& x, float& y, float& w, float& h)
+{
+    const float x1 = std::round(x + w);
+    const float y1 = std::round(y + h);
+    x = std::round(x);
+    y = std::round(y);
+    w = std::max(0.0f, x1 - x);
+    h = std::max(0.0f, y1 - y);
+}
+
+// The width in which a text input's text at rest paints whole: the text starts at the content box's left edge, and
+// the self-clip masks it at the padding box snapped to whole device pixels, so the text may run through the right
+// padding. elX and elW are physical px of the element's absolute layout box; cs is the content scale.
+inline float RestingTextRoom(float elX, float elW, const GameEngine::Box4& usedPadding,
+                             const GameEngine::Box4& borderWidth, float cs)
+{
+    const ContentBox content = ComputeContentBox(elX, 0.0f, elW, 0.0f, usedPadding, borderWidth, cs);
+    float maskX = elX, maskY = 0.0f, maskW = elW, maskH = 0.0f;
+    InsetToPaddingBox(borderWidth, cs, maskX, maskY, maskW, maskH);
+    SnapPaintRect(maskX, maskY, maskW, maskH);
+    return std::max(0.0f, maskX + maskW - content.X);
+}
+
 // Merge local stylesheet handles into an output sheet list (append-or-move-to-end).
 template <typename HandleVec>
 inline void MergeSheets(std::vector<const GameEngine::Stylesheet*>& outSheets,
@@ -438,7 +528,7 @@ inline void MergeSheets(std::vector<const GameEngine::Stylesheet*>& outSheets,
 // Step 4: handle-vector variant. Same dedup-by-pointer-identity, but
 // returns a handle vector so the result keeps the Stylesheets alive.
 template <typename HandleVec>
-inline void MergeSheetsHandles(std::vector<GameEngine::StylesheetHandle>& outHandles,
+inline void MergeSheetsHandles(std::pmr::vector<GameEngine::StylesheetHandle>& outHandles,
                                const HandleVec& localHandles)
 {
     for (const auto& sh : localHandles)

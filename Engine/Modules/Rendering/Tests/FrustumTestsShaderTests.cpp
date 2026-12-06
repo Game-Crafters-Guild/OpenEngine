@@ -9,17 +9,23 @@
 #include "Mathematics/MatrixOps.h"
 #include "Rendering/Common/Frustum.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <initializer_list>
 
 namespace FrustumTestsShader
 {
 using namespace GameEngine::GlslShim;
+// GLSL's out qualifier on an array parameter: C++ writes the array through its pointer.
+#define out
 #include "FrustumTestsExtracted.h"
+#undef out
 } // namespace FrustumTestsShader
 
 namespace
 {
+using GameEngine::GlslShim::mat4;
 using GameEngine::GlslShim::vec3;
 using GameEngine::GlslShim::vec4;
 using GameEngine::Mathematics::Matrix4x4;
@@ -86,23 +92,55 @@ bool StrictCornerBoxOutside(vec3 boxMin, vec3 boxMax, const Planes& planes)
 }
 
 // A camera above the ground that looks down a long view, reverse-Z, near 0.5 m and far 500 m.
-Planes PerspectiveViewPlanes()
+Matrix4x4 PerspectiveViewProjection()
 {
     const Matrix4x4 view = GameEngine::Mathematics::MakeLookAtLH(Vector3(3.0f, 2.0f, -7.0f), Vector3(10.0f, 0.0f, 40.0f),
                                                                  Vector3(0.0f, 1.0f, 0.0f));
     const Matrix4x4 perspective = GameEngine::Mathematics::MakePerspectiveLH_ZO_ReverseZ(
         GameEngine::Mathematics::ToRadians(60.0f), 16.0f / 9.0f, 0.5f, 500.0f);
-    return ExtractPlanes(perspective * view);
+    return perspective * view;
+}
+
+Planes PerspectiveViewPlanes()
+{
+    return ExtractPlanes(PerspectiveViewProjection());
 }
 
 // A shadow cascade's orthographic light view, reverse-Z.
-Planes OrthographicLightPlanes()
+Matrix4x4 OrthographicLightViewProjection()
 {
     const Matrix4x4 lightView = GameEngine::Mathematics::MakeLookAtLH(
         Vector3(0.0f, 100.0f, 0.0f), Vector3(20.0f, 0.0f, 30.0f), Vector3(0.0f, 1.0f, 0.0f));
     const Matrix4x4 orthographic =
         GameEngine::Mathematics::MakeOrthographicLH_ZO_ReverseZ(-50.0f, 50.0f, -30.0f, 30.0f, 0.1f, 200.0f);
-    return ExtractPlanes(orthographic * lightView);
+    return orthographic * lightView;
+}
+
+Planes OrthographicLightPlanes()
+{
+    return ExtractPlanes(OrthographicLightViewProjection());
+}
+
+// The perspective view with its depth row replaced by a tilted clip plane, as a planar mirror's oblique
+// projection replaces it: the near and far planes then lean away from the view axis.
+Matrix4x4 ObliqueMirrorViewProjection()
+{
+    Matrix4x4 viewProjection = PerspectiveViewProjection();
+    const vec4 tiltedRow(0.05f, 0.9f, 0.3f, -1.5f);
+    for (int column = 0; column < 4; ++column)
+        viewProjection[column][2] = tiltedRow[column];
+    return viewProjection;
+}
+
+// The shader's own plane producer on `viewProjection`.
+Planes ShaderPlanes(const Matrix4x4& viewProjection)
+{
+    const float* data = viewProjection.Data();
+    const mat4 shaderMatrix(vec4(data[0], data[1], data[2], data[3]), vec4(data[4], data[5], data[6], data[7]),
+                            vec4(data[8], data[9], data[10], data[11]), vec4(data[12], data[13], data[14], data[15]));
+    Planes planes;
+    FrustumTestsShader::FrustumPlanesFromViewProjection(shaderMatrix, planes.data());
+    return planes;
 }
 
 bool SphereOutside(vec3 center, float radius, Planes planes)
@@ -237,6 +275,49 @@ TEST(FrustumTestsShader, VerdictsEqualTheCppTwinsOnEveryFixture)
     EXPECT_EQ(aabbMismatches, 0);
     EXPECT_EQ(sphereMismatches, 0);
     EXPECT_GT(aabbCulled, 0);
+}
+
+// The producer gives the planes of ExtractFrustumPlanes before their normalization: the same plane
+// once scaled to a unit normal, and the same side for every point of a grid.
+TEST(FrustumTestsShader, PlanesFromViewProjectionAreThePlanesOfExtractFrustumPlanes)
+{
+    constexpr float kPlaneTolerance = 1.0e-5f;
+    // A point this close to a plane can fall on either side through rounding alone.
+    constexpr float kSideTolerance = 1.0e-3f;
+    for (const Matrix4x4& viewProjection :
+         {PerspectiveViewProjection(), OrthographicLightViewProjection(), ObliqueMirrorViewProjection()})
+    {
+        const Planes produced = ShaderPlanes(viewProjection);
+        const Planes extracted = ExtractPlanes(viewProjection);
+        int sidesCompared = 0;
+        int sidesDiffering = 0;
+        for (int planeIndex = 0; planeIndex < 6; ++planeIndex)
+        {
+            const vec4& plane = produced[planeIndex];
+            const float normalLength = std::sqrt(plane.x * plane.x + plane.y * plane.y + plane.z * plane.z);
+            ASSERT_GT(normalLength, 0.0f) << "plane " << planeIndex;
+            EXPECT_NEAR(plane.x / normalLength, extracted[planeIndex].x, kPlaneTolerance) << "plane " << planeIndex;
+            EXPECT_NEAR(plane.y / normalLength, extracted[planeIndex].y, kPlaneTolerance) << "plane " << planeIndex;
+            EXPECT_NEAR(plane.z / normalLength, extracted[planeIndex].z, kPlaneTolerance) << "plane " << planeIndex;
+            EXPECT_NEAR(plane.w / normalLength, extracted[planeIndex].w, kPlaneTolerance * std::max(1.0f, std::abs(extracted[planeIndex].w)))
+                << "plane " << planeIndex;
+            for (int x = -200; x <= 600; x += 50)
+                for (int y = -200; y <= 600; y += 50)
+                    for (int z = -200; z <= 600; z += 50)
+                    {
+                        const vec3 point(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+                        const float producedSide = dot(point, vec3(plane.x, plane.y, plane.z)) + plane.w;
+                        const float extractedSide =
+                            dot(point, vec3(extracted[planeIndex].x, extracted[planeIndex].y, extracted[planeIndex].z)) + extracted[planeIndex].w;
+                        if (std::abs(extractedSide) < kSideTolerance)
+                            continue;
+                        ++sidesCompared;
+                        sidesDiffering += (producedSide >= 0.0f) != (extractedSide >= 0.0f) ? 1 : 0;
+                    }
+        }
+        EXPECT_EQ(sidesDiffering, 0);
+        EXPECT_GT(sidesCompared, 0);
+    }
 }
 
 TEST(FrustumTestsShader, SphereThatTouchesAPlaneIsKept)

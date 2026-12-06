@@ -8,19 +8,27 @@
 #include "EditorChangeNotifications.h"
 #include "InspectorRegistry.h"
 #include "Inspectors/LightInspector.h"
+#include "Input/KeyCodes.h"
+#include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/LuxText.h"
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Slider.h"
+#include "UI/Controls/TextField.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
+#include "UIElementSearch.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
-#include <string_view>
+#include <optional>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -28,15 +36,8 @@ using namespace GameEngine;
 namespace
 {
 
-Label* FindLabel(UIElement& element, std::string_view text)
-{
-    if (auto* label = dynamic_cast<Label*>(&element); label && label->GetText() == text)
-        return label;
-    for (const auto& child : element.GetChildren())
-        if (Label* label = FindLabel(*child, text))
-            return label;
-    return nullptr;
-}
+using EditorTesting::FindFirst;
+using EditorTesting::FindLabel;
 
 class LightInspectorColorResetTests : public ::testing::TestWithParam<bool>
 {
@@ -121,6 +122,79 @@ INSTANTIATE_TEST_SUITE_P(WithAndWithoutUndo, LightInspectorColorResetTests, ::te
                          [](const ::testing::TestParamInfo<bool>& info) {
                              return info.param ? "WithUndo" : "WithoutUndo";
                          });
+
+class LightInspectorColorPickerTests : public ::testing::TestWithParam<bool>
+{
+protected:
+    void SetUp() override
+    {
+        Components::Light light{};
+        light.Type = Components::LightType::Ambient;
+        Entity = World.Create(light).GetHandle();
+        RegisterLightInspector();
+        InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector<Components::Light>();
+        ASSERT_NE(inspector, nullptr);
+        InspectorContext context{};
+        context.Parent = &Root;
+        context.World = &World;
+        context.Entity = Entity;
+        context.Undo = &Undo;
+        context.ChangeNotifications = &Notifications;
+        context.OpenColorPickerWindow = [this](std::uint32_t, float, ColorPickerCallbacks callbacks)
+        {
+            Picker = std::move(callbacks);
+        };
+        (*inspector)(context);
+        Label* value = FindLabel(Root, "(1.00, 1.00, 1.00)");
+        ASSERT_NE(value, nullptr);
+        UIEvent press{};
+        press.Id = kEventMouseDown;
+        press.Button = 0;
+        value->DispatchEvent(press);
+        ASSERT_TRUE(Picker.has_value());
+    }
+
+    ECS::World World;
+    ECS::EntityHandle Entity;
+    Editor::UndoRedoService Undo;
+    Editor::EditorChangeNotifications Notifications;
+    UIElement Root;
+    std::optional<ColorPickerCallbacks> Picker;
+};
+
+TEST_P(LightInspectorColorPickerTests, ResumesAfterSettlementAndInspectorRebuild)
+{
+    Picker->onValueChanging(0xFFFF0000u, 1.0f);
+    Undo.CommitPendingEdit();
+    ASSERT_EQ(Undo.GetUndoCount(), 1u);
+    Root.RemoveAllChildren();
+
+    if (GetParam())
+    {
+        Picker->onApply(0xFF00FF00u, 1.0f);
+        Undo.CommitPendingEdit();
+        EXPECT_FLOAT_EQ(World.GetComponent<Components::Light>(Entity)->Color[1], 1.0f);
+        ASSERT_EQ(Undo.GetUndoCount(), 2u);
+        Undo.Undo();
+        EXPECT_FLOAT_EQ(World.GetComponent<Components::Light>(Entity)->Color[0], 1.0f);
+        EXPECT_FLOAT_EQ(World.GetComponent<Components::Light>(Entity)->Color[1], 0.0f);
+        Undo.Redo();
+        EXPECT_FLOAT_EQ(World.GetComponent<Components::Light>(Entity)->Color[1], 1.0f);
+    }
+    else
+    {
+        Picker->onValueChanging(0xFF00FF00u, 1.0f);
+        EXPECT_FLOAT_EQ(World.GetComponent<Components::Light>(Entity)->Color[1], 1.0f);
+        Picker->onCancel();
+        EXPECT_FLOAT_EQ(World.GetComponent<Components::Light>(Entity)->Color[0], 1.0f);
+        EXPECT_FLOAT_EQ(World.GetComponent<Components::Light>(Entity)->Color[1], 0.0f);
+        EXPECT_FALSE(Undo.HasPendingEdit());
+        ASSERT_EQ(Undo.GetUndoCount(), 1u);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(AfterSave, LightInspectorColorPickerTests, ::testing::Bool(),
+    [](const ::testing::TestParamInfo<bool>& info) { return info.param ? "Apply" : "Cancel"; });
 
 TEST(LightInspectorLayoutTests, TemperatureControlsStaySynchronizedAndCommitOneUndoEntry)
 {
@@ -216,5 +290,144 @@ TEST(LightInspectorLayoutTests, SkyDrivenIntensityReadoutRefreshesWithoutRebuild
     EXPECT_EQ(value->GetText(), FormatLux(2500.0f));
     EXPECT_EQ(field->GetChildren()[0].get(), value);
 }
+
+// A number row of the light inspector that the shared typed rows build, by its label and the value it reads.
+struct LightNumberRow
+{
+    const char* TestName = "";
+    const char* Label = "";
+    const char* Typed = "";
+    double TypedValue = 0.0;
+    double (*Read)(const Components::Light& light) = nullptr;
+};
+
+double LightIntensity(const Components::Light& light)
+{
+    return light.Intensity;
+}
+
+double LightCascadeCount(const Components::Light& light)
+{
+    return light.CascadeCount;
+}
+
+const LightNumberRow kLightNumberRows[] = {
+    {"IntensityFloatRow", "Intensity", "5", 5.0, &LightIntensity},
+    {"CascadeCountIntRow", "Cascade Count", "3", 3.0, &LightCascadeCount},
+};
+
+// Two directional lights whose values differ in every row, with the first light as the primary entity.
+class LightInspectorNumberRowTests : public ::testing::TestWithParam<LightNumberRow>
+{
+protected:
+    void Render()
+    {
+        for (const uint32_t index : {1u, 2u})
+        {
+            Components::Light light{};
+            light.Type = Components::LightType::Directional;
+            light.Intensity = static_cast<float>(index);
+            light.CascadeCount = index;
+            Entities.push_back(World.Create(light).GetHandle());
+            StartValues.push_back(Read(Entities.back()));
+        }
+        RegisterLightInspector();
+        InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector<Components::Light>();
+        ASSERT_NE(inspector, nullptr);
+        InspectorContext context{};
+        context.Parent = &Root;
+        context.World = &World;
+        context.Entity = Entities.front();
+        context.Entities = Entities;
+        context.Undo = &Undo;
+        (*inspector)(context);
+
+        RowLabel = FindLabel(Root, GetParam().Label);
+        ASSERT_NE(RowLabel, nullptr) << "no row " << GetParam().Label;
+        TextEditor = FindFirst<TextInput>(*RowLabel->GetParent()->GetParent());
+        ASSERT_NE(TextEditor, nullptr);
+        Field = TextEditor->GetParent();
+        ShownAtStart = TextEditor->GetValue();
+    }
+
+    double Read(ECS::EntityHandle entity) const { return GetParam().Read(*World.GetComponent<Components::Light>(entity)); }
+
+    void TearDown() override { InspectorDrag::ClearLabelDragState(); }
+
+    static void Dispatch(UIElement& element, EventId id, float x = 0.0f)
+    {
+        UIEvent event{};
+        event.Id = id;
+        event.Button = 0;
+        event.X = x;
+        element.DispatchEvent(event);
+    }
+
+    // Focus as the user gives it: the field selects its whole text, so typed characters replace it.
+    void FocusAndType()
+    {
+        Dispatch(*Field, kEventFocusIn);
+        for (const char letter : std::string(GetParam().Typed))
+            TextEditor->OnChar(static_cast<unsigned int>(letter));
+    }
+
+    ECS::World World;
+    Editor::UndoRedoService Undo;
+    UIElement Root;
+    std::vector<ECS::EntityHandle> Entities;
+    std::vector<double> StartValues;
+    std::string ShownAtStart;
+    Label* RowLabel = nullptr;
+    UIElement* Field = nullptr;
+    TextInput* TextEditor = nullptr;
+};
+
+TEST_P(LightInspectorNumberRowTests, EscapeAfterTypingKeepsEachValueAndAddsNoStep)
+{
+    ASSERT_NO_FATAL_FAILURE(Render());
+    FocusAndType();
+    for (const ECS::EntityHandle entity : Entities)
+        EXPECT_EQ(Read(entity), GetParam().TypedValue) << "typing previews into every light";
+
+    TextEditor->OnKey(Input::kKeyCode_Escape, 0, nullptr);
+    Dispatch(*Field, kEventFocusOut);
+
+    for (std::size_t index = 0; index < Entities.size(); ++index)
+        EXPECT_EQ(Read(Entities[index]), StartValues[index]) << "light " << index;
+    EXPECT_EQ(TextEditor->GetValue(), ShownAtStart);
+    EXPECT_EQ(Undo.GetUndoCount(), 0u);
+}
+
+TEST_P(LightInspectorNumberRowTests, ALabelDragThenEscapeKeepsEachValueAndAddsNoStep)
+{
+    constexpr float kDragDistancePx = 40.0f;
+    ASSERT_NO_FATAL_FAILURE(Render());
+    Dispatch(*RowLabel, kEventMouseDown);
+    Dispatch(*RowLabel, kEventMouseMove, kDragDistancePx);
+    ASSERT_EQ(Read(Entities[0]), Read(Entities[1])) << "the drag previews into every light";
+
+    Dispatch(*RowLabel, kEventMouseCancel);
+
+    for (std::size_t index = 0; index < Entities.size(); ++index)
+        EXPECT_EQ(Read(Entities[index]), StartValues[index]) << "light " << index;
+    EXPECT_EQ(TextEditor->GetValue(), ShownAtStart);
+    EXPECT_EQ(Undo.GetUndoCount(), 0u);
+}
+
+TEST_P(LightInspectorNumberRowTests, EnterAfterTypingWritesTheValueToEachLightAsOneStep)
+{
+    ASSERT_NO_FATAL_FAILURE(Render());
+    FocusAndType();
+
+    TextEditor->OnKey(Input::kKeyCode_Enter, 0, nullptr);
+    Dispatch(*Field, kEventFocusOut);
+
+    for (const ECS::EntityHandle entity : Entities)
+        EXPECT_EQ(Read(entity), GetParam().TypedValue);
+    EXPECT_EQ(Undo.GetUndoCount(), 1u);
+}
+
+INSTANTIATE_TEST_SUITE_P(EachTypedRowKind, LightInspectorNumberRowTests, ::testing::ValuesIn(kLightNumberRows),
+    [](const ::testing::TestParamInfo<LightNumberRow>& info) { return std::string(info.param.TestName); });
 
 } // namespace

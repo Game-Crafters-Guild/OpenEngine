@@ -1,6 +1,8 @@
 #include "Diagnostics/FramePhase/FramePhaseRecorder.h"
 
 #include "ECS/SystemWaveTrace.h"
+#include "ECSModules/Rendering/RenderingLoop.h"
+#include "ECSModules/Rendering/Systems/RenderExtractionStats.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Rendering/Core/Device.h"
@@ -24,7 +26,6 @@ void CopyRenderServicesStats(const Engine::Renderer::RenderServices& services, F
     const auto& timeline = services.GetRenderTimelineStats();
     sample.SortMs = Ms(timeline.SortMs);
     sample.BucketerScheduleMs = Ms(timeline.BucketerScheduleMs);
-    sample.ExtractionMs = Ms(services.GetRenderExtractionStats().TotalMs);
 }
 
 void CopyRenderGraphStats(const Rendering::RenderGraph::RGFrame& frame, FramePhaseHistory::Sample& sample)
@@ -105,6 +106,11 @@ void FramePhaseRecorder::RecordPreviousFrame(const FrameInputs& inputs)
     CopySceneView(inputs, sample);
     if (inputs.Services)
         CopyRenderServicesStats(*inputs.Services, sample);
+    if (inputs.RenderLoop)
+    {
+        if (const Engine::Renderer::RenderExtractionStats* extraction = inputs.RenderLoop->GetExtractionStats())
+            sample.ExtractionMs = Ms(extraction->TotalMs);
+    }
     if (inputs.MainFrame)
         CopyRenderGraphStats(*inputs.MainFrame, sample);
     if (inputs.MainDevice)

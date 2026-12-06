@@ -34,7 +34,9 @@ internal class Program
 {
 	// Shared parse options instance — must be the same object across all syntax trees
 	// and generator driver invocations to avoid Roslyn's "Inconsistent language versions" error.
-	private static readonly CSharpParseOptions s_ParseOptions = new(LanguageVersion.Preview);
+	// The language `dotnet build` picks for the script target framework (kScriptTargetFramework,
+	// net10.0) when the csproj sets no LangVersion: C# 9 + (major - 5). A test asserts the framework.
+	private static readonly CSharpParseOptions s_ParseOptions = new(LanguageVersion.CSharp14);
 	private static string GetLogPath()
 	{
 		var editorLog = Environment.GetEnvironmentVariable("GE_LOGFILE");
@@ -393,6 +395,15 @@ internal class Program
 		return candidates;
 	}
 
+	/// <summary>
+	/// True when <paramref name="path"/> is a build of the assembly the request compiles. A compile never
+	/// references such a file: it can only repeat the sources' own types, and a corrupt copy (CS0009) would
+	/// fail the one compile that replaces it.
+	/// </summary>
+	private static bool IsBuildOfAssembly(string path, string? assemblyName) =>
+		!string.IsNullOrWhiteSpace(assemblyName) &&
+		string.Equals(Path.GetFileNameWithoutExtension(path), assemblyName, StringComparison.OrdinalIgnoreCase);
+
 	private static string BuildReferenceCacheKey(string bclKey, string? engineBinDir, List<string>? engineCandidates, List<string>? extraReferences)
 	{
 		var sb = new StringBuilder(512);
@@ -474,8 +485,9 @@ internal class Program
 		var sw = System.Diagnostics.Stopwatch.StartNew();
 		string? engineBinDir = ResolveEngineBinDir(request);
 		var engineCandidates = engineBinDir is not null ? EnumerateEngineReferenceCandidates(engineBinDir, request.ScriptSurface) : null;
+		engineCandidates?.RemoveAll(p => IsBuildOfAssembly(p, request.AssemblyName));
 		var extraReferences = (request.References ?? Array.Empty<string>())
-			.Where(p => !string.IsNullOrEmpty(p))
+			.Where(p => !string.IsNullOrEmpty(p) && !IsBuildOfAssembly(p, request.AssemblyName))
 			.ToList();
 		string tfm = string.IsNullOrEmpty(request.Tfm) ? "net10.0" : request.Tfm!;
 		var targetingPack = GetTargetingPackFiles(tfm);

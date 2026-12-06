@@ -79,6 +79,26 @@ TEST(ProjectStartupScene, TheFirstBuildSceneWinsThenTheStartupSceneThenTheLastOp
     fs::remove_all(project, ec);
 }
 
+// A name that ends in .backup.scene, in any letter case, is an ordinary scene name: as the first build scene,
+// that scene is the startup scene.
+TEST(ProjectStartupScene, ABuildSceneNamedLikeABackupInAnotherCaseIsTheStartupScene)
+{
+    const fs::path project = MakeScratchRoot("ge_startup_backup_case");
+    WriteFile(project / "Assets" / "Scenes" / "Level.BACKUP.scene", "{}");
+    WriteFile(project / "Assets" / "Scenes" / "Startup.scene", "{}");
+
+    ProjectStartupSceneCandidates candidates;
+    candidates.GlobalBuildScenes = {"Scenes/Level.BACKUP.scene"};
+    candidates.StartupScene = "Scenes/Startup.scene";
+
+    const auto scene = ResolveProjectStartupScene(project, candidates);
+    ASSERT_TRUE(scene.has_value());
+    EXPECT_EQ(scene->filename(), "Level.BACKUP.scene");
+
+    std::error_code ec;
+    fs::remove_all(project, ec);
+}
+
 // The reported case: the last scene the editor opened belongs to the previous project, which
 // must not count as this project's.
 TEST(ProjectStartupScene, AnotherProjectsRecentSceneIsNotThisProjectsStartupScene)
@@ -154,13 +174,28 @@ TEST(ProjectStartupScene, ANewProjectNamesItsGameConfigSceneOverItsOtherScenes)
     fs::remove_all(project, ec);
 }
 
+// A scene file named like a backup beside the only other scene is a second scene, so a new project that names
+// no startup scene gets none; its game.config scene still wins.
+TEST(ProjectStartupScene, ASceneNamedLikeABackupBesideTheOnlySceneIsASecondScene)
+{
+    const fs::path project = MakeScratchRoot("ge_startup_backup_beside");
+    WriteFile(project / "Assets" / "Scenes" / "Main.scene", "{}");
+    WriteFile(project / "Assets" / "Scenes" / "Main.backup.scene", "{}");
+    EXPECT_EQ(FindNewProjectStartupScene(project), "") << "two scenes and no game.config name none";
+
+    WriteFile(project / "game.config", R"({"gameName": "Demo", "startupScene": "Scenes/Main.scene"})");
+    EXPECT_EQ(FindNewProjectStartupScene(project), "Scenes/Main.scene");
+
+    std::error_code ec;
+    fs::remove_all(project, ec);
+}
+
 // Creating a project from a template whose only scene is not named anywhere stamps that scene as
 // project.startupScene, so the new project opens on it.
 TEST(ProjectStartupScene, CreatingAProjectFromATemplateStampsItsStartupScene)
 {
     const fs::path root = MakeScratchRoot("ge_startup_create");
     WriteFile(root / "templates" / "basic" / "Assets" / "Scenes" / "Main.scene", "{}");
-    WriteFile(root / "templates" / "basic" / "Assets" / "Scenes" / "Main.backup.scene", "{}");
     fs::create_directories(root / "user");
     const ScopedEditorUserDataRoot userDataRoot(root / "user");
 

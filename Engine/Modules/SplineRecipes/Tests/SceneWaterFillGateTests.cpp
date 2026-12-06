@@ -72,7 +72,7 @@ bool SampleGround(const GameEngine::TerrainECS::SurfaceHeightQuery& query, GameE
                   GameEngine::float32 worldZ, GameEngine::float32& outY)
 {
     GameEngine::TerrainECS::SurfaceHeightSample sample;
-    if (!query.SampleHeight(GameEngine::Mathematics::Vector3{worldX, 0.0f, worldZ},
+    if (!query.SampleHeight(GameEngine::Mathematics::WorldPosition{worldX, 0.0, worldZ},
                             GameEngine::TerrainECS::SurfaceHeightPolicy::RequireFinest, sample))
         return false;
     outY = sample.Height;
@@ -152,7 +152,7 @@ std::string EntityLabel(World& world, EntityHandle e)
 {
     if (const auto* name = world.GetComponent<Components::Name>(e))
         return std::string(name->View());
-    return "entity " + std::to_string(e.id);
+    return "entity " + e.ToString();
 }
 
 Vector3 NormalizedOr(const Vector3& v, const Vector3& fallback)
@@ -257,8 +257,8 @@ RefusalField SolveRefusalField(const std::vector<SG::SplineStripStation>& statio
     }
     const float32 reach = std::max(0.0f, recipe.MaxHalfWidth);
     const float32 margin = reach + std::max(spacingX, spacingZ) * 2.0f;
-    const float32 originX = terrain.FootprintOriginX();
-    const float32 originZ = terrain.FootprintOriginZ();
+    const float32 originX = terrain.Footprint().X;
+    const float32 originZ = terrain.Footprint().Y;
     const int32 firstX = static_cast<int32>(std::floor((minX - margin - originX) / spacingX));
     const int32 lastX = static_cast<int32>(std::ceil((maxX + margin - originX) / spacingX));
     const int32 firstZ = static_cast<int32>(std::floor((minZ - margin - originZ) / spacingZ));
@@ -280,7 +280,7 @@ RefusalField SolveRefusalField(const std::vector<SG::SplineStripStation>& statio
             const float32 wx = out.Grid.WorldX(cx);
             const float32 wz = out.Grid.WorldZ(cz);
             const uint32 index = out.Grid.Index(cx, cz);
-            if (!terrain.ContainsXZ(wx, wz) || !SampleGround(terrain, wx, wz, out.Heights[index]))
+            if (!terrain.ContainsXZ({wx, 0.0, wz}) || !SampleGround(terrain, wx, wz, out.Heights[index]))
                 out.Heights[index] = 1.0e9f;
         }
     out.Grid.Heights = out.Heights;
@@ -732,7 +732,7 @@ TEST_F(SceneWaterFillGate, GroundUnderEveryControlPoint)
     LoadAndBake();
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
 
-    const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(m_World, Vector3{});
+    const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(m_World, GameEngine::Mathematics::WorldPosition{});
     ASSERT_TRUE(terrain.IsValid());
 
     auto* splines = SplineECS::SplineService::TryGet();
@@ -780,12 +780,12 @@ TEST_F(SceneWaterFillGate, ReliefMapAndSeaBand)
     LoadAndBake();
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
 
-    const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(m_World, Vector3{});
+    const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(m_World, GameEngine::Mathematics::WorldPosition{});
     ASSERT_TRUE(terrain.IsValid());
 
     const float32 step = EnvUint("GE_SCENE_WATER_GATE_MAP_STEP", 16u) * 1.0f;
-    const float32 minX = terrain.FootprintOriginX();
-    const float32 minZ = terrain.FootprintOriginZ();
+    const float32 minX = terrain.Footprint().X;
+    const float32 minZ = terrain.Footprint().Y;
     const float32 sizeX = terrain.FootprintSizeX();
     const float32 sizeZ = terrain.FootprintSizeZ();
     const int32 countX = static_cast<int32>(sizeX / step) + 1;
@@ -851,7 +851,7 @@ TEST_F(SceneWaterFillGate, TheLandAboveTheSeaRollsRatherThanBristles)
     LoadAndBake();
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
 
-    const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(m_World, Vector3{});
+    const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(m_World, GameEngine::Mathematics::WorldPosition{});
     ASSERT_TRUE(terrain.IsValid());
     ASSERT_NE(terrain.WholeMap(), nullptr)
         << "the slope bar reads the baked lattice directly; there is no tiled path here";
@@ -1017,7 +1017,7 @@ TEST_F(SceneWaterFillGate, EveryFittedRunHoldsTheWaterItsGroundCanHold)
     std::vector<FittedRun> runs = CollectFittedRuns();
     ASSERT_FALSE(runs.empty());
 
-    const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(m_World, Vector3{});
+    const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(m_World, GameEngine::Mathematics::WorldPosition{});
     ASSERT_TRUE(terrain.IsValid());
 
     for (const FittedRun& run : runs)
@@ -1032,7 +1032,7 @@ TEST_F(SceneWaterFillGate, EveryFittedRunHoldsTheWaterItsGroundCanHold)
         // Single (untiled) terrain: wholly resident, so it needs no composed ground
         // source. A tiled scene would report NoTerrain here rather than pass quietly.
         const GameEngine::SplineRecipes::WaterFillRun built =
-            BuildWaterFillRun(m_World, run.Stations, run.Recipe, run.World, nullptr);
+            BuildWaterFillRun(m_World, GameEngine::Mathematics::WorldPosition{}, run.Stations, run.Recipe, run.World, nullptr);
         const SG::SplineFillDiagnostics& d = built.Diagnostics;
 
         uint32 vertices = 0;

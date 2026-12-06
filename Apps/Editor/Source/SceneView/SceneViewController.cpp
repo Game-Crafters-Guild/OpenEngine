@@ -15,13 +15,14 @@
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewReadbackUtils.h"
+#include "Engine/Rendering/VolumetricFogTypes.h"
 #include "Scene/SceneTlas.h"
 #include "Mathematics/Angle.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/MatrixOps.h"
-#include "Mathematics/VectorOps.h"
 #include "Rendering/Camera/CameraTypes.h"
+#include "SceneView/SceneViewCameraPoseForms.h"
 #include "SceneView/SceneViewCameraRig.h"
 #include "SceneView/SceneViewPostProcessSwitches.h"
 #include "Rendering/Common/Math.h"
@@ -46,7 +47,6 @@
 #include "Components/HierarchyQueries.h"
 #include "ECS/Components.h"
 #include "Components/Transform.h"
-#include "Components/TransformDirtyFeed.h"
 #include "Engine/Rendering/Camera.h"
 #include "Engine/Rendering/CameraAspectRatio.h"
 #include "Engine/Rendering/CameraExposureHelpers.h"
@@ -64,8 +64,10 @@
 #include "Editor/Settings/SceneViewSettings.h"
 #include "SceneView/SceneViewFraming.h"
 #include "SceneView/SceneViewOverlayShared.h"
+#include "SceneView/SceneViewport/SceneViewportEdits.h"
 #include "TerrainECS/TerrainService.h"
 #include "Types/ColorUtils.h"
+#include "Types/Types.h"
 
 #include <algorithm>
 #include <atomic>
@@ -78,6 +80,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -100,113 +103,6 @@ std::shared_ptr<GameEngine::Rendering::ICullingStrategy> FixedOrthographicSceneV
     static std::shared_ptr<GameEngine::Rendering::ICullingStrategy> s_Strategy =
         std::make_shared<GameEngine::Rendering::NoneCullingStrategy>();
     return s_Strategy;
-}
-
-bool GetEntityWorldMatrixForMeasure(GameEngine::ECS::World* world,
-                                    GameEngine::ECS::EntityHandle entity,
-                                    GameEngine::Mathematics::Matrix4x4& out,
-                                    int depth = 0);
-
-bool GetEntityPositionForMeasure(GameEngine::ECS::World* world,
-                                 GameEngine::ECS::EntityHandle entity,
-                                 GameEngine::Mathematics::Vector3& out)
-{
-    if (!world || !entity.IsValid() || !world->IsValid(entity))
-        return false;
-
-    GameEngine::Mathematics::Matrix4x4 worldMatrix;
-    if (GetEntityWorldMatrixForMeasure(world, entity, worldMatrix))
-    {
-        out = GameEngine::Mathematics::Vector3(worldMatrix[3].x, worldMatrix[3].y, worldMatrix[3].z);
-        return true;
-    }
-
-    return false;
-}
-
-bool GetEntityWorldMatrixForMeasure(GameEngine::ECS::World* world,
-                                    GameEngine::ECS::EntityHandle entity,
-                                    GameEngine::Mathematics::Matrix4x4& out,
-                                    int depth)
-{
-    if (!world || !entity.IsValid() || !world->IsValid(entity) || depth > 64)
-        return false;
-
-    if (const auto* transform = world->GetComponent<GameEngine::Components::Transform>(entity))
-    {
-        GameEngine::Mathematics::Matrix4x4 local =
-            transform->ToMatrix4x4(transform->GetPosition() - GameEngine::Mathematics::WorldPosition{});
-        if (const auto* parent = world->GetComponent<GameEngine::Components::Parent>(entity);
-            parent && parent->Entity.IsValid())
-        {
-            GameEngine::Mathematics::Matrix4x4 parentWorld;
-            if (GetEntityWorldMatrixForMeasure(world, parent->Entity, parentWorld, depth + 1))
-            {
-                out = parentWorld * local;
-                return true;
-            }
-        }
-
-        out = local;
-        return true;
-    }
-
-    if (const auto* worldTransform = world->GetComponent<GameEngine::Components::WorldTransform>(entity))
-    {
-        out = worldTransform->ToMatrix4x4(worldTransform->GetPosition() - GameEngine::Mathematics::WorldPosition{});
-        return true;
-    }
-
-    return false;
-}
-
-void SetEntityPositionForMeasure(GameEngine::ECS::World* world,
-                                 GameEngine::ECS::EntityHandle entity,
-                                 const GameEngine::Mathematics::Vector3& point)
-{
-    if (!world || !entity.IsValid() || !world->IsValid(entity))
-        return;
-
-    if (auto* transform = world->GetComponentForWrite<GameEngine::Components::Transform>(entity))
-    {
-        GameEngine::Mathematics::Vector3 localPoint = point;
-        if (const auto* parent = world->GetComponent<GameEngine::Components::Parent>(entity);
-            parent && parent->Entity.IsValid())
-        {
-            GameEngine::Mathematics::Matrix4x4 parentWorld;
-            if (GetEntityWorldMatrixForMeasure(world, parent->Entity, parentWorld))
-            {
-                const GameEngine::Mathematics::Matrix4x4 invParent =
-                    GameEngine::Mathematics::Inverse(parentWorld);
-                localPoint = invParent.TransformPoint(point);
-            }
-        }
-
-        transform->Position = GameEngine::Mathematics::WorldPosition::FromVector3(localPoint);
-    }
-
-    if (auto* worldTransform = world->GetComponentForWrite<GameEngine::Components::WorldTransform>(entity))
-    {
-        worldTransform->Position = GameEngine::Mathematics::WorldPosition::FromVector3(point);
-        GameEngine::Components::BumpWorldTransform(*world, entity, *worldTransform);
-    }
-}
-
-GameEngine::ECS::EntityHandle ResolveMeasureEndpointEntity(
-    GameEngine::ECS::World* world,
-    GameEngine::ECS::EntityHandle measureEntity,
-    const GameEngine::Components::MeasureComponent& measure,
-    std::uint8_t endpoint)
-{
-    (void)measureEntity;
-    if (!world)
-        return {};
-
-    const GameEngine::ECS::EntityHandle stored = endpoint == 1u ? measure.StartEntity : measure.EndEntity;
-    if (stored.IsValid() && world->IsValid(stored))
-        return stored;
-
-    return {};
 }
 
 void ClearStaleSplineSelection(GameEngine::Editor::SceneTools::SplineInteractionState& state, const std::vector<GameEngine::ECS::EntityHandle>& selection,
@@ -256,46 +152,42 @@ void ClearStaleSplineSelection(GameEngine::Editor::SceneTools::SplineInteraction
     hover = GameEngine::Editor::SceneTools::SplineHover{};
 }
 
-inline void GetSceneViewClipPlanes(GameEngine::ECS::World* world, float distance, float& nearClip, float& farClip)
+// The Scene View's near clip: the setting, at least 1 mm.
+inline float GetSceneViewNearClip()
 {
-    nearClip = 0.1f;
-    farClip = 200.0f;
-
-    using GameEngine::Editor::SceneViewSettings;
-
-    SceneViewSettings& settings = SceneViewSettings::Get();
-    nearClip = settings.GetNearClip();
-    farClip = settings.GetFarClip();
-
     constexpr float kMinNear = 0.001f;
-    if (nearClip < kMinNear)
-        nearClip = kMinNear;
+    return std::max(GameEngine::Editor::SceneViewSettings::Get().GetNearClip(), kMinNear);
+}
+
+inline void GetSceneViewClipPlanes(GameEngine::ECS::World* world,
+                                   const GameEngine::Mathematics::WorldPosition& cameraPosition, float distance,
+                                   float& nearClip, float& farClip)
+{
+    nearClip = GetSceneViewNearClip();
+    farClip = GameEngine::Editor::SceneViewSettings::Get().GetFarClip();
 
     // Ensure far is reasonably in front of near to avoid precision issues.
     constexpr float kMinFarDelta = 1.0f;
     if (farClip <= nearClip + kMinFarDelta)
         farClip = nearClip + kMinFarDelta;
 
-    // An enabled spherical (planet) terrain auto-extends the far plane to fit its
-    // bounding sphere, never below the user's setting — the #1 "my planet vanished"
-    // cause. Cheap: one terrain query, typically a single entity.
+    // An enabled spherical (planet) terrain extends the far plane to fit its bounding sphere, and an
+    // enabled planar terrain to its farthest corner from the camera, never below the user's setting.
+    // Cost: one terrain query, and a scan of the streamed tiles of each planar terrain.
     if (world)
+    {
         farClip = GameEngine::Engine::Renderer::ExpandFarClipForSphericalTerrain(*world, farClip);
+        farClip = GameEngine::Editor::ExpandFarClipForPlanarTerrain(*world, cameraPosition, farClip);
+    }
 
     farClip = GameEngine::Editor::ExpandFarClipForFraming(farClip, distance);
 }
 
-// How long the camera takes to move to a framed pose or a pose from the camera history.
-constexpr float kCameraMoveSeconds = 0.25f;
-
 // Minimum camera–pivot distance for orbit / dolly. Matches the sanitized near
 // plane so zoom limits stay consistent with Scene View projection settings.
-inline float GetSceneViewMinOrbitDistance(GameEngine::ECS::World* world)
+inline float GetSceneViewMinOrbitDistance()
 {
-    float nearClip = 0.01f;
-    float farUnused = 1000.0f;
-    GetSceneViewClipPlanes(world, 0.0f, nearClip, farUnused);
-    return nearClip;
+    return GetSceneViewNearClip();
 }
 
 inline float GetSceneViewFieldOfViewDeg()
@@ -446,6 +338,9 @@ class HitPointGizmo : public IGizmo
     {
         using Mathematics::Vector3;
 
+        // The ray and the hit are 32-bit world points: they draw from the world origin.
+        const Editor::SceneTools::GizmoPoint worldOrigin = context.ToDrawFrame(Mathematics::WorldPosition{});
+
         // Always render the last ray (if any) as a long debug line so we can
         // visually confirm origin/direction even when we miss the plane.
         if (m_HasRay)
@@ -456,7 +351,7 @@ class HitPointGizmo : public IGizmo
 
             const Vector3 end = m_RayOrigin + m_RayDirection * kRayLength;
             // Slightly thicker so it stands out from grid lines.
-            context.DrawColoredLine(m_RayOrigin, end, rayColor, 2.0f);
+            context.DrawColoredLine(worldOrigin + m_RayOrigin, worldOrigin + end, rayColor, 2.0f);
         }
 
         if (!m_Valid)
@@ -478,17 +373,17 @@ class HitPointGizmo : public IGizmo
         // X axis segment
         Vector3 a(crossCenter.x - kHalf, crossCenter.y, crossCenter.z);
         Vector3 b(crossCenter.x + kHalf, crossCenter.y, crossCenter.z);
-        context.DrawColoredLine(a, b, xColor, 2.0f);
+        context.DrawColoredLine(worldOrigin + a, worldOrigin + b, xColor, 2.0f);
 
         // Y axis segment (vertical)
         a = Vector3(crossCenter.x, crossCenter.y - kHalf * 0.5f, crossCenter.z);
         b = Vector3(crossCenter.x, crossCenter.y + kHalf * 0.5f, crossCenter.z);
-        context.DrawColoredLine(a, b, yColor, 2.0f);
+        context.DrawColoredLine(worldOrigin + a, worldOrigin + b, yColor, 2.0f);
 
         // Z axis segment
         a = Vector3(crossCenter.x, crossCenter.y, crossCenter.z - kHalf);
         b = Vector3(crossCenter.x, crossCenter.y, crossCenter.z + kHalf);
-        context.DrawColoredLine(a, b, zColor, 2.0f);
+        context.DrawColoredLine(worldOrigin + a, worldOrigin + b, zColor, 2.0f);
 
         // Additionally, draw a short magenta segment centered on the hit
         // point and aligned with the ray direction. This makes it very
@@ -506,7 +401,7 @@ class HitPointGizmo : public IGizmo
             const Vector3 aLocal = m_Position - m_RayDirection * kLocalRayLen;
             const Vector3 bLocal = m_Position + m_RayDirection * kLocalRayLen;
 
-            context.DrawColoredLine(aLocal, bLocal, localColor, 2.0f);
+            context.DrawColoredLine(worldOrigin + aLocal, worldOrigin + bLocal, localColor, 2.0f);
         }
     }
 
@@ -543,9 +438,11 @@ class DebugHitTool : public ISceneTool
             return;
         }
 
-        // Always record the ray so we can visualize it even if we miss the plane.
+        // Always record the ray so we can visualize it even if we miss the plane. The debug gizmo draws
+        // 32-bit world points, so the ray narrows to the world origin.
+        const Mathematics::Ray3D ray = Editor::SceneTools::WorldOriginRay(event);
         m_HasHit = false;
-        m_HitGizmo.SetDebugRay(event.ray, /*hasHit*/ false, Mathematics::Vector3());
+        m_HitGizmo.SetDebugRay(ray, /*hasHit*/ false, Mathematics::Vector3());
 
         Mathematics::Plane plane;
         plane.normal = Mathematics::Vector3(0.0f, 1.0f, 0.0f);
@@ -553,32 +450,30 @@ class DebugHitTool : public ISceneTool
 
         float t = 0.0f;
         Mathematics::Vector3 hitPoint{};
-        if (Mathematics::IntersectRayPlane(event.ray, plane, t, hitPoint))
+        if (Mathematics::IntersectRayPlane(ray, plane, t, hitPoint))
         {
             m_HasHit = true;
             m_HitPoint = hitPoint;
-            m_HitGizmo.SetDebugRay(event.ray, /*hasHit*/ true, hitPoint);
+            m_HitGizmo.SetDebugRay(ray, /*hasHit*/ true, hitPoint);
 
             Logger::Log::Info(
                 "DebugHitTool: plane hit t={} pos=({}, {}, {}), rayOrigin=({}, {}, {}), rayDir=({}, {}, {})",
                 t,
                 hitPoint.x, hitPoint.y, hitPoint.z,
-                event.ray.origin.x, event.ray.origin.y, event.ray.origin.z,
-                event.ray.direction.x, event.ray.direction.y, event.ray.direction.z);
+                ray.origin.x, ray.origin.y, ray.origin.z,
+                ray.direction.x, ray.direction.y, ray.direction.z);
         }
         else
         {
             Logger::Log::Info(
                 "DebugHitTool: ray missed y=0 plane, rayOrigin=({}, {}, {}), rayDir=({}, {}, {})",
-                event.ray.origin.x, event.ray.origin.y, event.ray.origin.z,
-                event.ray.direction.x, event.ray.direction.y, event.ray.direction.z);
+                ray.origin.x, ray.origin.y, ray.origin.z,
+                ray.direction.x, ray.direction.y, ray.direction.z);
         }
     }
 
-    void OnKeyEvent(const SceneKeyEvent& /*event*/) override
-    {
-        // No keyboard behaviour for the debug hit tool yet.
-    }
+    // The debug hit tool uses no key.
+    bool OnKeyEvent(const SceneKeyEvent& /*event*/) override { return false; }
 
     void GatherGizmos(GizmoCollector& collector) override
     {
@@ -637,9 +532,6 @@ uint32_t SceneViewEffectiveViewportHeight(ECS::World* world, uint32_t viewportWi
     return viewportHeight;
 }
 
-using GameEngine::Mathematics::Cross3;
-using GameEngine::Mathematics::Normalize3;
-
 SceneViewController::SceneViewController(Engine::Renderer::RenderServices* renderServices, ECS::World& world)
     : m_RenderServices(renderServices), m_MeasureSceneGizmo(world),
       m_SplineSceneGizmo(world), m_World(&world)
@@ -664,7 +556,7 @@ SceneViewController::SceneViewController(Engine::Renderer::RenderServices* rende
                 if (const auto* measure = world->GetComponent<Components::MeasureComponent>(entity))
                 {
                     const GameEngine::ECS::EntityHandle endpointEntity =
-                        ResolveMeasureEndpointEntity(world, entity, *measure, endpoint);
+                        Editor::SceneTools::MeasureSceneGizmo::EndEntity(*world, *measure, endpoint);
                     if (endpointEntity.IsValid())
                         selectable = endpointEntity;
                 }
@@ -703,7 +595,7 @@ SceneViewController::SceneViewController(Engine::Renderer::RenderServices* rende
                     if (const auto* measure = world->GetComponent<Components::MeasureComponent>(selected.Entity))
                     {
                         const GameEngine::ECS::EntityHandle endpointEntity =
-                            ResolveMeasureEndpointEntity(world, selected.Entity, *measure, selected.Endpoint);
+                            Editor::SceneTools::MeasureSceneGizmo::EndEntity(*world, *measure, selected.Endpoint);
                         if (endpointEntity.IsValid())
                             selectable = endpointEntity;
                     }
@@ -735,6 +627,8 @@ SceneViewController::SceneViewController(Engine::Renderer::RenderServices* rende
         {
             return IsEntityPickable(e);
         });
+    // The tool computes its pivot in the frame of the view's pointer events.
+    m_TransformTool->SetPointerAnchorSource([this]() { return GetPointerAnchor(); });
 
     m_ActiveToolKind = ToolKind::Selection;
     m_ToolContext.SetActiveTool(m_SelectionTool.get());
@@ -808,23 +702,17 @@ void SceneViewController::SetFixedViewOrientation(FixedViewOrientation orientati
     switch (orientation)
     {
     case FixedViewOrientation::Top:
-        m_CamPos[0] = 0.0f;
-        m_CamPos[1] = 10.0f;
-        m_CamPos[2] = 0.0f;
+        m_CamPos = Mathematics::WorldPosition{0.0, 10.0, 0.0};
         m_CamYawDeg = 90.0f;
         m_CamPitchDeg = -89.0f;
         break;
     case FixedViewOrientation::Front:
-        m_CamPos[0] = 0.0f;
-        m_CamPos[1] = 0.0f;
-        m_CamPos[2] = -10.0f;
+        m_CamPos = Mathematics::WorldPosition{0.0, 0.0, -10.0};
         m_CamYawDeg = 90.0f;
         m_CamPitchDeg = 0.0f;
         break;
     case FixedViewOrientation::Side:
-        m_CamPos[0] = -10.0f;
-        m_CamPos[1] = 0.0f;
-        m_CamPos[2] = 0.0f;
+        m_CamPos = Mathematics::WorldPosition{-10.0, 0.0, 0.0};
         m_CamYawDeg = 0.0f;
         m_CamPitchDeg = 0.0f;
         break;
@@ -841,12 +729,6 @@ void SceneViewController::DeactivateRenderView()
     {
         if (m_ViewId != 0)
         {
-            // Release the exposure readback with the view — the registration
-            // is sticky and would otherwise keep the ring alive for the app's
-            // lifetime if this view died while auto exposure was metering.
-            if (auto* exposureReadback =
-                    m_RenderServices->GetFeature<Engine::Renderer::ExposureReadbackFeature>())
-                exposureReadback->SetReadbackEnabled(m_ViewId, false);
             // DeclareOverlaysRG records the gizmo groups on this thread, so this call reaches them.
             Editor::SceneTools::ReleaseGizmoGroups(m_ViewId);
             m_RenderServices->Views().ReleaseView(m_ViewId);
@@ -1177,7 +1059,7 @@ void SceneViewController::ClearMeasureEndpointTransformTarget()
     m_MeasureEndpointTargetSynced = false;
 }
 
-bool SceneViewController::GetSelectedMeasureEndpointWorldPosition(Mathematics::Vector3& outWorldPosition) const
+bool SceneViewController::GetSelectedMeasureEndpointWorldPosition(Mathematics::WorldPosition& outWorldPosition) const
 {
     const Editor::SceneTools::MeasureEndpointSelection selected =
         m_MeasureSceneGizmo.Selection();
@@ -1193,8 +1075,8 @@ bool SceneViewController::GetSelectedMeasureEndpointWorldPosition(Mathematics::V
         return false;
 
     const ECS::EntityHandle endpointEntity =
-        ResolveMeasureEndpointEntity(world, selected.Entity, *measure, selected.Endpoint);
-    return GetEntityPositionForMeasure(world, endpointEntity, outWorldPosition);
+        Editor::SceneTools::MeasureSceneGizmo::EndEntity(*world, *measure, selected.Endpoint);
+    return Editor::SceneTools::MeasureSceneGizmo::EndWorldPosition(*world, endpointEntity, outWorldPosition);
 }
 
 void SceneViewController::SyncMeasureEndpointTransformTarget()
@@ -1202,7 +1084,7 @@ void SceneViewController::SyncMeasureEndpointTransformTarget()
     if (!m_TransformTool)
         return;
 
-    Mathematics::Vector3 pivot(0.0f, 0.0f, 0.0f);
+    Mathematics::WorldPosition pivot{};
     const bool shouldSync =
         m_ActiveToolKind == ToolKind::Transform && GetSelectedMeasureEndpointWorldPosition(pivot);
     if (!shouldSync)
@@ -1214,7 +1096,7 @@ void SceneViewController::SyncMeasureEndpointTransformTarget()
     }
 
     m_TransformTool->SetExternalPointTarget({
-        [this](Mathematics::Vector3& outWorldPosition) -> bool
+        [this](Mathematics::WorldPosition& outWorldPosition) -> bool
         {
             return GetSelectedMeasureEndpointWorldPosition(outWorldPosition);
         },
@@ -1234,6 +1116,105 @@ void SceneViewController::SyncMeasureEndpointTransformTarget()
     m_MeasureEndpointTargetSynced = true;
 }
 
+namespace
+{
+// What a measure-point undo step keeps: the world and the two entities, never the controller.
+struct MeasureEndpointEditTarget
+{
+    ECS::World* World = nullptr;
+    ECS::EntityHandle MeasureEntity;
+    ECS::EntityHandle EndpointEntity;
+    Editor::EditorChangeNotifications* Notifications = nullptr;
+};
+
+using MeasureSnapshot = Editor::UndoRedoService::SnapshotTarget::Snapshot;
+
+void AppendMeasureU32(MeasureSnapshot& out, std::uint32_t value)
+{
+    const std::uint8_t* bytes = reinterpret_cast<const std::uint8_t*>(&value);
+    out.insert(out.end(), bytes, bytes + sizeof(value));
+}
+
+// Appends a present flag, a byte count and the component's bytes; an absent component adds zero bytes.
+void AppendMeasureComponent(const MeasureEndpointEditTarget& target, ECS::EntityHandle entity,
+                            ECS::ComponentTypeId typeId, MeasureSnapshot& out)
+{
+    std::vector<std::uint8_t> bytes;
+    const bool present = entity.IsValid() && target.World->IsValid(entity) &&
+                         target.World->CaptureComponentBytes(entity, typeId, bytes);
+    AppendMeasureU32(out, present ? 1u : 0u);
+    AppendMeasureU32(out, static_cast<std::uint32_t>(bytes.size()));
+    out.insert(out.end(), bytes.begin(), bytes.end());
+}
+
+bool CaptureMeasureEndpoint(const MeasureEndpointEditTarget& target, MeasureSnapshot& out)
+{
+    out.clear();
+    AppendMeasureComponent(target, target.MeasureEntity, ECS::GetComponentTypeId<Components::MeasureComponent>(), out);
+    AppendMeasureComponent(target, target.EndpointEntity, ECS::GetComponentTypeId<Components::Transform>(), out);
+    AppendMeasureComponent(target, target.EndpointEntity, ECS::GetComponentTypeId<Components::WorldTransform>(), out);
+    return true;
+}
+
+bool ReadMeasureU32(const MeasureSnapshot& in, std::size_t& offset, std::uint32_t& value)
+{
+    if (offset + sizeof(value) > in.size())
+        return false;
+    std::memcpy(&value, in.data() + offset, sizeof(value));
+    offset += sizeof(value);
+    return true;
+}
+
+// Reads one entry that AppendMeasureComponent wrote at `offset` and moves `offset` past it.
+// A present entry writes the component back; an absent entry removes it.
+bool ApplyMeasureComponent(const MeasureEndpointEditTarget& target, ECS::EntityHandle entity,
+                           ECS::ComponentTypeId typeId, const MeasureSnapshot& in, std::size_t& offset)
+{
+    std::uint32_t present = 0u;
+    std::uint32_t size = 0u;
+    if (!ReadMeasureU32(in, offset, present) || !ReadMeasureU32(in, offset, size) || offset + size > in.size())
+        return false;
+    if (!entity.IsValid() || !target.World->IsValid(entity))
+        return false;
+
+    if (present != 0u)
+    {
+        std::vector<std::uint8_t> bytes(size);
+        if (size > 0u)
+            std::memcpy(bytes.data(), in.data() + offset, size);
+        offset += size;
+        return target.World->ApplyComponentBytesImmediate(entity, typeId, bytes);
+    }
+
+    offset += size;
+    (void)target.World->RemoveComponentByTypeIdImmediate(entity, typeId);
+    return true;
+}
+
+bool ApplyMeasureEndpoint(const MeasureEndpointEditTarget& target, const MeasureSnapshot& in)
+{
+    std::size_t offset = 0;
+    if (!ApplyMeasureComponent(target, target.MeasureEntity, ECS::GetComponentTypeId<Components::MeasureComponent>(),
+                               in, offset))
+        return false;
+    if (!ApplyMeasureComponent(target, target.EndpointEntity, ECS::GetComponentTypeId<Components::Transform>(), in,
+                               offset))
+        return false;
+    if (!ApplyMeasureComponent(target, target.EndpointEntity, ECS::GetComponentTypeId<Components::WorldTransform>(),
+                               in, offset))
+        return false;
+    return offset == in.size();
+}
+
+void NotifyMeasureEndpoint(const MeasureEndpointEditTarget& target, Editor::EditorChangeNotifications::ChangeKind kind)
+{
+    if (!target.Notifications)
+        return;
+    target.Notifications->NotifyComponentChange<Components::MeasureComponent>(target.World, target.MeasureEntity, kind);
+    target.Notifications->NotifyComponentChange<Components::Transform>(target.World, target.EndpointEntity, kind);
+}
+} // namespace
+
 void SceneViewController::BeginMeasureEndpointTransformEdit(const char* editName)
 {
     const Editor::SceneTools::MeasureEndpointSelection selected =
@@ -1241,7 +1222,7 @@ void SceneViewController::BeginMeasureEndpointTransformEdit(const char* editName
     if (!selected.IsValid())
         return;
 
-    Mathematics::Vector3 point(0.0f, 0.0f, 0.0f);
+    Mathematics::WorldPosition point{};
     if (!GetSelectedMeasureEndpointWorldPosition(point))
         return;
 
@@ -1250,7 +1231,7 @@ void SceneViewController::BeginMeasureEndpointTransformEdit(const char* editName
     if (world->IsValid(selected.Entity))
     {
         if (const auto* measure = world->GetComponent<Components::MeasureComponent>(selected.Entity))
-            endpointEntity = ResolveMeasureEndpointEntity(world, selected.Entity, *measure, selected.Endpoint);
+            endpointEntity = Editor::SceneTools::MeasureSceneGizmo::EndEntity(*world, *measure, selected.Endpoint);
     }
 
     m_MeasureEndpointEdit.Active = true;
@@ -1264,81 +1245,9 @@ void SceneViewController::BeginMeasureEndpointTransformEdit(const char* editName
         return;
 
     const ECS::EntityHandle measureEntity = selected.Entity;
-    Editor::UndoRedoService::SnapshotTarget target{};
-    target.debugLabel = "Measure endpoint";
-    target.Capture = [world, measureEntity, endpointEntity](Editor::UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-    {
-        out.clear();
-        auto appendU32 = [&out](std::uint32_t value)
-        {
-            const std::uint8_t* bytes = reinterpret_cast<const std::uint8_t*>(&value);
-            out.insert(out.end(), bytes, bytes + sizeof(value));
-        };
-        auto appendComponent = [&](ECS::EntityHandle entity, ECS::ComponentTypeId typeId) -> bool
-        {
-            std::vector<std::uint8_t> bytes;
-            const bool present = entity.IsValid() && world->IsValid(entity) &&
-                                 world->CaptureComponentBytes(entity, typeId, bytes);
-            appendU32(present ? 1u : 0u);
-            appendU32(static_cast<std::uint32_t>(bytes.size()));
-            out.insert(out.end(), bytes.begin(), bytes.end());
-            return true;
-        };
-
-        appendComponent(measureEntity, ECS::GetComponentTypeId<Components::MeasureComponent>());
-        appendComponent(endpointEntity, ECS::GetComponentTypeId<Components::Transform>());
-        appendComponent(endpointEntity, ECS::GetComponentTypeId<Components::WorldTransform>());
-        return true;
-    };
-    target.Apply = [world, measureEntity, endpointEntity](const Editor::UndoRedoService::SnapshotTarget::Snapshot& in) -> bool
-    {
-        std::size_t offset = 0;
-        auto readU32 = [&in, &offset](std::uint32_t& value) -> bool
-        {
-            if (offset + sizeof(value) > in.size())
-                return false;
-            std::memcpy(&value, in.data() + offset, sizeof(value));
-            offset += sizeof(value);
-            return true;
-        };
-        auto applyComponent = [&](ECS::EntityHandle entity, ECS::ComponentTypeId typeId) -> bool
-        {
-            std::uint32_t present = 0u;
-            std::uint32_t size = 0u;
-            if (!readU32(present) || !readU32(size) || offset + size > in.size())
-                return false;
-            if (!entity.IsValid() || !world->IsValid(entity))
-                return false;
-
-            if (present != 0u)
-            {
-                std::vector<std::uint8_t> bytes(size);
-                if (size > 0u)
-                    std::memcpy(bytes.data(), in.data() + offset, size);
-                offset += size;
-                return world->ApplyComponentBytesImmediate(entity, typeId, bytes);
-            }
-
-            offset += size;
-            (void)world->RemoveComponentByTypeIdImmediate(entity, typeId);
-            return true;
-        };
-
-        if (!applyComponent(measureEntity, ECS::GetComponentTypeId<Components::MeasureComponent>()))
-            return false;
-        if (!applyComponent(endpointEntity, ECS::GetComponentTypeId<Components::Transform>()))
-            return false;
-        if (!applyComponent(endpointEntity, ECS::GetComponentTypeId<Components::WorldTransform>()))
-            return false;
-        return offset == in.size();
-    };
-    target.Notify = [this, world, measureEntity, endpointEntity](Editor::EditorChangeNotifications::ChangeKind kind)
-    {
-        if (!m_ChangeNotifications)
-            return;
-        m_ChangeNotifications->NotifyComponentChange<Components::MeasureComponent>(world, measureEntity, kind);
-        m_ChangeNotifications->NotifyComponentChange<Components::Transform>(world, endpointEntity, kind);
-    };
+    Editor::UndoRedoService::SnapshotTarget target(
+        MeasureEndpointEditTarget{world, measureEntity, endpointEntity, m_ChangeNotifications},
+        &CaptureMeasureEndpoint, &ApplyMeasureEndpoint, &NotifyMeasureEndpoint);
     m_MeasureEndpointUndoEdit = m_UndoRedo->BeginInteractiveEdit(
         editName && *editName ? editName : "Move Measure Point",
         std::move(target));
@@ -1357,7 +1266,7 @@ void SceneViewController::ApplyMeasureEndpointTransformDelta(const Mathematics::
 
     if (!ECS::Entity(world, selected.Entity).IsEnabled<Components::MeasureComponent>())
         return;
-    auto* measure = world->GetComponentForWrite<Components::MeasureComponent>(selected.Entity);
+    const auto* measure = world->GetComponent<Components::MeasureComponent>(selected.Entity);
     if (!measure)
         return;
 
@@ -1368,21 +1277,14 @@ void SceneViewController::ApplyMeasureEndpointTransformDelta(const Mathematics::
     }
 
     m_MeasureEndpointEdit.AccumulatedDelta = m_MeasureEndpointEdit.AccumulatedDelta + deltaWorld;
-    const Mathematics::Vector3 next = m_MeasureEndpointEdit.StartPosition + m_MeasureEndpointEdit.AccumulatedDelta;
+    SceneViewportEdits::MoveMeasureEnd(*world, selected.Entity, selected.Endpoint,
+                                       m_MeasureEndpointEdit.StartPosition + m_MeasureEndpointEdit.AccumulatedDelta);
 
-    // MeasureComponent keeps its endpoints as float[3] fields.
-
-    float* point = (selected.Endpoint == 1u) ? measure->Start : measure->End;
-    point[0] = next.x;
-    point[1] = next.y;
-    point[2] = next.z;
-
-    ECS::EntityHandle endpointEntity =
-        ResolveMeasureEndpointEntity(world, selected.Entity, *measure, selected.Endpoint);
+    const ECS::EntityHandle endpointEntity =
+        Editor::SceneTools::MeasureSceneGizmo::EndEntity(*world, *measure, selected.Endpoint);
     if (!endpointEntity.IsValid())
         return;
 
-    SetEntityPositionForMeasure(world, endpointEntity, next);
     if (m_ChangeNotifications)
     {
         m_ChangeNotifications->NotifyComponentChange<Components::Transform>(
@@ -1403,10 +1305,7 @@ void SceneViewController::CommitMeasureEndpointTransformEdit()
                     world->GetComponent<Components::MeasureComponent>(m_MeasureEndpointEdit.Entity))
             {
                 const ECS::EntityHandle endpointEntity =
-                    ResolveMeasureEndpointEntity(world,
-                                                 m_MeasureEndpointEdit.Entity,
-                                                 *measure,
-                                                 m_MeasureEndpointEdit.Endpoint);
+                    Editor::SceneTools::MeasureSceneGizmo::EndEntity(*world, *measure, m_MeasureEndpointEdit.Endpoint);
                 if (endpointEntity.IsValid() && m_ChangeNotifications)
                 {
                     m_ChangeNotifications->NotifyComponentChange<Components::Transform>(
@@ -1434,8 +1333,8 @@ void SceneViewController::SyncMeasureFromEndpointEntityTransform(
     if (!endpointEntity.IsValid() || !world->IsValid(endpointEntity))
         return;
 
-    Mathematics::Vector3 point(0.0f, 0.0f, 0.0f);
-    if (!GetEntityPositionForMeasure(world, endpointEntity, point))
+    Mathematics::WorldPosition point{};
+    if (!Editor::SceneTools::MeasureSceneGizmo::EndWorldPosition(*world, endpointEntity, point))
         return;
 
     world->Query<ECS::Write<Components::MeasureComponent>>()
@@ -1451,13 +1350,11 @@ void SceneViewController::SyncMeasureFromEndpointEntityTransform(
             if (endpoint == 0u)
                 return;
 
-            float* target = endpoint == 1u ? measure.Start : measure.End;
-            if (target[0] == point.x && target[1] == point.y && target[2] == point.z)
+            Mathematics::WorldPosition& target = endpoint == 1u ? measure.Start : measure.End;
+            if (target == point)
                 return;
 
-            target[0] = point.x;
-            target[1] = point.y;
-            target[2] = point.z;
+            target = point;
             m_ChangeNotifications->NotifyComponentChange<Components::MeasureComponent>(
                 world, measureEntity, kind);
         });
@@ -1490,7 +1387,7 @@ bool SceneViewController::HasMeasureEndpointAtPointer(const Editor::SceneTools::
         return false;
     }
 
-    Editor::SceneTools::GizmoHitResult hit = m_MeasureSceneGizmo.HitTest(event.ray);
+    Editor::SceneTools::GizmoHitResult hit = m_MeasureSceneGizmo.HitTest(event);
     return hit.hit;
 }
 
@@ -1510,7 +1407,7 @@ void SceneViewController::RebuildSelectionDescendants()
     }
     if (m_SelectedEntities.size() > 1)
     {
-        std::unordered_set<ECS::EntityHandle, ECS::EntityHandleHash> seen;
+        FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash> seen;
         seen.reserve(m_SelectionDescendants.size());
         m_SelectionDescendants.erase(
             std::remove_if(m_SelectionDescendants.begin(), m_SelectionDescendants.end(),
@@ -1598,88 +1495,17 @@ void SceneViewController::SilentlySetSelection(const std::vector<GameEngine::ECS
 GameEngine::ECS::EntityHandle SceneViewController::PickIconAtRay(const Editor::SceneTools::ScenePointerEvent& event,
                                                                  bool revealHidden)
 {
-    GameEngine::ECS::World* world = &GetWorld();
-
-    using GameEngine::Components::Light;
-    using GameEngine::Components::ReflectionProbe;
-    using GameEngine::Components::WorldTransform;
-
-    const Mathematics::Vector3 camPos = GetCameraWorldPos();
-    const float orthoHeight = GetGizmoOrthoHeightOrZero();
-
-    // Each icon is picked through a sphere padded past its radius, so the
-    // icon's outer details (light rays, probe ring) stay clickable.
-    using Editor::SceneTools::GizmoIconPickSphere;
-    std::vector<GizmoIconPickSphere> lightIcons;
-    std::vector<GameEngine::ECS::EntityHandle> lightEntities;
-    std::vector<GizmoIconPickSphere> probeIcons;
-    std::vector<GameEngine::ECS::EntityHandle> probeEntities;
-
-    auto lightQuery = world->Query<
-        GameEngine::ECS::Read<WorldTransform>,
-        GameEngine::ECS::Read<Light>>();
-    // The reveal modifier is what makes inactive entities pickable; without it
-    // the query never visits them, self-disabled or disabled by an ancestor.
-    if (revealHidden)
-        lightQuery.IncludeDisabled();
-    lightQuery.Each([&](GameEngine::ECS::EntityHandle e,
-                        const WorldTransform& xf,
-                        const Light& light)
-    {
-        if (!revealHidden && !IsEntityPickable(e))
-            return;
-        const Mathematics::Vector3 pos = xf.GetPosition() - Mathematics::WorldPosition{};
-        const float r = Editor::SceneTools::ComputeGizmoIconWorldRadius(pos, camPos, orthoHeight);
-        if (r <= 0.0f)
-            return;
-        lightIcons.push_back({pos, r * 1.1f});
-        lightEntities.push_back(e);
-    });
-
-    auto probeQuery = world->Query<
-        GameEngine::ECS::Read<WorldTransform>,
-        GameEngine::ECS::Read<ReflectionProbe>>();
-    if (revealHidden)
-        probeQuery.IncludeDisabled();
-    probeQuery.Each([&](GameEngine::ECS::EntityHandle e,
-                        const WorldTransform& xf,
-                        const ReflectionProbe& probe)
-    {
-        if (!revealHidden && !IsEntityPickable(e))
-            return;
-        const Mathematics::Vector3 pos = xf.GetPosition() - Mathematics::WorldPosition{};
-        const float r = Editor::SceneTools::ComputeGizmoIconWorldRadius(pos, camPos, orthoHeight);
-        if (r <= 0.0f)
-            return;
-        probeIcons.push_back({pos, r * 1.15f});
-        probeEntities.push_back(e);
-    });
-
-    // Probe icons take precedence over light icons, matching their draw order.
-    if (const auto probe = Editor::SceneTools::PickNearestGizmoIcon(event.ray, probeIcons))
-        return probeEntities[*probe];
-    if (const auto light = Editor::SceneTools::PickNearestGizmoIcon(event.ray, lightIcons))
-        return lightEntities[*light];
-    return {};
+    return Editor::SceneTools::PickLightOrProbeIcon(GetWorld(), event, GetGizmoOrthoHeightOrZero(), revealHidden,
+                                                    [this](GameEngine::ECS::EntityHandle e)
+                                                    { return IsEntityPickable(e); });
 }
 
 void SceneViewController::UpdatePickCandidates(GameEngine::ECS::World& world,
-                                               const Mathematics::Ray3D& ray)
+                                               const Mathematics::WorldRay& ray)
 {
     const bool exactPick = GameEngine::Editor::SceneViewSettings::Get().GetExactPickMode();
     const std::uint64_t writeVersion = world.GetGlobalSystemVersion();
     const std::size_t structuralVersion = world.GetStructuralChangeVersion();
-
-    auto rayEqual = [](const Mathematics::Ray3D& a, const Mathematics::Ray3D& b)
-    {
-        constexpr float kEps = 1.0e-6f;
-        return std::fabs(a.origin.x - b.origin.x) < kEps &&
-               std::fabs(a.origin.y - b.origin.y) < kEps &&
-               std::fabs(a.origin.z - b.origin.z) < kEps &&
-               std::fabs(a.direction.x - b.direction.x) < kEps &&
-               std::fabs(a.direction.y - b.direction.y) < kEps &&
-               std::fabs(a.direction.z - b.direction.z) < kEps;
-    };
 
     // Same ray, same pick mode, and no component write or structural change
     // since the last pick: the hit and candidate lists are still valid. Any
@@ -1689,7 +1515,7 @@ void SceneViewController::UpdatePickCandidates(GameEngine::ECS::World& world,
         m_PickCacheExactMode == exactPick &&
         m_PickCacheWriteVersion == writeVersion &&
         m_PickCacheStructuralVersion == structuralVersion &&
-        rayEqual(ray, m_PickCacheRay))
+        GameEngine::Editor::Picking::SamePickRay(ray, m_PickCacheRay))
         return;
 
     // Per-triangle raycast, sorted front-to-back. Locked entities and their
@@ -1756,7 +1582,7 @@ Editor::SceneTools::ScenePickOutcome SceneViewController::PickViaClickThrough(
     // sequence. Consumed only by a pick that runs, so a deferred press keeps it.
     const bool depthCycleAnchor = std::exchange(m_DepthCycleAnchor, false);
 
-    UpdatePickCandidates(*world, event.ray);
+    UpdatePickCandidates(*world, event.Ray);
     const auto& candidates = m_PickCandidates;
 
     if (candidates.empty())
@@ -2129,8 +1955,8 @@ void SceneViewController::HandleHoverDetection(const Editor::SceneTools::ScenePo
 
     // Keep measure endpoint and junction marker hover responsive even when generic scene hover
     // highlighting is disabled or waiting for a modifier key.
-    m_MeasureSceneGizmo.HitTest(event.ray);
-    m_SplineSceneGizmo.UpdateMarkerHover(event.ray);
+    m_MeasureSceneGizmo.HitTest(event);
+    m_SplineSceneGizmo.UpdateMarkerHover(event);
 
     using GameEngine::Editor::HoverHighlightModifier;
     auto modifierHeld = [&event](HoverHighlightModifier mod)
@@ -2187,18 +2013,9 @@ void SceneViewController::HandleHoverDetection(const Editor::SceneTools::ScenePo
 
     // Skip the per-triangle pass entirely when neither the screen position
     // nor the camera has changed since last call (the ray captures both).
-    auto rayEqual = [](const Mathematics::Ray3D& a, const Mathematics::Ray3D& b) {
-        constexpr float kEps = 1.0e-6f;
-        return std::fabs(a.origin.x - b.origin.x) < kEps &&
-               std::fabs(a.origin.y - b.origin.y) < kEps &&
-               std::fabs(a.origin.z - b.origin.z) < kEps &&
-               std::fabs(a.direction.x - b.direction.x) < kEps &&
-               std::fabs(a.direction.y - b.direction.y) < kEps &&
-               std::fabs(a.direction.z - b.direction.z) < kEps;
-    };
-    if (m_LastHoverRayValid && rayEqual(event.ray, m_LastHoverRay))
+    if (m_LastHoverRayValid && Editor::Picking::SamePickRay(event.Ray, m_LastHoverRay))
         return;
-    m_LastHoverRay = event.ray;
+    m_LastHoverRay = event.Ray;
     m_LastHoverRayValid = true;
 
     GameEngine::ECS::World* world = &GetWorld();
@@ -2220,7 +2037,7 @@ void SceneViewController::HandleHoverDetection(const Editor::SceneTools::ScenePo
     options.IncludeTerrain  = false;
     options.IncludeDisabled = revealHidden; // honor reveal-hidden modifier
     std::vector<Scene::PickHit> hits;
-    GameEngine::Editor::Picking::PickSceneAll(event.ray, *world, hits, options);
+    GameEngine::Editor::Picking::PickSceneAll(event.Ray, *world, hits, options);
 
     GameEngine::ECS::EntityHandle hoverEntity{};
     for (const auto& hit : hits)
@@ -2263,7 +2080,7 @@ void SceneViewController::CycleEntityUnderCursor(float viewX, float viewY, float
 {
     GameEngine::ECS::World* world = &GetWorld();
 
-    auto ray = MakeGizmoRay(viewX, viewY, viewW, viewH);
+    const Mathematics::WorldRay ray = MakePointerRay(viewX, viewY, viewW, viewH);
     // A scroll answers from the last finished scene TLAS and then requests the
     // next one, so it is dropped only while that work is in flight: requesting
     // first would start work, and so drop the scroll, whenever anything moved.
@@ -2329,26 +2146,11 @@ void SceneViewController::TweenUpdate(float deltaSeconds, bool cameraMoved)
         float rawT = Math::Clamp01(m_CameraTween.Elapsed / m_CameraTween.Duration);
         float t = 1.0f - powf(1.0f - rawT, 3.0f); // ease-out -> Starting fast, slowing down near the end
 
-        // Lerp position using t
-        m_CamPos[0] = std::lerp(m_CameraTween.From.Pos[0], m_CameraTween.To.Pos[0], t);
-        m_CamPos[1] = std::lerp(m_CameraTween.From.Pos[1], m_CameraTween.To.Pos[1], t);
-        m_CamPos[2] = std::lerp(m_CameraTween.From.Pos[2], m_CameraTween.To.Pos[2], t);
-
-        // Lerp orbit Distance
-        m_CamDistance = std::lerp(m_CameraTween.From.Distance, m_CameraTween.To.Distance, t);
-
-        // Lerp camera angle along the shortest arc. fmodf preserves the sign
-        // of the dividend, so normalize into [-180, 180] explicitly.
-        auto lerpAngle = [](const float StartingAngle, const float TargetAngle, const float Tt) -> float
-        {
-            float delta = fmodf(TargetAngle - StartingAngle, 360.0f);
-            if (delta < -180.0f) delta += 360.0f;
-            else if (delta > 180.0f) delta -= 360.0f;
-            return StartingAngle + delta * Tt;
-        };
-
-        m_CamYawDeg = lerpAngle(m_CameraTween.From.YawDeg, m_CameraTween.To.YawDeg, t);
-        m_CamPitchDeg = lerpAngle(m_CameraTween.From.PitchDeg, m_CameraTween.To.PitchDeg, t);
+        const SceneViewCameraPose step = Editor::InterpolateCameraPose(m_CameraTween.From, m_CameraTween.To, t);
+        m_CamPos = step.Position;
+        m_CamDistance = step.Distance;
+        m_CamYawDeg = step.YawDeg;
+        m_CamPitchDeg = step.PitchDeg;
 
         // checking if done using rawT to avoid early finish because of easing curve
         if (rawT >= 1.0f)
@@ -2374,8 +2176,7 @@ BuildCameraDataFromPose(
     // View camera, so bookmark previews at planetary coordinates don't inherit
     // the MakeLookAtLH(eye, eye + forward) direction quantization.
     const Matrix4x4 view = Editor::CameraRig::BuildViewMatrixLH(
-        Editor::CameraRig::Vec3d{pose.Pos[0], pose.Pos[1], pose.Pos[2]},
-        pose.YawDeg, pose.PitchDeg);
+        pose.Position, pose.YawDeg, pose.PitchDeg);
 
     // Projection (match SceneView!)
     const float aspect =
@@ -2385,7 +2186,7 @@ BuildCameraDataFromPose(
 
     float nearClip = 0.1f;
     float farClip = 200.0f;
-    GetSceneViewClipPlanes(world, pose.Distance, nearClip, farClip);
+    GetSceneViewClipPlanes(world, pose.Position, pose.Distance, nearClip, farClip);
     outRanges = {nearClip, farClip};
     const float fovDeg = GetSceneViewFieldOfViewDeg();
     const float fovRad = ToRadians(fovDeg);
@@ -2397,7 +2198,7 @@ BuildCameraDataFromPose(
     cam.view = view;
     cam.proj = proj;
     cam.viewProj = viewProj;
-    GameEngine::Engine::Renderer::SetCameraEye(cam, WorldPosition{pose.Pos[0], pose.Pos[1], pose.Pos[2]});
+    GameEngine::Engine::Renderer::SetCameraEye(cam, pose.Position);
 
     return cam;
 }
@@ -2610,15 +2411,6 @@ void SceneViewController::FinalizePreviewRG(Rendering::RenderGraph::RGFrame& fra
                              "SceneView.BookmarkPreview.Snapshot");
 }
 
-void SceneViewController::StartCameraTween(const SceneViewCameraPose& target, const float duration)
-{
-    m_CameraTween.From = GetCameraPose();
-    m_CameraTween.To = target;
-    m_CameraTween.Duration = duration > 0.0f ? duration : 0.7f;
-    m_CameraTween.Elapsed = 0.0f;
-    m_CameraTween.Active = true;
-}
-
 void SceneViewController::OnCameraTweenFinish()
 {
     m_CameraTween.Active = false;
@@ -2637,10 +2429,7 @@ bool CameraPoseApproxEqual(const SceneViewCameraPose& a, const SceneViewCameraPo
     constexpr float kPosEpsSq = 1e-4f;   // ~1cm combined
     constexpr float kAngleEps = 0.25f;   // degrees
     constexpr float kDistEps = 1e-3f;
-    const float dx = a.Pos[0] - b.Pos[0];
-    const float dy = a.Pos[1] - b.Pos[1];
-    const float dz = a.Pos[2] - b.Pos[2];
-    if (dx * dx + dy * dy + dz * dz > kPosEpsSq) return false;
+    if ((a.Position - b.Position).LengthSquared() > kPosEpsSq) return false;
     if (std::fabs(a.YawDeg - b.YawDeg) > kAngleEps) return false;
     if (std::fabs(a.PitchDeg - b.PitchDeg) > kAngleEps) return false;
     if (std::fabs(a.Distance - b.Distance) > kDistEps) return false;
@@ -2918,9 +2707,7 @@ bool SceneViewController::ZoomPixelPerfectAtCursor(int scaleDelta, float /*local
     ApplyPixelPerfectIfActive();
 
     // Keep the orbit pivot in front of the camera along the look axis.
-    m_OrbitPivot[0] = m_CamPos[0];
-    m_OrbitPivot[1] = m_CamPos[1];
-    m_OrbitPivot[2] = m_CamPos[2] + m_CamDistance;
+    m_OrbitPivot = m_CamPos + Mathematics::Vector3F64(0.0, 0.0, m_CamDistance);
 
     return true;
 }
@@ -2996,6 +2783,9 @@ void SceneViewController::Update(float deltaSeconds, bool moveForward, bool move
 {
     ResolveDeferredPicks();
 
+    if (Editor::SceneTools::ISceneTool* tool = m_ToolContext.GetActiveTool())
+        tool->OnFrame(std::chrono::steady_clock::now());
+
     // Camera integration happens in the caller's dedicated UpdateCamera call,
     // which runs after this (post-orbit, post-tween) so per-frame ordering is
     // explicit. Running it here too double-stepped the fly camera each frame
@@ -3068,85 +2858,51 @@ void SceneViewController::UpdateCamera(float deltaSeconds, bool moveForward, boo
     if (m_IsOrbiting || IsTweenActive())
         ResetFlyVelocity();
 
+    using Mathematics::Vector3;
+
     // Derive a look direction from yaw/pitch. This is the direction from the camera
     // towards what it's looking at (used by the view matrix via MakeLookAtLH).
-    float yawR = m_CamYawDeg * 3.1415926535f / 180.0f;
-    float pitR = m_CamPitchDeg * 3.1415926535f / 180.0f;
-    float look[3] = {
-        std::cos(pitR) * std::cos(yawR),
-        std::sin(pitR),
-        std::cos(pitR) * std::sin(yawR)};
-    Normalize3(look);
-
+    const float yawRadians = ToRadians(m_CamYawDeg);
+    const float pitchRadians = ToRadians(m_CamPitchDeg);
     // Movement forward is along +look so that "W" matches the visual forward direction
     // in our left-handed (+Z forward) convention.
-    float forwardMove[3] = {look[0], look[1], look[2]};
+    const Vector3 look = Vector3(std::cos(pitchRadians) * std::cos(yawRadians), std::sin(pitchRadians),
+                                 std::cos(pitchRadians) * std::sin(yawRadians))
+                             .Normalize();
 
     // Horizontal right vector derived from the horizontal projection of the look direction
-    // (A/D strafe without changing height).
-    float lookFlat[3] = {look[0], 0.0f, look[2]};
-    float lenFlat = lookFlat[0] * lookFlat[0] + lookFlat[2] * lookFlat[2];
-    if (lenFlat > 1e-6f)
-    {
-        float invLen = 1.0f / std::sqrt(lenFlat);
-        lookFlat[0] *= invLen;
-        lookFlat[2] *= invLen;
-    }
-    else
-    {
-        // Looking straight up/down: fall back to a sensible horizontal forward
-        lookFlat[0] = 0.0f;
-        lookFlat[2] = 1.0f;
-    }
+    // (A/D strafe without changing height). Looking straight up or down falls back to +Z.
+    const Vector3 lookFlat = Vector3(look.x, 0.0f, look.z).NormalizeOr(Vector3(0.0f, 0.0f, 1.0f));
     // Right vector consistent with a left-handed basis where +Z is forward:
-    // right = normalize(cross(worldUp, forwardFlat)). With forwardFlat = (lookFlat.x, 0, lookFlat.z)
-    // and worldUp = (0,1,0), this yields (lookFlat.z, 0, -lookFlat.x).
-    float right[3] = {lookFlat[2], 0.0f, -lookFlat[0]};
+    // right = normalize(cross(worldUp, forwardFlat)) = (lookFlat.z, 0, -lookFlat.x).
+    const Vector3 right(lookFlat.z, 0.0f, -lookFlat.x);
 
-    float moveDir[3] = {0.0f, 0.0f, 0.0f};
+    Vector3 moveDir(0.0f, 0.0f, 0.0f);
     if (moveForward)
-    {
-        moveDir[0] += forwardMove[0];
-        moveDir[1] += forwardMove[1];
-        moveDir[2] += forwardMove[2];
-    }
+        moveDir = moveDir + look;
     if (moveBackward)
-    {
-        moveDir[0] -= forwardMove[0];
-        moveDir[1] -= forwardMove[1];
-        moveDir[2] -= forwardMove[2];
-    }
+        moveDir = moveDir - look;
     if (moveRight)
-    {
-        moveDir[0] += right[0];
-        moveDir[2] += right[2];
-    }
+        moveDir = moveDir + right;
     if (moveLeft)
-    {
-        moveDir[0] -= right[0];
-        moveDir[2] -= right[2];
-    }
+        moveDir = moveDir - right;
     // World vertical, not camera-relative: Q/E must raise/lower the eye even
     // when the look direction is pitched, matching WASD's flattened strafe.
     if (moveUp)
-        moveDir[1] += 1.0f;
+        moveDir.y += 1.0f;
     if (moveDown)
-        moveDir[1] -= 1.0f;
+        moveDir.y -= 1.0f;
 
     // Rest thresholds for the eased fly velocity (squared magnitudes).
     constexpr float kMoveInputEpsSq = 1e-6f;
     constexpr float kVelocityRestEpsSq = 1e-4f; // ~0.01 u/s — imperceptible coast
 
-    float targetVel[3] = {0.0f, 0.0f, 0.0f};
-    const float inputLenSq = moveDir[0] * moveDir[0] + moveDir[1] * moveDir[1] + moveDir[2] * moveDir[2];
+    Vector3 targetVel(0.0f, 0.0f, 0.0f);
+    const float inputLenSq = moveDir.LengthSquared();
     if (inputLenSq > kMoveInputEpsSq)
     {
-        Normalize3(moveDir);
         m_MoveSpeed = GetSceneViewMoveSpeed();
-        const float speed = m_MoveSpeed * speedMultiplier;
-        targetVel[0] = moveDir[0] * speed;
-        targetVel[1] = moveDir[1] * speed;
-        targetVel[2] = moveDir[2] * speed;
+        targetVel = moveDir.Normalize() * (m_MoveSpeed * speedMultiplier);
     }
 
     // Ease the velocity toward the input direction with the acceleration-time
@@ -3154,31 +2910,24 @@ void SceneViewController::UpdateCamera(float deltaSeconds, bool moveForward, boo
     const float accelTime = GetSceneViewMoveAccelerationTime();
     if (accelTime <= 0.0f)
     {
-        m_CamVelocity[0] = targetVel[0];
-        m_CamVelocity[1] = targetVel[1];
-        m_CamVelocity[2] = targetVel[2];
+        m_CamVelocity = targetVel;
     }
     else
     {
         const float blend = 1.0f - std::exp(-deltaSeconds / accelTime);
-        m_CamVelocity[0] += (targetVel[0] - m_CamVelocity[0]) * blend;
-        m_CamVelocity[1] += (targetVel[1] - m_CamVelocity[1]) * blend;
-        m_CamVelocity[2] += (targetVel[2] - m_CamVelocity[2]) * blend;
+        m_CamVelocity = Mathematics::Lerp(m_CamVelocity, targetVel, blend);
     }
 
     // Snap the exponential tail to zero once input has stopped so the camera
     // comes to a true rest instead of drifting by ever-smaller steps.
-    const float velLenSq = m_CamVelocity[0] * m_CamVelocity[0] +
-                           m_CamVelocity[1] * m_CamVelocity[1] +
-                           m_CamVelocity[2] * m_CamVelocity[2];
+    const float velLenSq = m_CamVelocity.x * m_CamVelocity.x + m_CamVelocity.y * m_CamVelocity.y +
+                           m_CamVelocity.z * m_CamVelocity.z;
     if (inputLenSq <= kMoveInputEpsSq && velLenSq < kVelocityRestEpsSq)
         ResetFlyVelocity();
 
     // Integrate in double: at planetary coordinates an fp32 += would round
     // sub-ULP steps (e.g. 4 mm at |pos| 5e4) to zero and freeze slow movement.
-    m_CamPos[0] += static_cast<double>(m_CamVelocity[0]) * deltaSeconds;
-    m_CamPos[1] += static_cast<double>(m_CamVelocity[1]) * deltaSeconds;
-    m_CamPos[2] += static_cast<double>(m_CamVelocity[2]) * deltaSeconds;
+    m_CamPos = m_CamPos + Mathematics::Vector3F64(m_CamVelocity) * static_cast<double>(deltaSeconds);
 
     // Update shared camera data early (in Update) so that ECS systems like
     // RenderGraphBuildSystem (which runs culling) see the current frame's camera
@@ -3203,13 +2952,11 @@ void SceneViewController::UpdateCamera(float deltaSeconds, bool moveForward, boo
         // (eye+look)-eye in fp32, which quantizes the rotation basis to
         // ULP(|eye|)-sized angular steps at planetary coordinates (~0.22 deg at
         // |eye| 5e4) — the scene-view rotation jitter at planet scale.
-        const Matrix4x4 viewM = Editor::CameraRig::BuildViewMatrixLH(
-            Editor::CameraRig::Vec3d{m_CamPos[0], m_CamPos[1], m_CamPos[2]},
-            m_CamYawDeg, m_CamPitchDeg);
+        const Matrix4x4 viewM = Editor::CameraRig::BuildViewMatrixLH(m_CamPos, m_CamYawDeg, m_CamPitchDeg);
 
         float nearClip = 0.1f;
         float farClip = 200.0f;
-        GetSceneViewClipPlanes(&GetWorld(), m_CamDistance, nearClip, farClip);
+        GetSceneViewClipPlanes(&GetWorld(), m_CamPos, m_CamDistance, nearClip, farClip);
 
         Matrix4x4 projM;
         if (m_Is2DMode || m_Orthographic)
@@ -3222,7 +2969,7 @@ void SceneViewController::UpdateCamera(float deltaSeconds, bool moveForward, boo
         else
         {
             const float fovDeg = GetSceneViewFieldOfViewDeg();
-            const float fovRad = fovDeg * 3.1415926535f / 180.0f;
+            const float fovRad = ToRadians(fovDeg);
             projM = GameEngine::Mathematics::MakePerspectiveLH_ZO_ReverseZ(
                 fovRad, aspect, nearClip, farClip);
         }
@@ -3233,8 +2980,7 @@ void SceneViewController::UpdateCamera(float deltaSeconds, bool moveForward, boo
         cam.proj = projM;
         cam.viewProj = viewProjM;
         cam.cameraPos.w = m_Is2DMode ? 1.0f : 0.0f;
-        GameEngine::Engine::Renderer::SetCameraEye(
-            cam, GameEngine::Mathematics::WorldPosition{m_CamPos[0], m_CamPos[1], m_CamPos[2]});
+        GameEngine::Engine::Renderer::SetCameraEye(cam, m_CamPos);
         if (m_RenderServices)
         {
             m_RenderServices->Views().SetCameraData(m_CameraId, cam, {nearClip, farClip});
@@ -3275,30 +3021,18 @@ void SceneViewController::UpdateOrbit(bool orbiting)
     // fp32 would land the position on the ULP grid of |pos| every frame
     // (~4 mm at 5e4, ~0.5 m at Earth radius) — visible parallax snapping when
     // orbiting close to a surface at planetary coordinates.
-    using Editor::CameraRig::Vec3d;
-    const Vec3d camPos{m_CamPos[0], m_CamPos[1], m_CamPos[2]};
-
     if (!m_IsOrbiting)
     {
         // First orbit frame: choose a pivot some distance along the forward
         // direction (the same direction we use for "W" movement).
-        const Vec3d pivot = Editor::CameraRig::OrbitPivotFromCamera(
-            camPos, m_CamYawDeg, m_CamPitchDeg, m_CamDistance);
-        m_OrbitPivot[0] = pivot.X;
-        m_OrbitPivot[1] = pivot.Y;
-        m_OrbitPivot[2] = pivot.Z;
+        m_OrbitPivot = Editor::CameraRig::OrbitPivotFromCamera(m_CamPos, m_CamYawDeg, m_CamPitchDeg, m_CamDistance);
         m_IsOrbiting = true;
         // Do not move the camera on the first frame to avoid a visible jump.
         return;
     }
 
     // Subsequent frames: keep the camera on a sphere around the pivot at m_CamDistance.
-    const Vec3d pivot{m_OrbitPivot[0], m_OrbitPivot[1], m_OrbitPivot[2]};
-    const Vec3d newCam = Editor::CameraRig::OrbitCameraPosition(
-        pivot, m_CamYawDeg, m_CamPitchDeg, m_CamDistance);
-    m_CamPos[0] = newCam.X;
-    m_CamPos[1] = newCam.Y;
-    m_CamPos[2] = newCam.Z;
+    m_CamPos = Editor::CameraRig::OrbitCameraPosition(m_OrbitPivot, m_CamYawDeg, m_CamPitchDeg, m_CamDistance);
 }
 
 void SceneViewController::UpdatePan(float deltaX, float deltaY, float viewportHeightPx)
@@ -3309,9 +3043,8 @@ void SceneViewController::UpdatePan(float deltaX, float deltaY, float viewportHe
     // Runs in double: at planetary coordinates fp32 += rounds sub-ULP steps to
     // zero (pan sticks/steps near a planet surface; dead entirely at Earth
     // radius for steps under ~0.25 m).
-    using Editor::CameraRig::Vec3d;
-    Vec3d right{};
-    Vec3d up{};
+    Mathematics::Vector3F64 right;
+    Mathematics::Vector3F64 up;
     Editor::CameraRig::PanBasis(m_CamYawDeg, m_CamPitchDeg, right, up);
 
     // Perspective keeps the tuned distance multiplier. Orthographic panning
@@ -3325,17 +3058,9 @@ void SceneViewController::UpdatePan(float deltaX, float deltaY, float viewportHe
     const double moveX = -static_cast<double>(deltaX) * panSpeed;
     const double moveY = static_cast<double>(deltaY) * panSpeed;
 
-    const double dx = right.X * moveX + up.X * moveY;
-    const double dy = right.Y * moveX + up.Y * moveY;
-    const double dz = right.Z * moveX + up.Z * moveY;
-
-    m_CamPos[0] += dx;
-    m_CamPos[1] += dy;
-    m_CamPos[2] += dz;
-
-    m_OrbitPivot[0] += dx;
-    m_OrbitPivot[1] += dy;
-    m_OrbitPivot[2] += dz;
+    const Mathematics::Vector3F64 move = right * moveX + up * moveY;
+    m_CamPos = m_CamPos + move;
+    m_OrbitPivot = m_OrbitPivot + move;
 }
 
 bool SceneViewController::ZoomOrthographicStep(int direction)
@@ -3344,16 +3069,14 @@ bool SceneViewController::ZoomOrthographicStep(int direction)
     uint32_t rasterHeight = SceneViewEffectiveViewportHeight(&GetWorld(), m_LastW, m_LastH, true);
     if (rasterHeight == 0) return false;
     const double next = Editor::CameraRig::StepOrthographicPixelZoom(m_CamDistance, rasterHeight, direction);
-    if (next < GetSceneViewMinOrbitDistance(&GetWorld()) ||
+    if (next < GetSceneViewMinOrbitDistance() ||
         (next > Editor::SceneViewSettings::Get().GetMaxDistance() && next > m_CamDistance)) return false;
     ResetFlyVelocity();
     m_CameraTween.Active = false;
     m_CamDistance = static_cast<float>(next);
     // Orthographic zoom changes the visible height without moving the camera
     // or its screen-center ray, so depth-band distances and panning stay put.
-    const auto pivot = Editor::CameraRig::OrbitPivotFromCamera(
-        {m_CamPos[0], m_CamPos[1], m_CamPos[2]}, m_CamYawDeg, m_CamPitchDeg, m_CamDistance);
-    m_OrbitPivot[0] = pivot.X; m_OrbitPivot[1] = pivot.Y; m_OrbitPivot[2] = pivot.Z;
+    m_OrbitPivot = Editor::CameraRig::OrbitPivotFromCamera(m_CamPos, m_CamYawDeg, m_CamPitchDeg, m_CamDistance);
     return true;
 }
 
@@ -3378,7 +3101,7 @@ void SceneViewController::UpdateDolly(float deltaY)
         const float prevDistance = m_CamDistance;
         m_CamDistance += deltaY * kDollySpeed * dollyScale;
 
-        const float minDist = GetSceneViewMinOrbitDistance(&GetWorld());
+        const float minDist = GetSceneViewMinOrbitDistance();
         if (m_CamDistance < minDist)
             m_CamDistance = minDist;
         const float maxDist = Editor::SceneViewSettings::Get().GetMaxDistance();
@@ -3394,16 +3117,8 @@ void SceneViewController::UpdateDolly(float deltaY)
 
     // If we have not orbited yet, the pivot is still at default (origin). Establish it from
     // the current camera so the first scroll just zooms in place instead of snapping the view.
-    using Editor::CameraRig::Vec3d;
     if (!m_IsOrbiting)
-    {
-        const Vec3d pivot = Editor::CameraRig::OrbitPivotFromCamera(
-            Vec3d{m_CamPos[0], m_CamPos[1], m_CamPos[2]},
-            m_CamYawDeg, m_CamPitchDeg, m_CamDistance);
-        m_OrbitPivot[0] = pivot.X;
-        m_OrbitPivot[1] = pivot.Y;
-        m_OrbitPivot[2] = pivot.Z;
-    }
+        m_OrbitPivot = Editor::CameraRig::OrbitPivotFromCamera(m_CamPos, m_CamYawDeg, m_CamPitchDeg, m_CamDistance);
 
     // Scale zoom by distance, but keep a reference floor so the wheel does not
     // crawl to a stop well above the minimum (multiplicative-only damping).
@@ -3411,7 +3126,7 @@ void SceneViewController::UpdateDolly(float deltaY)
     m_CamDistance += deltaY * kDollySpeed * dollyScale;
 
     // Clamp distance to reasonable range (user-configurable max; min matches near clip)
-    const float minDist = GetSceneViewMinOrbitDistance(&GetWorld());
+    const float minDist = GetSceneViewMinOrbitDistance();
     if (m_CamDistance < minDist)
         m_CamDistance = minDist;
     {
@@ -3425,21 +3140,16 @@ void SceneViewController::UpdateDolly(float deltaY)
     // Update camera position to maintain view of the orbit pivot at the new
     // distance (double: fp32 would quantize the position to the ULP grid of
     // |pos| — visible stepping at planetary coordinates).
-    const Vec3d newCam = Editor::CameraRig::OrbitCameraPosition(
-        Vec3d{m_OrbitPivot[0], m_OrbitPivot[1], m_OrbitPivot[2]},
-        m_CamYawDeg, m_CamPitchDeg, m_CamDistance);
-    m_CamPos[0] = newCam.X;
-    m_CamPos[1] = newCam.Y;
-    m_CamPos[2] = newCam.Z;
+    m_CamPos = Editor::CameraRig::OrbitCameraPosition(m_OrbitPivot, m_CamYawDeg, m_CamPitchDeg, m_CamDistance);
 }
 
-void SceneViewController::FramePerspectiveBounds(const Mathematics::AABB& bounds)
+void SceneViewController::FramePerspectiveBounds(const Editor::SubtreeWorldBounds& bounds)
 {
     const float aspect = m_LastW > 0 && m_LastH > 0
                              ? static_cast<float>(m_LastW) / static_cast<float>(m_LastH)
                              : 1.0f;
-    const auto pose = Editor::ComputePerspectiveFramingPose(bounds, GetCameraPose(),
-                                                            GetSceneViewFieldOfViewDeg(), aspect, GetSceneViewMinOrbitDistance(&GetWorld()));
+    const auto pose = Editor::ComputePerspectiveFramingPose(bounds.Anchor, bounds.Box, GetCameraPose(),
+                                                            GetSceneViewFieldOfViewDeg(), aspect, GetSceneViewMinOrbitDistance());
     ResetFlyVelocity();
     StartCameraTween(pose, kCameraMoveSeconds);
 }
@@ -3447,7 +3157,7 @@ void SceneViewController::FramePerspectiveBounds(const Mathematics::AABB& bounds
 void SceneViewController::FrameOrigin()
 {
     // Frame the selected entity if one exists, otherwise frame world origin
-    Mathematics::Vector3 target(0.0f, 0.0f, 0.0f);
+    Mathematics::WorldPosition target{};
     float frameDistance = m_CamDistance;
     bool framedToolSelection = false;
     bool framedMeasureEndpoint = false;
@@ -3455,7 +3165,7 @@ void SceneViewController::FrameOrigin()
     // A registered tool's selection finer than an entity (a spline knot) frames first.
     for (const Editor::SceneViewToolStripEntry& entry : Editor::SceneViewToolStripRegistry::Get().Entries())
     {
-        Mathematics::Vector3 toolTarget{};
+        Mathematics::WorldPosition toolTarget{};
         if (entry.FrameTarget && entry.FrameTarget(GetWorld(), toolTarget))
         {
             target = toolTarget;
@@ -3465,8 +3175,10 @@ void SceneViewController::FrameOrigin()
         }
     }
 
-    if (!framedToolSelection && GetSelectedMeasureEndpointWorldPosition(target))
+    Mathematics::WorldPosition measureEndpoint{};
+    if (!framedToolSelection && GetSelectedMeasureEndpointWorldPosition(measureEndpoint))
     {
+        target = measureEndpoint;
         frameDistance = 2.0f;
         framedMeasureEndpoint = true;
     }
@@ -3474,40 +3186,21 @@ void SceneViewController::FrameOrigin()
     if (m_TransformTool)
     {
         auto targetEntity = m_TransformTool->GetTargetEntity();
-        if (targetEntity.IsValid() && !framedToolSelection && !framedMeasureEndpoint)
+        auto* world = &GetWorld();
+        // Frame the bounds union of the whole subtree, in the sector of its root: multi-submesh model roots
+        // carry no LocalBounds of their own, so framing only the root's bounds would zoom inside the model.
+        Editor::SubtreeWorldBounds subtree;
+        if (targetEntity.IsValid() && !framedToolSelection && !framedMeasureEndpoint &&
+            Editor::ComputeSubtreeWorldBounds(*world, targetEntity, subtree))
         {
-            // Get the entity's world transform position
-            auto* world = &GetWorld();
-            if (world->IsValid(targetEntity))
+            if (subtree.HasBounds && !m_Is2DMode && !m_Orthographic)
             {
-                Mathematics::Matrix4x4 targetWorld = Mathematics::Matrix4x4::Identity();
-                if (GetEntityWorldMatrixForMeasure(world, targetEntity, targetWorld))
-                {
-                    // Extract position from world transform matrix
-                    target = Mathematics::Vector3(targetWorld[3].x, targetWorld[3].y, targetWorld[3].z);
-
-                    // Frame the bounds union of the whole subtree: multi-submesh
-                    // model roots carry no LocalBounds of their own, so framing
-                    // only the root's bounds would zoom inside the model.
-                    Editor::SubtreeWorldBounds subtree;
-                    if (Editor::ComputeSubtreeWorldBounds(*world, targetEntity, subtree) && subtree.HasBounds)
-                    {
-                        if (!m_Is2DMode && !m_Orthographic)
-                        {
-                            FramePerspectiveBounds(subtree.Box);
-                            return;
-                        }
-                        frameDistance = std::max(subtree.Radius() * 1.8f, 0.5f);
-
-                        target = subtree.Center();
-                    }
-                    else
-                    {
-                        // No bounds, zoom in to a reasonable close distance
-                        frameDistance = 3.0f;
-                    }
-                }
+                FramePerspectiveBounds(subtree);
+                return;
             }
+            const Editor::FramingTarget framing = Editor::ComputeFramingTarget(subtree);
+            target = framing.Target;
+            frameDistance = framing.Distance;
         }
     }
 
@@ -3533,7 +3226,7 @@ void SceneViewController::FrameOrigin()
         }
         else
         {
-            const float minDist = GetSceneViewMinOrbitDistance(&GetWorld());
+            const float minDist = GetSceneViewMinOrbitDistance();
             const float maxDist = Editor::SceneViewSettings::Get().GetMaxDistance();
             m_CamDistance = std::clamp(orthoH * 1.2f, minDist, maxDist);
         }
@@ -3544,62 +3237,15 @@ void SceneViewController::FrameOrigin()
     }
 
     // The camera position and orbit pivot are stored in double precision.
-    m_CamPos[0] = target.x - dir.x * m_CamDistance;
-    m_CamPos[1] = target.y - dir.y * m_CamDistance;
-    m_CamPos[2] = target.z - dir.z * m_CamDistance;
-
-    m_OrbitPivot[0] = target.x;
-    m_OrbitPivot[1] = target.y;
-    m_OrbitPivot[2] = target.z;
+    m_OrbitPivot = target;
+    m_CamPos = m_OrbitPivot + dir * -m_CamDistance;
 }
 
 void SceneViewController::FrameAll()
 {
-    // Frame all objects in the scene by calculating a bounding box that encompasses everything
-    using GameEngine::Components::LocalBounds;
-    using GameEngine::Components::WorldTransform;
-
-    auto* world = &GetWorld();
-
-    // Calculate combined bounds
-    float minBounds[3] = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
-    float maxBounds[3] = {std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
-    bool foundAny = false;
-
-    // Iterate through all entities that have LocalBounds and compute world AABBs
-    auto archetypes = world->GetAllArchetypes();
-    for (auto* arch : archetypes)
-    {
-        if (!arch)
-            continue;
-
-        auto entities = arch->CollectEntities();
-        for (const auto& entity : entities)
-        {
-            const LocalBounds* bounds = world->GetComponent<LocalBounds>(entity);
-            if (!bounds || bounds->Box.RadiusSquared() <= 0.0f)
-                continue;
-
-            const auto* worldXf = world->GetComponent<WorldTransform>(entity);
-            if (!worldXf)
-                continue;
-
-            const auto aabb = bounds->Box.TransformToAABB(
-                worldXf->ToMatrix4x4(worldXf->GetPosition() - Mathematics::WorldPosition{}).Data());
-
-            minBounds[0] = std::min(minBounds[0], aabb.min.x);
-            minBounds[1] = std::min(minBounds[1], aabb.min.y);
-            minBounds[2] = std::min(minBounds[2], aabb.min.z);
-
-            maxBounds[0] = std::max(maxBounds[0], aabb.max.x);
-            maxBounds[1] = std::max(maxBounds[1], aabb.max.y);
-            maxBounds[2] = std::max(maxBounds[2], aabb.max.z);
-
-            foundAny = true;
-        }
-    }
-
-    if (!foundAny)
+    // Frame all objects in the scene by the box that holds every entity with bounds.
+    const Editor::SubtreeWorldBounds scene = Editor::ComputeSceneWorldBounds(GetWorld());
+    if (!scene.HasBounds)
     {
         // No objects found, frame the world origin
         FrameOrigin();
@@ -3608,45 +3254,27 @@ void SceneViewController::FrameAll()
 
     if (!m_Is2DMode && !m_Orthographic)
     {
-        FramePerspectiveBounds({{minBounds[0], minBounds[1], minBounds[2]},
-                                {maxBounds[0], maxBounds[1], maxBounds[2]}});
+        FramePerspectiveBounds(scene);
         return;
     }
 
-    // Calculate center of combined bounds
-    float target[3] = {
-        (minBounds[0] + maxBounds[0]) * 0.5f,
-        (minBounds[1] + maxBounds[1]) * 0.5f,
-        (minBounds[2] + maxBounds[2]) * 0.5f};
-
-    float extent[3] = {
-        (maxBounds[0] - minBounds[0]) * 0.5f,
-        (maxBounds[1] - minBounds[1]) * 0.5f,
-        (maxBounds[2] - minBounds[2]) * 0.5f};
+    using Mathematics::Vector3;
+    const Vector3 extent = (scene.Box.max - scene.Box.min) * 0.5f;
 
     // Place the camera to look at the target from the current viewing direction
-    float yawR = m_CamYawDeg * 3.1415926535f / 180.0f;
-    float pitR = m_CamPitchDeg * 3.1415926535f / 180.0f;
-    float dir[3] = {
-        std::cos(pitR) * std::cos(yawR),
-        std::sin(pitR),
-        std::cos(pitR) * std::sin(yawR)};
-    Normalize3(dir);
+    const float yawR = m_CamYawDeg * 3.1415926535f / 180.0f;
+    const float pitR = m_CamPitchDeg * 3.1415926535f / 180.0f;
+    const Vector3 dir =
+        Vector3(std::cos(pitR) * std::cos(yawR), std::sin(pitR), std::cos(pitR) * std::sin(yawR)).NormalizeOrZero();
 
     // Orthographic and 2D: m_CamDistance is the visible height.
     // Use the scene extent projected onto the screen axes for best fit.
     const float aspect = (m_LastH > 0) ? static_cast<float>(m_LastW) / static_cast<float>(m_LastH) : 1.0f;
-    const float worldUp[3] = {0.0f, 1.0f, 0.0f};
-    float right[3];
-    Cross3(worldUp, dir, right);
-    Normalize3(right);
+    const Vector3 right = Vector3::Cross(Vector3(0.0f, 1.0f, 0.0f), dir).NormalizeOrZero();
+    const Vector3 up = Vector3::Cross(dir, right).NormalizeOrZero();
 
-    float up[3];
-    Cross3(dir, right, up);
-    Normalize3(up);
-
-    const float halfW = std::abs(right[0]) * extent[0] + std::abs(right[1]) * extent[1] + std::abs(right[2]) * extent[2];
-    const float halfH = std::abs(up[0]) * extent[0] + std::abs(up[1]) * extent[1] + std::abs(up[2]) * extent[2];
+    const float halfW = std::abs(right.x) * extent.x + std::abs(right.y) * extent.y + std::abs(right.z) * extent.z;
+    const float halfH = std::abs(up.x) * extent.x + std::abs(up.y) * extent.y + std::abs(up.z) * extent.z;
     float orthoH = std::max(halfH * 2.0f, 1.0f);
     if (aspect > 0.001f)
         orthoH = std::max(orthoH, (halfW * 2.0f) / aspect);
@@ -3656,116 +3284,46 @@ void SceneViewController::FrameAll()
     }
     else
     {
-        const float minDist = GetSceneViewMinOrbitDistance(&GetWorld());
+        const float minDist = GetSceneViewMinOrbitDistance();
         const float maxDist = Editor::SceneViewSettings::Get().GetMaxDistance();
         m_CamDistance = std::clamp(orthoH * 1.2f, minDist, maxDist);
     }
-    m_CamPos[0] = target[0] - dir[0] * m_CamDistance;
-    m_CamPos[1] = target[1] - dir[1] * m_CamDistance;
-    m_CamPos[2] = target[2] - dir[2] * m_CamDistance;
+    m_OrbitPivot = scene.Center();
+    m_CamPos = m_OrbitPivot + dir * -m_CamDistance;
+}
 
-    m_OrbitPivot[0] = target[0];
-    m_OrbitPivot[1] = target[1];
-    m_OrbitPivot[2] = target[2];
+Editor::SceneTools::ScenePointerCamera SceneViewController::PointerCamera() const
+{
+    Editor::SceneTools::ScenePointerCamera camera;
+    camera.Eye = m_CamPos;
+    camera.YawDeg = m_CamYawDeg;
+    camera.PitchDeg = m_CamPitchDeg;
+    camera.FieldOfViewDeg = GetSceneViewFieldOfViewDeg();
+    camera.OrthoHeight = GetGizmoOrthoHeightOrZero();
+    camera.IsEditor2D = m_Is2DMode;
+    return camera;
+}
+
+Mathematics::WorldPosition SceneViewController::GetPointerAnchor() const
+{
+    return Editor::SceneTools::HeldPointerAnchor(m_PointerAnchorHold, m_CamPos);
 }
 
 void SceneViewController::PopulatePointerCameraState(Editor::SceneTools::ScenePointerEvent& ev) const
 {
-    ev.cameraPos = GetCameraWorldPos();
-    ev.IsEditor2D = m_Is2DMode;
-
-    const float yawR = m_CamYawDeg * 3.1415926535f / 180.0f;
-    const float pitR = m_CamPitchDeg * 3.1415926535f / 180.0f;
-
-    using Mathematics::Vector3;
-    ev.cameraForward = Vector3(std::cos(pitR) * std::cos(yawR),
-                               std::sin(pitR),
-                               std::cos(pitR) * std::sin(yawR)).NormalizeOrZero();
-    ev.cameraRight = Vector3::Cross(Vector3(0.0f, 1.0f, 0.0f), ev.cameraForward).NormalizeOrZero();
-    ev.cameraUp = Vector3::Cross(ev.cameraForward, ev.cameraRight).NormalizeOrZero();
-
-    if (m_Is2DMode || m_Orthographic)
-    {
-        ev.tanHalfFovY = 0.0f;
-        ev.orthoHeight = m_CamDistance;
-    }
-    else
-    {
-        const float fovYDeg = GetSceneViewFieldOfViewDeg();
-        ev.tanHalfFovY = std::tan(fovYDeg * 3.1415926535f / 360.0f);
-        ev.orthoHeight = 0.0f;
-    }
+    Editor::SceneTools::PopulateScenePointerEvent(PointerCamera(), GetPointerAnchor(), ev);
 }
 
-Editor::SceneTools::GizmoRay SceneViewController::MakeGizmoRay(float viewX, float viewY, float viewWidth, float viewHeight) const
+void SceneViewController::PopulatePointerEvent(Editor::SceneTools::ScenePointerEvent& ev)
 {
-    using namespace Editor::SceneTools;
+    Editor::SceneTools::PopulateScenePointerEvent(
+        PointerCamera(), Editor::SceneTools::HoldPointerAnchor(m_PointerAnchorHold, ev, m_CamPos), ev);
+}
 
-    GizmoRay ray{};
-
-    // Always provide a sensible origin based on the current editor camera.
-    ray.origin.x = static_cast<float>(m_CamPos[0]);
-    ray.origin.y = static_cast<float>(m_CamPos[1]);
-    ray.origin.z = static_cast<float>(m_CamPos[2]);
-
-    // Fallback: if the viewport has no meaningful size, just shoot along the view direction.
-    if (viewWidth <= 0.0f || viewHeight <= 0.0f)
-    {
-        float yawR = m_CamYawDeg * 3.1415926535f / 180.0f;
-        float pitR = m_CamPitchDeg * 3.1415926535f / 180.0f;
-        ray.direction = Mathematics::Vector3(std::cos(pitR) * std::cos(yawR),
-                                             std::sin(pitR),
-                                             std::cos(pitR) * std::sin(yawR)).NormalizeOrZero();
-        return ray;
-    }
-
-    // Convert from view-local pixels to normalized device coordinates in [-1, 1].
-    const float ndcX = (2.0f * viewX) / viewWidth - 1.0f;
-    const float ndcY = 1.0f - (2.0f * viewY) / viewHeight; // UI Y-down -> NDC Y-up
-
-    const float aspect = (viewHeight > 0.0f) ? (viewWidth / viewHeight) : 1.0f;
-
-    // Build a world-space camera basis from yaw/pitch (matches UpdateCamera).
-    const float yawR = m_CamYawDeg * 3.1415926535f / 180.0f;
-    const float pitR = m_CamPitchDeg * 3.1415926535f / 180.0f;
-
-    using Mathematics::Vector3;
-    const Vector3 forward = Vector3(std::cos(pitR) * std::cos(yawR),
-                                    std::sin(pitR),
-                                    std::cos(pitR) * std::sin(yawR)).NormalizeOrZero();
-    const Vector3 right = Vector3::Cross(Vector3(0.0f, 1.0f, 0.0f), forward).NormalizeOrZero();
-    const Vector3 up = Vector3::Cross(forward, right).NormalizeOrZero();
-
-    if (m_Is2DMode || m_Orthographic)
-    {
-        // Orthographic ray: all rays are parallel (same direction = camera forward).
-        // The origin varies across the viewport based on the ortho half-extents.
-        const float halfH = m_CamDistance * 0.5f;
-        const float halfW = halfH * aspect;
-
-        // Offset in double so the sub-ULP viewport offsets survive at
-        // planetary coordinates; a single fp32 rounding on store.
-        const Vector3 offset = right * ndcX * halfW + up * ndcY * halfH;
-        ray.origin.x = static_cast<float>(m_CamPos[0] + static_cast<double>(offset.x));
-        ray.origin.y = static_cast<float>(m_CamPos[1] + static_cast<double>(offset.y));
-        ray.origin.z = static_cast<float>(m_CamPos[2] + static_cast<double>(offset.z));
-
-        ray.direction = forward;
-    }
-    else
-    {
-        const float fovYDeg = GetSceneViewFieldOfViewDeg();
-        const float tanHalfFovY = std::tan(fovYDeg * 3.1415926535f / 360.0f);
-
-        // View-space ray direction (camera at origin looking down +Z).
-        const float tanHalfFovX = tanHalfFovY * aspect;
-        const Vector3 dirCamera = Vector3(ndcX * tanHalfFovX, ndcY * tanHalfFovY, 1.0f).NormalizeOrZero();
-
-        // Transform view-space ray into world space.
-        ray.direction = (right * dirCamera.x + up * dirCamera.y + forward * dirCamera.z).NormalizeOrZero();
-    }
-
-    return ray;
+Mathematics::WorldRay SceneViewController::MakePointerRay(float viewX, float viewY, float viewWidth,
+                                                          float viewHeight) const
+{
+    return Editor::SceneTools::MakeScenePointerRay(PointerCamera(), viewX, viewY, viewWidth, viewHeight);
 }
 
 void SceneViewController::SchedulePipelinePreWarm()
@@ -4017,22 +3575,13 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
     // open-field — PR #253); GE_HZB_OCCLUSION=0 is the kill switch back to
     // frustum-only. Never for the fixed-orthographic 2D view (the main-view
     // HZB doesn't apply to an ortho frustum), and never for thumbnails /
-    // probes / GameView (those controllers set their own strategy). Read
-    // once; the strategy is stateless (prevVisible history lives in
+    // probes / GameView (those controllers set their own strategy). The
+    // engine's default strategy is stateless (prevVisible history lives in
     // GPUCullingPipeline keyed by viewId).
-    static const bool kHzbOcclusionEnabled = []
-    {
-        if (const char* env = std::getenv("GE_HZB_OCCLUSION"))
-            return env[0] != '0';
-        return true;
-    }();
     if (m_FixedViewOrientation != FixedViewOrientation::Free)
         rs->Views().SetViewCullingStrategy(m_ViewId, FixedOrthographicSceneViewCullingStrategy());
-    else if (kHzbOcclusionEnabled)
-        rs->Views().SetViewCullingStrategy(m_ViewId,
-                                   std::make_shared<Rendering::HzbCullingStrategy>());
     else
-        rs->Views().SetViewCullingStrategy(m_ViewId, nullptr);
+        rs->Views().SetViewCullingStrategy(m_ViewId, Rendering::MakeDefaultOcclusionStrategyOrNull());
 
     // Authoritative CameraData from the exact viewport dims — identical math
     // to the old arm so both arms produce the same projection.
@@ -4047,13 +3596,11 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
 
         // Double-precision view build — identical math to UpdateCamera so both
         // arms produce the same matrices (see the rotation-jitter note there).
-        const Matrix4x4 viewM = Editor::CameraRig::BuildViewMatrixLH(
-            Editor::CameraRig::Vec3d{m_CamPos[0], m_CamPos[1], m_CamPos[2]},
-            m_CamYawDeg, m_CamPitchDeg);
+        const Matrix4x4 viewM = Editor::CameraRig::BuildViewMatrixLH(m_CamPos, m_CamYawDeg, m_CamPitchDeg);
 
         float nearClip = 0.1f;
         float farClip = 200.0f;
-        GetSceneViewClipPlanes(&GetWorld(), m_CamDistance, nearClip, farClip);
+        GetSceneViewClipPlanes(&GetWorld(), m_CamPos, m_CamDistance, nearClip, farClip);
 
         Matrix4x4 projM;
         if (m_Is2DMode || m_Orthographic)
@@ -4066,7 +3613,7 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
         else
         {
             const float fovDeg = GetSceneViewFieldOfViewDeg();
-            const float fovRad = fovDeg * 3.1415926535f / 180.0f;
+            const float fovRad = ToRadians(fovDeg);
             projM = GameEngine::Mathematics::MakePerspectiveLH_ZO_ReverseZ(fovRad, aspect,
                                                                            nearClip, farClip);
         }
@@ -4077,8 +3624,7 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
         cam.proj = projM;
         cam.viewProj = viewProjM;
         cam.cameraPos.w = m_Is2DMode ? 1.0f : 0.0f;
-        GameEngine::Engine::Renderer::SetCameraEye(
-            cam, GameEngine::Mathematics::WorldPosition{m_CamPos[0], m_CamPos[1], m_CamPos[2]});
+        GameEngine::Engine::Renderer::SetCameraEye(cam, m_CamPos);
 
         m_FrameCameraData = cam;
         m_FrameCameraViewportW = w;
@@ -4121,6 +3667,7 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
         const bool colorFilterOn = svSettings.GetPostFxColorFilterEnabled();
         const bool casOn = svSettings.GetPostFxCasEnabled();
         const bool crtOn = svSettings.GetPostFxCrtEnabled();
+        const bool fogOn = svSettings.GetPostFxFogEnabled();
         const Editor::SceneViewExposureMode exposureMode = svSettings.GetExposureMode();
         const bool autoExposureOn = exposureMode == Editor::SceneViewExposureMode::Auto;
         const bool lightsMeterOn =
@@ -4135,7 +3682,7 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
         // it into the seed keeps the toggle image-invariant. The feature is
         // fetched lazily so views that never meter never create it.
         if (autoExposureOn && !m_ExposureReadback)
-            m_ExposureReadback = &rs->EnsureFeature<Engine::Renderer::ExposureReadbackFeature>();
+            m_ExposureReadback = &rs->EnsureFeature<Engine::Renderer::ExposureReadbackFeature>(rs->Views());
         if (!autoExposureOn)
             m_MeteredExposureEv.reset();
         if (m_ExposureReadback)
@@ -4153,10 +3700,11 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
 
         // The lights meter's reading for the popover: the same measurement AutoExposureNode meters
         // this view with (IncidentLightMeter), before the clamps and compensation.
-        if (lightsMeterOn)
+        const Rendering::ViewDesc* meteredView = lightsMeterOn ? rs->Views().FindViewDesc(m_ViewId) : nullptr;
+        if (meteredView)
         {
-            const std::optional<Engine::Renderer::IncidentLight> light = Engine::Renderer::MeasureIncidentLight(
-                rs->GetWorldLights(GetWorld().GetWorldId()), Engine::Renderer::ReadIncidentEnvironment(*rs));
+            const std::optional<Engine::Renderer::IncidentLight> light =
+                Engine::Renderer::MeasureViewIncidentLight(*rs, *meteredView);
             if (light)
                 m_LightsReadingEv = Engine::Renderer::IncidentLightEv100(*light);
         }
@@ -4166,7 +3714,7 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
         }
 
         const bool needsToolbarOverride =
-            !masterOn || !bloomOn || !tonemapOn || !colorFilterOn || !casOn || !crtOn ||
+            !masterOn || !bloomOn || !tonemapOn || !colorFilterOn || !casOn || !crtOn || !fogOn ||
             !autoExposureOn;
         const bool pp2dAlignCrt = m_Is2DMode && svSettings.GetPixelPerfect2D() && crtOn;
 
@@ -4217,14 +3765,26 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
                 const bool hdrOutputActive =
                     rs->GetDevice() &&
                     Rendering::IsHdrOutputModeActive(rs->GetDevice()->GetActiveHdrOutputMode());
+                // The view's local fog volumes are copied only while the switches turn the fog off.
+                const bool fogOff = !masterOn || !fogOn;
+                const std::span<const Engine::Renderer::VolumetricFogLocalVolume> extractedFogVolumes =
+                    rs->GetEffectiveVolumetricFogVolumes(m_ViewId, worldId);
+                std::vector<Engine::Renderer::VolumetricFogLocalVolume> localFogVolumes;
+                if (fogOff)
+                    localFogVolumes.assign(extractedFogVolumes.begin(), extractedFogVolumes.end());
                 Editor::ApplySceneViewPostProcessSwitches(
                     {.PostProcessing = masterOn,
                      .Bloom = bloomOn,
                      .Tonemap = tonemapOn,
                      .ColorFilter = colorFilterOn,
                      .ContrastAdaptiveSharpening = casOn,
-                     .Crt = crtOn},
-                    hdrOutputActive, pp);
+                     .Crt = crtOn,
+                     .Fog = fogOn},
+                    hdrOutputActive, pp, localFogVolumes);
+                // Extraction writes this view's fog list again every frame, so an emptied list
+                // lasts only while the switches keep the fog off.
+                if (fogOff && localFogVolumes.size() != extractedFogVolumes.size())
+                    rs->Views().SetViewVolumetricFogVolumesOverride(m_ViewId, std::move(localFogVolumes));
                 // Fixed: pin the Scene View to the Fixed EV100 instead of leaving a
                 // metered/stale scale. This override is authoritative for
                 // the view, so exposure is set here rather than via the clobbered camera path.

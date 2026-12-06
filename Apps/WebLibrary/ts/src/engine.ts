@@ -254,8 +254,9 @@ export async function createEngine(options: EngineOptions, host: Host, loadCore:
         engine.createDefaultWorld();
         engine.attach();
     } catch (error) {
-        // A rejected create leaves nothing running: no resize observer, no module.
-        await engine.dispose();
+        // A rejected create leaves nothing running: no resize observer, no module. It reports
+        // its own error: a failure of the shutdown after it does not replace that error.
+        await engine.dispose().catch(() => undefined);
         throw error;
     }
     return engine;

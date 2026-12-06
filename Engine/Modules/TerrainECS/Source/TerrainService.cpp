@@ -3,7 +3,6 @@
 #include "Mathematics/Interpolation.h"
 #include "PhysicsECS/HeightFieldDataProvider.h"
 #include "Physics/PhysicsShapes.h"
-#include "Terrain/CDLODSelection.h"
 #include "TerrainECS/Planet/PlanetPageRequester.h"
 #include "TerrainECS/Planet/PlanetSculptDab.h"
 #include "TerrainECS/BakeWarningLatch.h"
@@ -11,6 +10,7 @@
 #include "TerrainHeightFunction/TerrainHeightFunctionInstances.h"
 #include "TerrainHeightFunction/TerrainHeightFunctionRegistry.h"
 #include "PageStreaming/Height/HeightLayerStore.h"
+#include "PageStreaming/Height/HeightmapMipChain.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 #include "TerrainECS/RawHeightmap.h"
 #include "TerrainECS/TerrainSizingPlan.h"
@@ -22,19 +22,21 @@
 #include "Core/Engine.h"
 #include "Assets/AssetManager.h"
 #include "Assets/BinaryAsset.h"
+#include "Assets/TextureCook.h"
 #include "Logger/Logger.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <cassert>
-#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <limits>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -262,6 +264,21 @@ DirtyRegionLog::Region DifferingSamples(std::span<const float32> before, std::sp
         }
     return region;
 }
+
+// Writes into `data` the height band that the terrain of `query` declares (SurfaceHeightQuery::HeightRange), in
+// sample units. A zero height scale writes no band.
+void SetPageColliderHeightBand(const SurfaceHeightQuery& query, TerrainService::PageColliderData& data)
+{
+    if (query.HeightScale() == 0.0f)
+        return;
+    float32 low = 0.0f;
+    float32 high = 0.0f;
+    query.HeightRange(low, high);
+    const float32 a = (low - query.OriginY()) / query.HeightScale();
+    const float32 b = (high - query.OriginY()) / query.HeightScale();
+    data.HeightBandMin = std::min(a, b);
+    data.HeightBandMax = std::max(a, b);
+}
 } // namespace
 
 void UpsampleHeightfieldBilinear(const float32* src, uint32 srcDim,
@@ -349,6 +366,24 @@ void WidenToNominalHeightBand(float32& minH, float32& maxH, float32 bandTop)
     maxH = std::max(maxH, bandTop);
 }
 
+bool FullTileHeightRange(const TiledTerrainData& tiled, float32& outMinH, float32& outMaxH)
+{
+    float32 minH = std::numeric_limits<float32>::max();
+    float32 maxH = std::numeric_limits<float32>::lowest();
+    for (const auto& [coord, tile] : tiled.Tiles)
+    {
+        if (!tile || tile->LodState != TileLodState::Full)
+            continue;
+        minH = std::min(minH, tile->CachedMinH);
+        maxH = std::max(maxH, tile->CachedMaxH);
+    }
+    if (minH > maxH)
+        return false;
+    outMinH = minH;
+    outMaxH = maxH;
+    return true;
+}
+
 void TerrainData::ResetSplatmapAndCommitRange()
 {
     // The reset does not read the range: GetHeightRangeMeters reports it.
@@ -386,12 +421,14 @@ TerrainHeightRangeMeters TerrainService::GetHeightRangeMeters(
     float32 minH = 0.0f;
     float32 maxH = kNominalHeightBandTop;
     float32 bandTop = kNominalHeightBandTop;
+    bool pending = false;
     if (const TiledTerrainData* tiled =
             GetTiledTerrainData(TiledTerrainHandle{terrain.TiledTerrainHandle, terrain.TiledTerrainGeneration}))
     {
-        minH = tiled->CachedGlobalMinH;
-        maxH = tiled->CachedGlobalMaxH;
+        minH = tiled->ComposedGroundNormalizedRange.Min;
+        maxH = tiled->ComposedGroundNormalizedRange.Max;
         bandTop = NominalHeightBandTop(tiled->Config);
+        pending = tiled->ComposedGroundKey == 0;
     }
     else if (const TerrainData* data =
                  GetTerrainData(TerrainHandle{terrain.TerrainDataHandle, terrain.TerrainDataGeneration});
@@ -403,7 +440,13 @@ TerrainHeightRangeMeters TerrainService::GetHeightRangeMeters(
     else if (terrain.BaseSource == Components::TerrainBaseSource::Flat && generatedNoise)
         bandTop = GeneratedNoiseStackOf(terrain, *generatedNoise).RealizedTop(); // the tiles do not exist yet
     WidenToNominalHeightBand(minH, maxH, bandTop);
-    return {minH * terrain.HeightScale, maxH * terrain.HeightScale};
+    return {minH * terrain.HeightScale, maxH * terrain.HeightScale, pending};
+}
+
+void TiledTerrainData::SetCorner(const Components::Terrain& terrain, const Components::WorldTransform& transform)
+{
+    m_Corner = TerrainCorner(transform.GetPosition(), terrain.SizeX, terrain.SizeZ);
+    m_BakeFrame = TerrainBakeFrame(transform.GetPosition(), terrain.SizeX, terrain.SizeZ);
 }
 
 SurfaceHeightQuery TerrainService::SurfaceQuery(const Components::Terrain& terrain,
@@ -430,10 +473,9 @@ SurfaceHeightQuery TerrainService::SurfaceQuery(const Components::Terrain& terra
         if (extent.UnifiedWidth < 2u || extent.UnifiedHeight < 2u)
             return {};
         PageRequestTerrain shape;
-        shape.OriginX = tiled->WorldOriginX;
-        shape.OriginZ = tiled->WorldOriginZ;
-        shape.Level0TexelX = extent.WorldSizeX / static_cast<float32>(extent.UnifiedWidth - 1u);
-        shape.Level0TexelZ = extent.WorldSizeZ / static_cast<float32>(extent.UnifiedHeight - 1u);
+        shape.Corner = tiled->Corner();
+        shape.LatticeSizeX = extent.WorldSizeX;
+        shape.LatticeSizeZ = extent.WorldSizeZ;
         shape.SamplesX = extent.UnifiedWidth;
         shape.SamplesZ = extent.UnifiedHeight;
         shape.MinHeight = std::min(originY, originY + terrain.HeightScale);
@@ -450,11 +492,9 @@ SurfaceHeightQuery TerrainService::SurfaceQuery(const Components::Terrain& terra
         return {};
     // The terrain's transform is a translation for this purpose: the footprint is centered on it.
     PageRequestTerrain shape;
-    const Mathematics::Vector3 position = transform.GetPosition() - Mathematics::WorldPosition{};
-    shape.OriginX = position.x - terrain.SizeX * 0.5f;
-    shape.OriginZ = position.z - terrain.SizeZ * 0.5f;
-    shape.Level0TexelX = terrain.SizeX / static_cast<float32>(data->Heightfield.GetWidth() - 1u);
-    shape.Level0TexelZ = terrain.SizeZ / static_cast<float32>(data->Heightfield.GetHeight() - 1u);
+    shape.Corner = TerrainCorner(transform.GetPosition(), terrain.SizeX, terrain.SizeZ);
+    shape.LatticeSizeX = terrain.SizeX;
+    shape.LatticeSizeZ = terrain.SizeZ;
     shape.SamplesX = data->Heightfield.GetWidth();
     shape.SamplesZ = data->Heightfield.GetHeight();
     shape.MinHeight = std::min(originY, originY + terrain.HeightScale);
@@ -462,7 +502,8 @@ SurfaceHeightQuery TerrainService::SurfaceQuery(const Components::Terrain& terra
     return SurfaceHeightQuery(*data, handle, shape, originY, terrain.HeightScale);
 }
 
-bool TerrainService::FetchFinestHeightPage(const Components::Terrain& terrain, const Mathematics::Vector3& worldPoint)
+bool TerrainService::FetchFinestHeightPage(const Components::Terrain& terrain,
+                                           const Mathematics::WorldPosition& worldPoint)
 {
     const TiledTerrainData* tiled =
         GetTiledTerrainData(TiledTerrainHandle{terrain.TiledTerrainHandle, terrain.TiledTerrainGeneration});
@@ -493,9 +534,8 @@ TerrainPages& TerrainService::GetTerrainPages()
         HeightPageProfile profile = PlatformHeightPageProfile();
         if (const char* overrideSlots = std::getenv("GE_TERRAIN_PAGE_SLOTS"))
             profile.Slots = std::max(1u, static_cast<uint32>(std::strtoul(overrideSlots, nullptr, 10)));
-        // No reader threads: the residency reads cooked pages on Background jobs, as it evaluates
-        // generated ones.
-        m_TerrainPages = std::make_unique<TerrainPages>(&EngineCore::GetInstance().GetJobSystem(), nullptr, profile,
+        // The engine's one file read queue, on its job system: null only outside Initialize..Shutdown.
+        m_TerrainPages = std::make_unique<TerrainPages>(EngineCore::GetInstance().GetFileReadQueue(), profile,
                                                         PlatformSurfacePageProfile());
     }
     return *m_TerrainPages;
@@ -559,6 +599,8 @@ void TerrainService::Initialize()
         uint32 sampleCount = 0;
         uint64 version = 0;
         const DirtyRegionLog* dirtyLog = nullptr;
+        float32 heightBandMin = 0.0f;
+        float32 heightBandMax = 0.0f;
         if (handle & TerrainService::kPagePhysicsHandleBit)
         {
             if (const auto* page = svc->ResolvePageCollider(handle, generation))
@@ -567,6 +609,8 @@ void TerrainService::Initialize()
                 sampleCount = kFinestPageGridSamples;
                 version = page->Version;
                 dirtyLog = &page->DirtyLog;
+                heightBandMin = page->HeightBandMin;
+                heightBandMax = page->HeightBandMax;
             }
         }
         else if (TerrainData* data = svc->GetTerrainData(TerrainHandle{handle, generation});
@@ -585,6 +629,8 @@ void TerrainService::Initialize()
         out.samples = samples;
         out.sampleCount = sampleCount;
         out.version = version;
+        out.heightBandMin = heightBandMin;
+        out.heightBandMax = heightBandMax;
 
         // Physics keeps its own cursor into the region log (its shape's
         // last-built version); the union of everything newer is the region
@@ -654,8 +700,8 @@ void TerrainService::InstallAssetReloadInvalidators()
     // TextureAsset / HeightfieldData decodes never enter it) — and
     // AssetCreated re-arms negative-cached decode failures when the file
     // appears. Handlers only ENQUEUE: every event here can fire on the
-    // file-watcher thread; the modifier system drains on the main thread and
-    // evicts the decoded caches there.
+    // file-watcher thread; the modifier system drains the queue and evicts the
+    // decoded caches in its update, ordered with the main thread by the wave join.
     //
     // TRACKED: AssetEventDispatcher::RemoveCallback doesn't fence an
     // in-flight dispatch on another thread, so a shutdown window exists where
@@ -695,33 +741,100 @@ std::vector<GUID> TerrainService::TakePendingAssetInvalidations()
     return std::exchange(m_PendingAssetInvalidations, {});
 }
 
+#if GE_DEBUG_INSTRUMENTATION
+namespace
+{
+// The rule each abort states after the names of both callers.
+constexpr const char* kOneScopeRule = "One caller scope is open at a time; order the two systems with a dependency.";
+constexpr const char* kHomeThreadRule = "Outside a system update, call the terrain service on the thread that "
+                                        "created it, or hold a TerrainService::CallerScope around the calls.";
+
+[[noreturn]] void FailOneCaller(const char* caller, const char* holder, const char* rule)
+{
+    Logger::Log::Critical("TerrainService: {} while {} holds the heightmap cache and the zone store. {}", caller,
+                          holder, rule);
+    Logger::Log::FlushForCrash(Logger::Log::kCrashFlushTimeout);
+    std::abort();
+}
+} // namespace
+
+TerrainService::CallerScope::CallerScope(TerrainService* service, const char* caller) : m_Service(service)
+{
+    if (m_Service == nullptr)
+        return;
+    // The thread before the name: a check that reads this scope's name then reads this scope's thread, not the last one's.
+    m_Service->m_ScopeThread.store(std::this_thread::get_id(), std::memory_order_release);
+    const char* holder = m_Service->m_ScopeCaller.exchange(caller, std::memory_order_acq_rel);
+    if (holder != nullptr)
+        FailOneCaller(std::format("caller scope {} opened", caller).c_str(), holder, kOneScopeRule);
+}
+
+TerrainService::CallerScope::~CallerScope()
+{
+    if (m_Service != nullptr)
+        m_Service->m_ScopeCaller.store(nullptr, std::memory_order_release);
+}
+
+void TerrainService::CheckOneCaller(const char* function) const
+{
+    const std::thread::id self = std::this_thread::get_id();
+    const char* holder = m_ScopeCaller.load(std::memory_order_acquire);
+    const std::thread::id callerThread =
+        holder != nullptr ? m_ScopeThread.load(std::memory_order_acquire) : m_HomeThread;
+    if (self == callerThread)
+        return;
+    // A caller that fails holds no scope: only one scope is open at a time.
+    const char* thread = self == m_HomeThread ? "no scope, home thread" : "no scope, not the home thread";
+    FailOneCaller(std::format("{} ({})", function, thread).c_str(), holder != nullptr ? holder : "the home thread",
+                  kHomeThreadRule);
+}
+#endif
+
+namespace
+{
+// The lowest and highest finite sample of a decoded heightmap: one pass, at its decode. A sample that is
+// not finite (NaN or infinity in a .r32 file) is left out; {0, 0} when no sample is finite.
+TerrainHeightRange SampleRangeOf(const Terrain::HeightfieldData& heightfield)
+{
+    float32 minH = std::numeric_limits<float32>::max();
+    float32 maxH = std::numeric_limits<float32>::lowest();
+    for (const float32 sample : std::span(heightfield.GetRawSamples(), heightfield.GetSampleCount()))
+    {
+        if (!std::isfinite(sample))
+            continue;
+        minH = std::min(minH, sample);
+        maxH = std::max(maxH, sample);
+    }
+    if (minH > maxH)
+        return {};
+    return {minH, maxH};
+}
+} // namespace
+
 std::shared_ptr<const Terrain::HeightfieldData> TerrainService::ResolveHeightmapAsset(const GUID& guid)
 {
+    CheckOneCaller("ResolveHeightmapAsset");
     if (guid.IsNull())
         return nullptr;
 
     // A failed decode caches a null entry, so a hit returns null for it too.
-    if (const auto it = m_HeightmapCache.find(guid); it != m_HeightmapCache.end())
-        return it->second.Heightfield;
+    if (const DecodedHeightmapEntry* cached = m_HeightmapCache.Find(guid))
+        return cached->Heightfield;
 
     DecodedHeightmapEntry entry;
-    entry.ContentVersion = m_HeightmapVersions[guid];
+    entry.ContentVersion = m_HeightmapVersions.GetOrInsert(guid);
     Terrain::HeightfieldData decoded;
     bool loadFailed = true;
 
-    // TRACKED: decode size is unbounded (here and in the modifier system's
-    // stamp-mask decode) — a multi-hundred-MB source stalls the gather-time
-    // sync decode and stays resident in the cache; needs a size cap / async
-    // decode lane if imports of that scale appear.
+    // The decode has no size cap and runs on the calling thread. The decoded field stays in the
+    // cache until an eviction.
     auto& engine = EngineCore::GetInstance();
     if (engine.IsInitialized())
     {
         AssetMetadata meta{};
         if (engine.GetAssetManager().GetRegistry().TryGetAssetMetadata(guid, meta) && !meta.Path.empty())
         {
-            std::string ext = meta.Path.extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            const std::string ext = LowerCaseExtension(meta.Path);
 
             if (ext == ".r16" || ext == ".r32")
             {
@@ -765,39 +878,65 @@ std::shared_ptr<const Terrain::HeightfieldData> TerrainService::ResolveHeightmap
     }
 
     if (!loadFailed)
+    {
+        entry.NormalizedSampleRange = SampleRangeOf(decoded);
         entry.Heightfield = std::make_shared<const Terrain::HeightfieldData>(std::move(decoded));
-    const auto ins = m_HeightmapCache.emplace(guid, std::move(entry)).first;
-    return ins->second.Heightfield;
+    }
+    return m_HeightmapCache.InsertOrAssign(guid, std::move(entry)).Heightfield;
+}
+
+std::shared_ptr<const PageStreaming::HeightmapMipChain> TerrainService::ResolveHeightmapMips(const TiledTerrainBase& base)
+{
+    CheckOneCaller("ResolveHeightmapMips");
+    DecodedHeightmapEntry* entry = m_HeightmapCache.Find(base.HeightmapGuid);
+    if (!base.Heightmap || entry == nullptr || entry->Heightfield != base.Heightmap)
+        return nullptr;
+    if (!entry->Mips)
+        entry->Mips = std::make_shared<const PageStreaming::HeightmapMipChain>(entry->Heightfield);
+    return entry->Mips;
 }
 
 std::string TerrainService::GetHeightmapDecodeError(const GUID& guid) const
 {
-    const auto it = m_HeightmapCache.find(guid);
-    return it != m_HeightmapCache.end() ? it->second.DecodeError : std::string{};
+    CheckOneCaller("GetHeightmapDecodeError");
+    const DecodedHeightmapEntry* entry = m_HeightmapCache.Find(guid);
+    return entry != nullptr ? entry->DecodeError : std::string{};
+}
+
+bool TerrainService::ReadsHeightmapAsset(AssetType type, const std::filesystem::path& path)
+{
+    if (type == AssetType::TerrainHeightmap)
+        return true;
+    // ResolveHeightmapAsset decodes every other file through the image decoder, which reads the
+    // texture cook's source formats.
+    return type == AssetType::Texture && IsTextureCookSourceExtension(LowerCaseExtension(path));
 }
 
 uint64 TerrainService::GetHeightmapContentVersion(const GUID& guid) const
 {
-    const auto it = m_HeightmapVersions.find(guid);
-    return it != m_HeightmapVersions.end() ? it->second : 0;
+    CheckOneCaller("GetHeightmapContentVersion");
+    const uint64* version = m_HeightmapVersions.Find(guid);
+    return version != nullptr ? *version : 0;
 }
 
 bool TerrainService::EvictDecodedHeightmap(const GUID& guid)
 {
-    const bool referenced = m_HeightmapCache.count(guid) != 0 || m_HeightmapVersions.count(guid) != 0;
+    CheckOneCaller("EvictDecodedHeightmap");
+    const bool referenced = m_HeightmapCache.Contains(guid) || m_HeightmapVersions.Contains(guid);
     if (!referenced)
         return false;
-    m_HeightmapCache.erase(guid);
-    ++m_HeightmapVersions[guid];
+    m_HeightmapCache.Erase(guid);
+    ++m_HeightmapVersions.GetOrInsert(guid);
     return true;
 }
 
 void TerrainService::SeedDecodedHeightmapForTests(const GUID& guid, Terrain::HeightfieldData heightfield)
 {
     DecodedHeightmapEntry entry;
+    entry.NormalizedSampleRange = SampleRangeOf(heightfield);
     entry.Heightfield = std::make_shared<const Terrain::HeightfieldData>(std::move(heightfield));
-    entry.ContentVersion = m_HeightmapVersions[guid];
-    m_HeightmapCache[guid] = std::move(entry);
+    entry.ContentVersion = m_HeightmapVersions.GetOrInsert(guid);
+    m_HeightmapCache.InsertOrAssign(guid, std::move(entry));
 }
 
 namespace
@@ -821,23 +960,20 @@ TerrainHeightFunctionKey HeightFunctionKeyOf(const Components::Terrain& terrain)
     return key;
 }
 
-// A Function base's whole-field height range, from the function's range over the footprint, so level
-// selection and the height rules have it before any tile streams. Other bases keep their seed.
-void SeedFunctionHeightRange(TiledTerrainData& tiled)
+// The whole terrain's normalized height range as its base records it (TiledTerrainData::WholeTerrainNormalizedRange):
+// a Function base's range over the footprint, else BaseNormalizedHeightRange. No tile is read.
+TerrainHeightRange WholeTerrainNormalizedHeightRange(const TiledTerrainConfig& config)
 {
-    const TiledTerrainConfig& config = tiled.Config;
     const float32 band = FunctionBaseHeightBand(config);
     if (config.Base.Source != Components::TerrainBaseSource::Function || !config.Base.HeightFunction || !(band > 0.0f))
-        return;
+        return BaseNormalizedHeightRange(config);
     const std::optional<TerrainHeightRange> range =
         config.Base.HeightFunction->HeightRange(0.0f, 0.0f, config.WorldSizeX, config.WorldSizeZ, 0.0f);
     if (!range)
-        return;
-    float32 minH = range->Min / band;
-    float32 maxH = range->Max / band;
-    WidenToNominalHeightBand(minH, maxH, kNominalHeightBandTop);
-    tiled.CachedGlobalMinH = minH;
-    tiled.CachedGlobalMaxH = maxH;
+        return BaseNormalizedHeightRange(config);
+    TerrainHeightRange normalized{range->Min / band, range->Max / band};
+    WidenToNominalHeightBand(normalized.Min, normalized.Max, kNominalHeightBandTop);
+    return normalized;
 }
 
 } // namespace
@@ -852,6 +988,8 @@ TiledTerrainBase TerrainService::ResolveTiledTerrainBase(Components::TerrainBase
     base.HeightmapGuid = heightmapGuid;
     base.HeightmapContentVersion = GetHeightmapContentVersion(heightmapGuid);
     base.Heightmap = ResolveHeightmapAsset(heightmapGuid);
+    if (const DecodedHeightmapEntry* entry = m_HeightmapCache.Find(heightmapGuid); entry && base.Heightmap)
+        base.NormalizedHeightmapRange = entry->NormalizedSampleRange;
     return base;
 }
 
@@ -889,7 +1027,7 @@ TiledTerrainConfig TerrainService::BuildTiledTerrainConfig(const Components::Ter
     config.WorldSizeX = terrain.SizeX;
     config.WorldSizeZ = terrain.SizeZ;
     config.HeightScale = terrain.HeightScale;
-    config.SamplesPerMeter = terrain.SamplesPerMeter;
+    config.SamplesPerMeter = Terrain::ClampSamplesPerMeter(terrain.SamplesPerMeter);
     config.PatchGridSize = Terrain::kDefaultGridSize;
     config.LODRangeScale = Terrain::kDefaultLODRangeScale;
     config.StreamingRadius = terrain.StreamingRadius;
@@ -936,7 +1074,8 @@ TiledTerrainEdit TerrainService::CompareTiledTerrainConfig(const TiledTerrainCon
                                                            std::optional<GeneratedNoiseRelief> generatedNoise)
 {
     TiledTerrainEdit edit;
-    edit.ResolutionChanged = config.SamplesPerMeter != terrain.SamplesPerMeter;
+    edit.ResolutionChanged =
+        Terrain::ClampSamplesPerMeter(config.SamplesPerMeter) != Terrain::ClampSamplesPerMeter(terrain.SamplesPerMeter);
     edit.SizeChanged = config.WorldSizeX != terrain.SizeX || config.WorldSizeZ != terrain.SizeZ;
     edit.BaseChanged =
         !IsTiledTerrainBaseCurrent(config.Base, terrain.BaseSource, terrain.TerrainAssetGuid.ToGuid()) ||
@@ -953,14 +1092,45 @@ TiledTerrainEdit TerrainService::CompareTiledTerrainConfig(const TiledTerrainCon
 
 // ---- Zone payload store ----
 
-TerrainZonePayload* TerrainService::GetZonePayload(const GUID& guid)
+namespace
 {
-    const auto it = m_ZonePayloads.find(guid);
-    return it != m_ZonePayloads.end() ? &it->second : nullptr;
+// A whole replacement: the payload takes `version` and logs its whole texel rect under it, as
+// TerrainData::MarkFullDirty does for a heightfield.
+void ReplaceZonePayloadWhole(TerrainZonePayload& payload, uint64 version)
+{
+    payload.DataVersion = version;
+    payload.DirtyLog.Append(version, {0, 0, static_cast<int32>(payload.Width()), static_cast<int32>(payload.Height())});
+}
+} // namespace
+
+const TerrainZonePayload* TerrainService::GetZonePayload(const GUID& guid) const
+{
+    CheckOneCaller("GetZonePayload");
+    return m_ZonePayloads.Find(guid);
+}
+
+std::optional<ZoneTexelWriter> TerrainService::EditZoneTexels(const GUID& guid)
+{
+    CheckOneCaller("EditZoneTexels");
+    TerrainZonePayload* found = m_ZonePayloads.Find(guid);
+    if (!found || !found->m_Texels)
+        return std::nullopt;
+    TerrainZonePayload& payload = *found;
+    if (payload.m_Texels->IsShared())
+        payload.m_Texels = payload.m_Texels->MakeWritableSuccessor();
+    return ZoneTexelWriter(*payload.m_Texels);
+}
+
+void TerrainService::MarkZonePayloadSaved(const GUID& guid)
+{
+    CheckOneCaller("MarkZonePayloadSaved");
+    if (TerrainZonePayload* payload = m_ZonePayloads.Find(guid))
+        payload->NeedsSave = false;
 }
 
 bool TerrainService::AnyZonePayloadNeedsSave() const
 {
+    CheckOneCaller("AnyZonePayloadNeedsSave");
     for (const auto& [guid, payload] : m_ZonePayloads)
     {
         if (payload.NeedsSave)
@@ -971,73 +1141,100 @@ bool TerrainService::AnyZonePayloadNeedsSave() const
 
 void TerrainService::ClearZonePayloads()
 {
-    if (m_ZonePayloads.empty())
+    CheckOneCaller("ClearZonePayloads");
+    if (m_ZonePayloads.Empty())
         return;
-    m_ZonePayloads.clear();
+    m_ZonePayloads.Clear();
     ++m_ZonePayloadEditEpoch;
 }
 
 const TerrainZonePayload* TerrainService::ResolveZonePayload(const GUID& guid)
 {
+    CheckOneCaller("ResolveZonePayload");
     if (guid.IsNull())
         return nullptr;
 
-    if (const auto it = m_ZonePayloads.find(guid); it != m_ZonePayloads.end())
-        return &it->second;
+    if (const TerrainZonePayload* resident = m_ZonePayloads.Find(guid))
+        return resident;
 
-    auto& engine = EngineCore::GetInstance();
-    if (!engine.IsInitialized())
-        return nullptr;
-
-    AssetMetadata meta{};
-    if (!engine.GetAssetManager().GetRegistry().TryGetAssetMetadata(guid, meta) || meta.Path.empty())
-        return nullptr;
-
-    BinaryAsset blob(guid, meta.Path, AssetType::TerrainZoneData);
     TerrainZonePayload payload;
-    if (!blob.Load() || !DecodeZonePayload(blob.GetData(), blob.GetDataSize(), payload))
+    if (m_ZonePayloadSourceForTests)
     {
-        Logger::Log::Warning("Terrain zone payload {} failed to decode", guid.ToString());
-        return nullptr;
+        if (!m_ZonePayloadSourceForTests(guid, payload))
+            return nullptr;
+    }
+    else
+    {
+        auto& engine = EngineCore::GetInstance();
+        if (!engine.IsInitialized())
+            return nullptr;
+
+        AssetMetadata meta{};
+        if (!engine.GetAssetManager().GetRegistry().TryGetAssetMetadata(guid, meta) || meta.Path.empty())
+            return nullptr;
+
+        BinaryAsset blob(guid, meta.Path, AssetType::TerrainZoneData);
+        if (!blob.Load() || !DecodeZonePayload(blob.GetData(), blob.GetDataSize(), payload))
+        {
+            Logger::Log::Warning("Terrain zone payload {} failed to decode", guid.ToString());
+            return nullptr;
+        }
     }
 
-    return &m_ZonePayloads.emplace(guid, std::move(payload)).first->second;
+    // A decoded payload is a whole replacement, from the registry or from the test source.
+    ReplaceZonePayloadWhole(payload, ++m_ZonePayloadEditEpoch);
+    return &m_ZonePayloads.InsertOrAssign(guid, std::move(payload));
 }
 
-TerrainZonePayload& TerrainService::EnsureZonePayload(const GUID& guid, ZonePayloadFormat format,
+const TerrainZonePayload& TerrainService::EnsureZonePayload(const GUID& guid, ZonePayloadFormat format,
                                                       uint32 width, uint32 height)
 {
-    TerrainZonePayload& payload = m_ZonePayloads[guid];
+    CheckOneCaller("EnsureZonePayload");
+    TerrainZonePayload& payload = m_ZonePayloads.GetOrInsert(guid);
     payload.Allocate(format, width, height);
-    payload.DataVersion = 1;
-    payload.ClearDirty();
+    ReplaceZonePayloadWhole(payload, ++m_ZonePayloadEditEpoch);
     payload.NeedsSave = true;
-    ++m_ZonePayloadEditEpoch;
     return payload;
 }
 
 void TerrainService::NotifyZonePayloadEdited(const GUID& guid, int32 minX, int32 minZ,
                                              int32 maxX, int32 maxZ)
 {
-    auto it = m_ZonePayloads.find(guid);
-    if (it == m_ZonePayloads.end())
+    CheckOneCaller("NotifyZonePayloadEdited");
+    TerrainZonePayload* found = m_ZonePayloads.Find(guid);
+    if (!found)
         return;
-    TerrainZonePayload& payload = it->second;
-    ++payload.DataVersion;
-    payload.MarkDirtyTexels(minX, minZ, maxX, maxZ);
+    TerrainZonePayload& payload = *found;
+    const int32 width = static_cast<int32>(payload.Width());
+    const int32 height = static_cast<int32>(payload.Height());
+    const DirtyRegionLog::Region texels{std::clamp(minX, 0, width), std::clamp(minZ, 0, height),
+                                        std::clamp(maxX, 0, width), std::clamp(maxZ, 0, height)};
+    payload.DataVersion = ++m_ZonePayloadEditEpoch;
+    payload.DirtyLog.Append(payload.DataVersion, texels);
     payload.NeedsSave = true;
-    ++m_ZonePayloadEditEpoch;
 }
 
-void TerrainService::ClearZonePayloadDirty(const GUID& guid)
+TerrainService::ZonePayloadRepair TerrainService::ZonePayloadRepairSince(const GUID& guid, uint64 version) const
 {
-    if (auto it = m_ZonePayloads.find(guid); it != m_ZonePayloads.end())
-        it->second.ClearDirty();
+    CheckOneCaller("ZonePayloadRepairSince");
+    ZonePayloadRepair repair;
+    const TerrainZonePayload* found = m_ZonePayloads.Find(guid);
+    if (!found)
+    {
+        repair.Whole = true;
+        return repair;
+    }
+    const TerrainZonePayload& payload = *found;
+    repair.Width = payload.Width();
+    repair.Height = payload.Height();
+    payload.DirtyLog.CollectSince(version, repair.Texels);
+    return repair;
 }
 
 bool TerrainService::EvictZonePayload(const GUID& guid)
 {
-    if (m_ZonePayloads.erase(guid) == 0)
+    CheckOneCaller("EvictZonePayload");
+    if (!m_ZonePayloads.Erase(guid))
         return false;
     ++m_ZonePayloadEditEpoch;
     return true;
@@ -1045,36 +1242,45 @@ bool TerrainService::EvictZonePayload(const GUID& guid)
 
 void TerrainService::SetZonePayload(const GUID& guid, TerrainZonePayload payload)
 {
-    TerrainZonePayload& slot = m_ZonePayloads[guid];
-    const uint64 nextVersion = slot.DataVersion + 1;
-    slot = std::move(payload);
-    slot.DataVersion = nextVersion; // monotonic so the bake diff sees a change
-    slot.ClearDirty();              // no sub-rect: re-bake the whole footprint
+    CheckOneCaller("SetZonePayload");
+    TerrainZonePayload& slot = m_ZonePayloads.InsertOrAssign(guid, std::move(payload));
+    ReplaceZonePayloadWhole(slot, ++m_ZonePayloadEditEpoch);
     slot.NeedsSave = true;
-    ++m_ZonePayloadEditEpoch;
 }
 
 void TerrainService::SeedZonePayloadForTests(const GUID& guid, TerrainZonePayload payload)
 {
-    m_ZonePayloads[guid] = std::move(payload);
-    ++m_ZonePayloadEditEpoch;
+    CheckOneCaller("SeedZonePayloadForTests");
+    TerrainZonePayload& slot = m_ZonePayloads.InsertOrAssign(guid, std::move(payload));
+    ReplaceZonePayloadWhole(slot, ++m_ZonePayloadEditEpoch);
+}
+
+void TerrainService::SetZonePayloadSourceForTests(std::function<bool(const GUID&, TerrainZonePayload&)> source)
+{
+    CheckOneCaller("SetZonePayloadSourceForTests");
+    m_ZonePayloadSourceForTests = std::move(source);
 }
 
 void TerrainService::SnapshotZonePayloadsForPlay()
 {
+    CheckOneCaller("SnapshotZonePayloadsForPlay");
     m_ZonePayloadPlaySnapshot = m_ZonePayloads;
     m_HasZonePayloadPlaySnapshot = true;
 }
 
 void TerrainService::RestoreZonePayloadsFromPlaySnapshot()
 {
+    CheckOneCaller("RestoreZonePayloadsFromPlaySnapshot");
     if (!m_HasZonePayloadPlaySnapshot)
         return;
     m_ZonePayloads = std::move(m_ZonePayloadPlaySnapshot);
-    m_ZonePayloadPlaySnapshot.clear();
+    m_ZonePayloadPlaySnapshot.Clear();
     m_HasZonePayloadPlaySnapshot = false;
-    // Force the next bake to re-read the reverted payloads.
+    // The snapshot holds versions that a reader saw before Play exit, so each payload takes a new one of its own.
+    // The epoch moves also when no payload is left: the payloads made in Play are gone.
     ++m_ZonePayloadEditEpoch;
+    for (auto& [guid, payload] : m_ZonePayloads)
+        ReplaceZonePayloadWhole(payload, ++m_ZonePayloadEditEpoch);
 }
 
 TiledRenderExtent ComputeTiledRenderExtent(const TiledTerrainConfig& config)
@@ -1202,8 +1408,17 @@ float32 NominalHeightBandTop(const TiledTerrainConfig& config)
     return config.Base.Noise->RealizedTop();
 }
 
+TerrainHeightRange BaseNormalizedHeightRange(const TiledTerrainConfig& config)
+{
+    TerrainHeightRange range;
+    if (config.Base.Source == Components::TerrainBaseSource::HeightmapAsset && config.Base.Heightmap)
+        range = config.Base.NormalizedHeightmapRange;
+    WidenToNominalHeightBand(range.Min, range.Max, NominalHeightBandTop(config));
+    return range;
+}
+
 void FillTiledBaseRegion(Terrain::HeightfieldData& field, const TiledTerrainConfig& config,
-                         float32 terrainOriginX, float32 terrainOriginZ,
+                         float32 terrainOriginX, float32 terrainOriginZ, float32 noiseAnchorX, float32 noiseAnchorZ,
                          float32 fieldOriginX, float32 fieldOriginZ,
                          float32 fieldSizeX, float32 fieldSizeZ,
                          int32 minX, int32 minZ, int32 maxX, int32 maxZ, float32 minResolvedCellMeters)
@@ -1223,8 +1438,8 @@ void FillTiledBaseRegion(Terrain::HeightfieldData& field, const TiledTerrainConf
     const TiledTerrainBase& base = config.Base;
     if (base.Noise)
     {
-        field.FillRegionWithNoiseWorldSpace(*base.Noise, fieldOriginX, fieldOriginZ, fieldSizeX, fieldSizeZ,
-                                            minX, minZ, maxX, maxZ, minResolvedCellMeters);
+        field.FillRegionWithNoiseWorldSpace(*base.Noise, noiseAnchorX, noiseAnchorZ, fieldOriginX, fieldOriginZ,
+                                            fieldSizeX, fieldSizeZ, minX, minZ, maxX, maxZ, minResolvedCellMeters);
         return;
     }
     switch (base.Source)
@@ -1339,9 +1554,10 @@ void FillAtlasCoarseBaseField(Terrain::HeightfieldData& field, const TiledTerrai
     const float32 spacingX = extent.WorldSizeX / static_cast<float32>(width - 1);
     const float32 spacingZ = extent.WorldSizeZ / static_cast<float32>(height - 1);
     const float32 minResolvedCellMeters = 2.0f * std::max(spacingX, spacingZ);
-    FillTiledBaseRegion(field, tiled.Config, tiled.WorldOriginX, tiled.WorldOriginZ, tiled.WorldOriginX,
-                        tiled.WorldOriginZ, extent.WorldSizeX, extent.WorldSizeZ, 0, 0, static_cast<int32>(width) - 1,
-                        static_cast<int32>(height) - 1, minResolvedCellMeters);
+    const TerrainBakeFrame& frame = tiled.BakeFrame();
+    FillTiledBaseRegion(field, tiled.Config, frame.CornerX(), frame.CornerZ(), frame.AnchorX(), frame.AnchorZ(),
+                        frame.CornerX(), frame.CornerZ(), extent.WorldSizeX, extent.WorldSizeZ, 0, 0,
+                        static_cast<int32>(width) - 1, static_cast<int32>(height) - 1, minResolvedCellMeters);
 }
 
 TerrainHandle TerrainService::CreateTerrain(Terrain::TerrainConfig config)
@@ -1550,7 +1766,7 @@ TiledTerrainHandle TerrainService::CreateTiledTerrain(TiledTerrainConfig config)
 {
     if (config.WorldSizeX <= 0.0f || config.WorldSizeZ <= 0.0f)
         return {};
-    config.SamplesPerMeter = std::max(config.SamplesPerMeter, 0.01f);
+    config.SamplesPerMeter = Terrain::ClampSamplesPerMeter(config.SamplesPerMeter);
     config.PatchGridSize = std::clamp(config.PatchGridSize, Terrain::kMinPatchSize, Terrain::kMaxPatchSize);
 
     // Tile geometry comes from the shared sizing derivation, so the grid built here is the same
@@ -1568,38 +1784,9 @@ TiledTerrainHandle TerrainService::CreateTiledTerrain(TiledTerrainConfig config)
     config.TileWorldSize = plan.TileWorldSize;
     config.TilesPerAxisX = plan.TilesPerAxisX;
     config.TilesPerAxisZ = plan.TilesPerAxisZ;
-
-    // Auto-compute streaming radius (world metres). The resident window MUST stay
-    // anchored in world space independent of texel density (SamplesPerMeter): a higher
-    // SPM subdivides each tile into a finer grid, which shrinks tileWorld
-    // (= (kMaxTileResolution-1)/spm). Deriving the window from the actual tileWorld
-    // therefore HALVED it when SPM went 1->2 on a fixed-size terrain (e.g. 4096 m:
-    // 3072 -> 1536 m), so previously-resident bands fell out of the window mid-session
-    // and rendered as sky-through-terrain tears. Anchor the window to a REFERENCE tile
-    // sized at kReferenceSamplesPerMeter so the coarsest-LOD-range derivation is a pure
-    // function of world size, patch grid, and LOD range scale — identical for every SPM.
-    // (LOD level count is already SPM-invariant for a multi-tile terrain, since each tile
-    // targets the same ~kMaxTileResolution; recomputing it at the reference density keeps
-    // the single-tile small-terrain case invariant too.) An explicitly user-set
-    // StreamingRadius (> 0) stays authoritative and is never overridden here.
-    if (config.StreamingRadius <= 0.0f)
-    {
-        static constexpr float32 kReferenceSamplesPerMeter = 1.0f;
-        static constexpr float32 kStreamingRadiusMargin = 1.5f; // 50% beyond coarsest LOD
-        const float32 referenceTileWorld = std::min(
-            {config.WorldSizeX, config.WorldSizeZ,
-             static_cast<float32>(Terrain::kMaxTileResolution - 1) / kReferenceSamplesPerMeter});
-        const Terrain::TerrainConfig referenceTile = Terrain::TerrainConfig::FromSamplesPerMeter(
-            referenceTileWorld, referenceTileWorld, config.HeightScale,
-            kReferenceSamplesPerMeter, config.PatchGridSize, config.LODRangeScale);
-        const uint32 finestNodes = 1u << (referenceTile.LODLevels - 1);
-        const float32 patchSize = referenceTileWorld / static_cast<float32>(finestNodes);
-        const float32 baseRange = patchSize * config.LODRangeScale;
-        float32 maxRange = baseRange;
-        for (uint32 i = 1; i < referenceTile.LODLevels; ++i)
-            maxRange = Terrain::CDLODSelection::ComputeLODRange(i, baseRange, config.LODRangeScale);
-        config.StreamingRadius = maxRange * kStreamingRadiusMargin;
-    }
+    config.StreamingRadius = ResolveTiledStreamingRadius(
+        config.WorldSizeX, config.WorldSizeZ, config.HeightScale,
+        config.PatchGridSize, config.LODRangeScale, config.StreamingRadius);
 
     std::lock_guard<std::mutex> lock(m_Mutex);
 
@@ -1620,8 +1807,10 @@ TiledTerrainHandle TerrainService::CreateTiledTerrain(TiledTerrainConfig config)
     slot.Active = true;
     slot.Data = std::make_unique<TiledTerrainData>();
     slot.Data->Config = config;
-    slot.Data->CachedGlobalMaxH = NominalHeightBandTop(config);
-    SeedFunctionHeightRange(*slot.Data);
+    slot.Data->WholeTerrainNormalizedRange = WholeTerrainNormalizedHeightRange(config);
+    slot.Data->ComposedGroundNormalizedRange = slot.Data->WholeTerrainNormalizedRange;
+    slot.Data->CachedGlobalMinH = slot.Data->WholeTerrainNormalizedRange.Min;
+    slot.Data->CachedGlobalMaxH = slot.Data->WholeTerrainNormalizedRange.Max;
 
     return TiledTerrainHandle{index, slot.Generation};
 }
@@ -1705,6 +1894,7 @@ TerrainService::PagePhysicsHandle TerrainService::AcquirePagePhysicsHandle(const
     data.DirtyLog.Append(data.Version, DirtyRegionLog::Region{0, 0, kGrid, kGrid});
     data.ReadAt = query.PageStamp();
     data.OverlayVersion = query.Edits().OverlayVersion;
+    SetPageColliderHeightBand(query, data);
 
     std::lock_guard<std::mutex> lock(m_Mutex);
     const GenerationalVector::Handle slot = m_PagePhysicsSlots.Create(std::move(data));
@@ -1804,10 +1994,12 @@ void TerrainService::RefillPlanetPagePhysicsHandle(PagePhysicsHandle handle, std
         m_PagePhysicsSlots.Get(GenerationalVector::Handle(handle.Index & ~kPagePhysicsHandleBit, handle.Generation));
     if (!data || data->Samples.size() != meters.size())
         return;
+    const DirtyRegionLog::Region changed = DifferingSamples(data->Samples, meters);
+    if (changed.IsEmpty())
+        return;
     std::copy(meters.begin(), meters.end(), data->Samples.begin());
     ++data->Version;
-    constexpr int32 kGrid = static_cast<int32>(kFinestPageGridSamples);
-    data->DirtyLog.Append(data->Version, DirtyRegionLog::Region{0, 0, kGrid, kGrid});
+    data->DirtyLog.Append(data->Version, changed);
 }
 
 // ---- Editable spherical sculpt (planet editing) ----
@@ -1857,9 +2049,6 @@ bool PlanetRadiusRangeFor(uint32 faceSamples, float32 level0Texel, uint64& outLo
            PlanetFaceSamples(static_cast<float64>(outHigh), level0Texel) == faceSamples;
 }
 
-// A no-break space keeps a number and its unit on one line.
-constexpr const char* kNumberUnitSpace = "\xC2\xA0";
-
 std::string DescribeLayerOfAnotherPyramid(uint32 layerSamples, float32 level0Texel)
 {
     uint64 low = 0;
@@ -1869,7 +2058,7 @@ std::string DescribeLayerOfAnotherPyramid(uint32 layerSamples, float32 level0Tex
                "back to the value the sculpt was saved with to show and edit it.";
     return std::format("The planet's sculpt was saved for a Planet Radius from {}{}m to {}{}m. The sculpt is kept on "
                        "disk. Set Planet Radius to a value in that range to show and edit the sculpt.",
-                       FormatGroupedInteger(low), kNumberUnitSpace, FormatGroupedInteger(high), kNumberUnitSpace);
+                       FormatGroupedInteger(low), kNoBreakSpace, FormatGroupedInteger(high), kNoBreakSpace);
 }
 } // namespace
 
@@ -1881,7 +2070,7 @@ void TerrainService::ResetPlanetSculpt()
 }
 
 TerrainService::PlanetPageOverlay& TerrainService::PlanetLayerFor(
-    uint32 planet, std::span<const PageStreaming::PageStoreLevel> levels, bool& derived)
+    ECS::EntityHandle planet, std::span<const PageStreaming::PageStoreLevel> levels, bool& derived)
 {
     PlanetPageOverlay& overlay = m_PlanetPageOverlays.GetOrInsert(planet);
     derived = overlay.Layer && overlay.Layer->FitsLevels(levels);
@@ -1890,15 +2079,20 @@ TerrainService::PlanetPageOverlay& TerrainService::PlanetLayerFor(
     return overlay;
 }
 
-void TerrainService::RecordPlanetLayerChange(uint32 planet, PlanetPageOverlay& overlay, bool derived,
+void TerrainService::RecordPlanetLayerChange(ECS::EntityHandle planet, PlanetPageOverlay& overlay, bool derived,
                                              std::span<const PageStreaming::PageFaceRect> rects)
 {
     // The changes gather from the version the pages hold, so several writes between two page
     // requests rewrite each face's pages once.
     if (!derived)
     {
+        // A reader at version 0 holds no layer: every sample that the layers hold now changed for it.
         overlay.Changed = {};
         overlay.ChangedSince = 0;
+        for (const PageStreaming::HeightPageLayer* layer : {overlay.Layer.get(), overlay.Modifiers.get()})
+            for (uint8 face = 0; layer && face < layer->FaceCount(); ++face)
+                if (const std::optional<PageStreaming::PageSampleRect>& extent = layer->Extent(face))
+                    PageStreaming::IncludePageFaceRect(overlay.Changed, face, *extent);
     }
     else if (m_TerrainPages && m_TerrainPages->PlanetOverlayVersion(planet) == overlay.Version)
     {
@@ -1910,16 +2104,16 @@ void TerrainService::RecordPlanetLayerChange(uint32 planet, PlanetPageOverlay& o
     overlay.Version = ++m_PlanetPageOverlayVersion;
 }
 
-void TerrainService::RecordPlanetSculptChange(uint32 planet, PlanetPageOverlay& overlay, bool derived,
+void TerrainService::RecordPlanetSculptChange(ECS::EntityHandle planet, PlanetPageOverlay& overlay, bool derived,
                                               std::span<const PageStreaming::PageFaceRect> rects)
 {
     RecordPlanetLayerChange(planet, overlay, derived, rects);
     overlay.SculptVersion = overlay.Version;
 }
 
-void TerrainService::WritePlanetPageLayer(uint32 planet, std::span<const PageStreaming::PageStoreLevel> levels,
-                                          uint8 face, const PageStreaming::PageSampleRect& rect,
-                                          std::span<const float32> deltas)
+void TerrainService::WritePlanetPageLayer(ECS::EntityHandle planet,
+                                          std::span<const PageStreaming::PageStoreLevel> levels, uint8 face,
+                                          const PageStreaming::PageSampleRect& rect, std::span<const float32> deltas)
 {
     if (SculptIsLocked(m_PlanetPageOverlays.Find(planet), levels))
         return;
@@ -1934,7 +2128,7 @@ void TerrainService::WritePlanetPageLayer(uint32 planet, std::span<const PageStr
     RecordPlanetSculptChange(planet, overlay, derived, std::span(&changed, 1));
 }
 
-void TerrainService::ApplyPlanetSculptDab(uint32 planet, uint32 faceSamples, const PlanetSculptDab& dab)
+void TerrainService::ApplyPlanetSculptDab(ECS::EntityHandle planet, uint32 faceSamples, const PlanetSculptDab& dab)
 {
     if (faceSamples == 0u)
         return;
@@ -1949,7 +2143,7 @@ void TerrainService::ApplyPlanetSculptDab(uint32 planet, uint32 faceSamples, con
         RecordPlanetSculptChange(planet, overlay, derived, m_PlanetLayerRects);
 }
 
-void TerrainService::BeginPlanetSculptStroke(uint32 planet, uint32 faceSamples)
+void TerrainService::BeginPlanetSculptStroke(ECS::EntityHandle planet, uint32 faceSamples)
 {
     if (faceSamples == 0u)
         return;
@@ -1963,7 +2157,8 @@ void TerrainService::BeginPlanetSculptStroke(uint32 planet, uint32 faceSamples)
     overlay.Layer->BeginCapture();
 }
 
-std::string TerrainService::PlanetSculptRefusal(uint32 planet, uint32 faceSamples, float32 level0Texel) const
+std::string TerrainService::PlanetSculptRefusal(ECS::EntityHandle planet, uint32 faceSamples,
+                                                float32 level0Texel) const
 {
     const PlanetPageOverlay* overlay = m_PlanetPageOverlays.Find(planet);
     if (!overlay || faceSamples == 0u)
@@ -1975,7 +2170,7 @@ std::string TerrainService::PlanetSculptRefusal(uint32 planet, uint32 faceSample
     return DescribeLayerOfAnotherPyramid(overlay->Layer->Levels()[0].SamplesX, level0Texel);
 }
 
-std::vector<PageStreaming::HeightPageLayerPage> TerrainService::TakePlanetSculptStroke(uint32 planet)
+std::vector<PageStreaming::HeightPageLayerPage> TerrainService::TakePlanetSculptStroke(ECS::EntityHandle planet)
 {
     PlanetPageOverlay* overlay = m_PlanetPageOverlays.Find(planet);
     if (!overlay || !overlay->Layer)
@@ -1984,13 +2179,14 @@ std::vector<PageStreaming::HeightPageLayerPage> TerrainService::TakePlanetSculpt
 }
 
 std::vector<PageStreaming::HeightPageLayerPage> TerrainService::CopyPlanetSculptPages(
-    uint32 planet, std::span<const PageStreaming::HeightPageLayerPage> keys) const
+    ECS::EntityHandle planet, std::span<const PageStreaming::HeightPageLayerPage> keys) const
 {
     const PlanetPageOverlay* overlay = m_PlanetPageOverlays.Find(planet);
     return overlay && overlay->Layer ? overlay->Layer->CopyPages(keys) : std::vector<PageStreaming::HeightPageLayerPage>();
 }
 
-void TerrainService::RestorePlanetSculptPages(uint32 planet, std::span<const PageStreaming::HeightPageLayerPage> pages)
+void TerrainService::RestorePlanetSculptPages(ECS::EntityHandle planet,
+                                              std::span<const PageStreaming::HeightPageLayerPage> pages)
 {
     PlanetPageOverlay* overlay = m_PlanetPageOverlays.Find(planet);
     if (!overlay || !overlay->Layer || pages.empty())
@@ -2000,7 +2196,7 @@ void TerrainService::RestorePlanetSculptPages(uint32 planet, std::span<const Pag
     RecordPlanetSculptChange(planet, *overlay, true, m_PlanetLayerRects);
 }
 
-bool TerrainService::PlanetHeightLayerNeedsSave(uint32 planet) const
+bool TerrainService::PlanetHeightLayerNeedsSave(ECS::EntityHandle planet) const
 {
     const PlanetPageOverlay* overlay = m_PlanetPageOverlays.Find(planet);
     return overlay && overlay->SculptVersion != overlay->SavedSculptVersion;
@@ -2014,7 +2210,7 @@ bool TerrainService::AnyPlanetHeightLayerNeedsSave() const
     return false;
 }
 
-void TerrainService::MarkPlanetHeightLayerSaved(uint32 planet, const GUID& asset, uint64 sculptVersion)
+void TerrainService::MarkPlanetHeightLayerSaved(ECS::EntityHandle planet, const GUID& asset, uint64 sculptVersion)
 {
     PlanetPageOverlay& overlay = m_PlanetPageOverlays.GetOrInsert(planet);
     overlay.LayerAsset = asset;
@@ -2023,7 +2219,8 @@ void TerrainService::MarkPlanetHeightLayerSaved(uint32 planet, const GUID& asset
     overlay.SavedSculptVersion = sculptVersion;
 }
 
-void TerrainService::EnsurePlanetHeightLayerLoaded(uint32 planet, uint32 faceSamples, const GUID& asset)
+void TerrainService::EnsurePlanetHeightLayerLoaded(ECS::EntityHandle planet, std::string_view planetName,
+                                                   uint32 faceSamples, float32 level0Texel, const GUID& asset)
 {
     if (asset.IsNull())
         return;
@@ -2043,13 +2240,14 @@ void TerrainService::EnsurePlanetHeightLayerLoaded(uint32 planet, uint32 faceSam
         reason = std::format("{} is a height layer with a face count of {} and a planet's sculpt has a face count "
                              "of {}: the file is not a planet's sculpt. Restore the planet's own sculpt file.",
                              meta.Path.string(), layer->FaceCount(), PageStreaming::kPageStoreMaxFaces);
+    const std::string_view name = planetName.empty() ? std::string_view("A planet") : planetName;
     PlanetPageOverlay& overlay = m_PlanetPageOverlays.GetOrInsert(planet);
     if (!reason.empty())
     {
         // The brush and the save do not change a sculpt whose file did not load (SculptIsLocked).
         overlay.LayerRefusal = "The planet's sculpt did not load, so the planet shows no sculpt and the brush "
                                "does not edit it: " + reason;
-        Logger::Log::Warning("{}", overlay.LayerRefusal);
+        Logger::Log::Warning("{}: {}", name, overlay.LayerRefusal);
         overlay.LayerLoadFailed = asset;
         return;
     }
@@ -2060,13 +2258,13 @@ void TerrainService::EnsurePlanetHeightLayerLoaded(uint32 planet, uint32 faceSam
     overlay.LayerRefusal.clear();
     if (faceSamples != 0u &&
         HoldsPagesOfAnotherPyramid(overlay, PageStreaming::BuildPageStoreLevels(faceSamples, faceSamples)))
-        Logger::Log::Warning("{}",
-                             DescribeLayerOfAnotherPyramid(overlay.Layer->Levels()[0].SamplesX, 0.0f));
+        Logger::Log::Warning("{}: {}: {}", name, meta.Path.string(),
+                             DescribeLayerOfAnotherPyramid(overlay.Layer->Levels()[0].SamplesX, level0Texel));
     overlay.SculptVersion = overlay.Version;
     overlay.SavedSculptVersion = overlay.Version;
 }
 
-void TerrainService::ClearPlanetPageLayer(uint32 planet)
+void TerrainService::ClearPlanetPageLayer(ECS::EntityHandle planet)
 {
     PlanetPageOverlay* overlay = m_PlanetPageOverlays.Find(planet);
     if (!overlay || !overlay->Layer)
@@ -2076,7 +2274,7 @@ void TerrainService::ClearPlanetPageLayer(uint32 planet)
 }
 
 void TerrainService::WritePlanetModifierLayer(
-    uint32 planet, uint32 faceSamples, bool fresh,
+    ECS::EntityHandle planet, uint32 faceSamples, bool fresh,
     FunctionRef<void(PageStreaming::HeightPageLayer&, std::vector<PageStreaming::PageFaceRect>&)> write)
 {
     if (faceSamples == 0u)
@@ -2093,7 +2291,7 @@ void TerrainService::WritePlanetModifierLayer(
         RecordPlanetLayerChange(planet, overlay, derived, m_PlanetLayerRects);
 }
 
-const TerrainService::PlanetPageOverlay* TerrainService::FindPlanetPageOverlay(uint32 planet) const
+const TerrainService::PlanetPageOverlay* TerrainService::FindPlanetPageOverlay(ECS::EntityHandle planet) const
 {
     return m_PlanetPageOverlays.Find(planet);
 }
@@ -2154,16 +2352,16 @@ TerrainTileData* TerrainService::LoadTile(TiledTerrainHandle handle, TileCoord c
     auto tile = std::make_unique<TerrainTileData>();
     tile->Coord = coord;
     tile->Config = tiled.Config.TileConfig;
-    tile->WorldOriginX = TileWorldOrigin(tiled.WorldOriginX, coord.X, tiled.Config.TileWorldSize);
-    tile->WorldOriginZ = TileWorldOrigin(tiled.WorldOriginZ, coord.Z, tiled.Config.TileWorldSize);
+    const TerrainBakeFrame& frame = tiled.BakeFrame();
 
     const float32 tileWorld = tiled.Config.TileWorldSize;
-    tile->Heightfield.Resize(tile->Config.HeightmapWidth, tile->Config.HeightmapHeight, 0.0f);
+    tile->WritableHeightfield().Resize(tile->Config.HeightmapWidth, tile->Config.HeightmapHeight, 0.0f);
 
-    // Fill from the terrain's base. It resolves per world position, so adjacent
+    // Fill from the terrain's base. It resolves per position in the bake frame, so adjacent
     // tiles produce identical values at their shared boundary.
-    FillTiledBaseRegion(tile->Heightfield, tiled.Config, tiled.WorldOriginX, tiled.WorldOriginZ,
-                        tile->WorldOriginX, tile->WorldOriginZ, tileWorld, tileWorld, 0, 0,
+    FillTiledBaseRegion(tile->WritableHeightfield(), tiled.Config, frame.CornerX(), frame.CornerZ(), frame.AnchorX(),
+                        frame.AnchorZ(), TileWorldOrigin(frame.CornerX(), coord.X, tileWorld),
+                        TileWorldOrigin(frame.CornerZ(), coord.Z, tileWorld), tileWorld, tileWorld, 0, 0,
                         static_cast<int32>(tile->Config.HeightmapWidth) - 1,
                         static_cast<int32>(tile->Config.HeightmapHeight) - 1, 0.0f);
 
@@ -2172,7 +2370,7 @@ TerrainTileData* TerrainService::LoadTile(TiledTerrainHandle handle, TileCoord c
     // Size the splatmap to the tile and leave it unbaked; the modifier bake that
     // follows a tile's arrival composites the surface rules over it. Until then the
     // tile reads as channel 0 rather than as a guess about its own materials.
-    ResetSplatmap(tile->Heightfield, tile->Splatmap,
+    ResetSplatmap(tile->Heightfield(), tile->Splatmap,
                   tile->SplatmapWidth, tile->SplatmapHeight);
     tile->MarkSplatChanged();
 
@@ -2239,8 +2437,6 @@ TerrainTileData* TerrainService::CreateEmptyTile(TiledTerrainHandle handle, Tile
     auto tile = std::make_unique<TerrainTileData>();
     tile->Coord = coord;
     tile->Config = tiled.Config.TileConfig;
-    tile->WorldOriginX = TileWorldOrigin(tiled.WorldOriginX, coord.X, tiled.Config.TileWorldSize);
-    tile->WorldOriginZ = TileWorldOrigin(tiled.WorldOriginZ, coord.Z, tiled.Config.TileWorldSize);
     tile->LodState = TileLodState::Empty;
     tile->HeightfieldDirty = false; // No data yet
 
@@ -2284,7 +2480,7 @@ void TerrainService::SetTileHeightfield(TiledTerrainHandle handle, TileCoord coo
     }
     tile.ArrivalSplatNextRow = 0;
     tile.ArrivalHeightsComposed = false;
-    tile.Heightfield = std::move(heightfield);
+    tile.SetHeightfield(std::move(heightfield));
     tile.CachedMinH = minH;
     tile.CachedMaxH = maxH;
     // Streamed content replaced the heights wholesale; the modifier system's
@@ -2327,9 +2523,8 @@ void TerrainService::SetTileMaps(TiledTerrainHandle handle, TileCoord coord,
     tile.Normalmap = std::move(normalmap);
     tile.NormalmapWidth = normW;
     tile.NormalmapHeight = normH;
-    // The cook-generated normal is valid for the tile's current heights, so record its version. The
-    // extraction only re-generates the normal (an O(tileRes^2) cost) when a later modifier bake bumps
-    // HeightfieldVersion past this — a freshly-streamed tile skips the re-gen entirely.
+    // The job's normal is current for the tile's heights. The streaming integration marks it not made when
+    // the job used another height scale than the component's (TileStreamingManager::IntegrateCompletedTiles).
     tile.NormalmapVersion = tile.HeightfieldVersion;
     ++slot.Data->Revision;
 }

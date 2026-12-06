@@ -53,7 +53,7 @@ void WorldToPayloadTexel(const ZoneFootprint& footprint, uint32 width, uint32 he
 
 // Reallocate `old` for a grown footprint: each new texel takes the old texel nearest
 // its world center, and is zero outside the old footprint. On the texel lattice the
-// copy is exact. DataVersion and dirty state reset; the caller re-marks the dab's rect.
+// copy is exact. The result has no version: SetZonePayload versions it as a whole replacement.
 TerrainZonePayload RegrowPayload(const TerrainZonePayload& old,
                                  const ZoneFootprint& oldFootprint,
                                  const ZoneFootprint& newFootprint, uint32 newWidth,

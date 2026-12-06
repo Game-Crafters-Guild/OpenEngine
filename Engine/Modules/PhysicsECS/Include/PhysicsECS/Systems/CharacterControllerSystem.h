@@ -10,6 +10,8 @@ namespace GameEngine::PhysicsECS
 class CharacterControllerSystem : public ECS::ISystem
 {
 public:
+    static constexpr ECS::SystemRunsIn RunsIn = ECS::SystemRunsIn::PlayOnly;
+
     const char* GetName() const override { return "CharacterControllerSystem"; }
     void Update(ECS::World& world, float32 deltaTime) override;
 

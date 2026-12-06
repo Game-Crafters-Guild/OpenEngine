@@ -1,4 +1,6 @@
 #include "Components/Transform.h"
+#include "Mathematics/Geometry.h"
+#include "Mathematics/Interpolation.h"
 #include "SplineLayout/FenceLayout.h"
 #include "SplineLayout/PieceEntity.h"
 #include "SplineLayout/SpanMiter.h"
@@ -115,7 +117,7 @@ std::vector<CenterSample> ClosedSquare(float32 side, float32 step)
         for (uint32 i = 0; i < perLeg; ++i)
         {
             const float32 t = static_cast<float32>(i) / static_cast<float32>(perLeg);
-            center.push_back({a + (b - a) * t, V3(0, 1, 0), true});
+            center.push_back({Mathematics::Lerp(a, b, t), V3(0, 1, 0), true});
         }
     }
     center.push_back({corners[0], V3(0, 1, 0), true}); // closes the loop
@@ -168,8 +170,7 @@ FencePieceBounds MeasuredKitPost()
 // pose, so these tests read the piece's axes straight off the columns.
 const Mathematics::Matrix4x4& IdentityPlacer()
 {
-    static const float32 kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    static const Mathematics::Matrix4x4 inverse = InvertPlacerWorld(kIdentity);
+    static const Mathematics::Matrix4x4 inverse = InvertPlacerWorld(Mathematics::Matrix4x4::Identity());
     return inverse;
 }
 
@@ -481,6 +482,108 @@ TEST(FenceLayout, RackedAndSteppedSpansDifferOnAGrade)
     ASSERT_EQ(stepped.Stations.size(), racked.Stations.size());
     EXPECT_NEAR(stepped.Stations.back().Pose.Base.y, 2.0f, 1.0e-3f);
 }
+
+namespace
+{
+
+// Far enough from the origin that each float operation on a position rounds.
+const V3 kFarOrigin(-23456.789f, 1234.5678f, 98765.43f);
+
+// A straight centerline of `sampleCount` samples from `origin`, one `step` apart.
+std::vector<CenterSample> StraightLineFrom(const V3& origin, const V3& step, uint32 sampleCount)
+{
+    std::vector<CenterSample> center;
+    for (uint32 sample = 0; sample < sampleCount; ++sample)
+        center.push_back({origin + step * static_cast<float32>(sample), V3(0, 1, 0), true});
+    return center;
+}
+
+// A centerline near the origin that zigzags across x = 0 at every sample while it climbs through
+// y = 0, so a span's two ends often lie on two sides of zero. The normals lean one way and the
+// other by sample.
+std::vector<CenterSample> ZigzagNearOrigin()
+{
+    std::vector<CenterSample> center;
+    for (uint32 sample = 0; sample < 21u; ++sample)
+    {
+        const bool odd = (sample % 2u) != 0u;
+        const float32 along = static_cast<float32>(sample);
+        center.push_back({V3(odd ? -1.49f : 0.447f, -0.9f + 0.1f * along, -3.1f + 0.83f * along),
+                          odd ? V3(-0.4f, 0.88f, 0.27f) : V3(0.31f, 0.92f, -0.2f), true});
+    }
+    return center;
+}
+
+// The layout of one run of 1.3 m spans with a post at every join, so no span is laid longer.
+FenceLayoutResult PostedSpanRun(const std::vector<CenterSample>& center)
+{
+    static const FencePieceBounds spans[1] = {Piece(1.3f)};
+    const float32 boundaries[2] = {0.0f, static_cast<float32>(center.size() - 1u)};
+    FenceLayoutParams params;
+    params.RunBoundaries = boundaries;
+    params.SpanPieces = spans;
+    params.PostPiece = MeasuredKitPost();
+    params.HasPostMesh = true;
+    params.SpanGrade = Components::SplineSpanGrade::Racked;
+    return BuildFenceLayout(center, params);
+}
+
+// The centerline at a fractional sample index: a + (b - a) * t of the two samples' positions and
+// of their normals, the normal made unit.
+CenterSample SampleBetween(const std::vector<CenterSample>& center, float32 index)
+{
+    const size_t lo = std::min(static_cast<size_t>(index), center.size() - 2u);
+    const float32 t = index - static_cast<float32>(lo);
+    CenterSample out;
+    out.Pos = center[lo].Pos + (center[lo + 1u].Pos - center[lo].Pos) * t;
+    out.Normal = SplineLayout::NormalizedOrFallback(
+        center[lo].Normal + (center[lo + 1u].Normal - center[lo].Normal) * t, V3(0.0f, 1.0f, 0.0f));
+    out.SurfaceValid = true;
+    return out;
+}
+
+} // namespace
+
+// A span's base is the midpoint a + (b - a) * 0.5 of its two stations' bases, bit for bit: on a
+// diagonal far from the origin, and on a zigzag whose span ends often lie on two sides of zero.
+TEST(FenceLayout, SpanBaseIsTheMidpointOfItsStationsBitForBit)
+{
+    const std::vector<CenterSample> fixtures[2] = {StraightLineFrom(kFarOrigin, V3(0.31f, 0.27f, 0.93f), 41u),
+                                                   ZigzagNearOrigin()};
+    for (const std::vector<CenterSample>& center : fixtures)
+    {
+        const char* fixture = &center == &fixtures[0] ? "far" : "near";
+        const FenceLayoutResult result = PostedSpanRun(center);
+        ASSERT_GE(result.Spans.size(), 2u) << fixture;
+        ASSERT_EQ(result.Stations.size(), result.Spans.size() + 1u) << fixture;
+        for (size_t span = 0; span < result.Spans.size(); ++span)
+        {
+            const V3& a = result.Stations[span].Pose.Base;
+            const V3& b = result.Stations[span + 1u].Pose.Base;
+            const V3 midpoint = a + (b - a) * 0.5f;
+            EXPECT_EQ(result.Spans[span].Pose.Base.x, midpoint.x) << fixture << ", span " << span;
+            EXPECT_EQ(result.Spans[span].Pose.Base.y, midpoint.y) << fixture << ", span " << span;
+            EXPECT_EQ(result.Spans[span].Pose.Base.z, midpoint.z) << fixture << ", span " << span;
+        }
+    }
+}
+
+// A racked span's length scale is the chord between its stations, sqrt(Dot(d, d)), over its
+// piece's length, bit for bit.
+TEST(FenceLayout, SpanLengthScaleIsItsChordOverItsPieceBitForBit)
+{
+    const FencePieceBounds piece = Piece(1.3f);
+    const FenceLayoutResult result = PostedSpanRun(ZigzagNearOrigin());
+    ASSERT_GE(result.Spans.size(), 2u);
+    ASSERT_EQ(result.Stations.size(), result.Spans.size() + 1u);
+    for (size_t span = 0; span < result.Spans.size(); ++span)
+    {
+        const V3 chord = result.Stations[span + 1u].Pose.Base - result.Stations[span].Pose.Base;
+        const float32 expected = std::sqrt(V3::Dot(chord, chord)) / std::max(piece.Length(), 1.0e-3f);
+        EXPECT_EQ(result.Spans[span].LengthScale, expected) << "span " << span;
+    }
+}
+
 
 // A stepped riser taller than the piece that has to cover it leaves a gap, and
 // that is reported rather than discovered in a screenshot.
@@ -1020,10 +1123,6 @@ FencePieceBounds PanelPiece()
     return piece;
 }
 
-constexpr float32 kPiF = 3.14159265358979f;
-
-float32 VectorLength(const V3& v) { return std::sqrt(V3::Dot(v, v)); }
-
 FenceLayoutParams PanelRunParams(std::span<const float32> boundaries,
                                  const FencePieceBounds& piece)
 {
@@ -1038,7 +1137,7 @@ FenceLayoutParams PanelRunParams(std::span<const float32> boundaries,
 // A ramp of the given grade, long enough to carry several spans.
 std::vector<CenterSample> GradeRamp(float32 degrees, float32 run, uint32 sampleCount)
 {
-    return RampZ(run, run * std::tan(degrees * kPiF / 180.0f), sampleCount);
+    return RampZ(run, run * std::tan(degrees * Mathematics::Pi / 180.0f), sampleCount);
 }
 
 } // namespace
@@ -1063,9 +1162,9 @@ TEST(FenceLayout, RackedSpansStillFollowSteepGradesAndJoinTheirPosts)
         for (const FenceSpan& span : result.Spans)
         {
             // Pitches to the grade rather than being held level.
-            EXPECT_NEAR(span.Pose.Forward.y, std::sin(grade * kPiF / 180.0f), 0.02f)
+            EXPECT_NEAR(span.Pose.Forward.y, std::sin(grade * Mathematics::Pi / 180.0f), 0.02f)
                 << grade << " degrees, span " << span.Index;
-            EXPECT_NEAR(span.Pose.Up.y, std::cos(grade * kPiF / 180.0f), 0.02f)
+            EXPECT_NEAR(span.Pose.Up.y, std::cos(grade * Mathematics::Pi / 180.0f), 0.02f)
                 << grade << " degrees, span " << span.Index;
         }
 
@@ -1080,9 +1179,9 @@ TEST(FenceLayout, RackedSpansStillFollowSteepGradesAndJoinTheirPosts)
             const V3 head = span.Pose.Base + span.Pose.Forward * half;
             const V3& postA = result.Stations[i].Pose.Base;
             const V3& postB = result.Stations[i + 1u].Pose.Base;
-            EXPECT_NEAR(VectorLength(tail - postA), 0.0f, 1.0e-3f)
+            EXPECT_NEAR((tail - postA).Length(), 0.0f, 1.0e-3f)
                 << grade << " degrees, span " << i << " tail misses its post";
-            EXPECT_NEAR(VectorLength(head - postB), 0.0f, 1.0e-3f)
+            EXPECT_NEAR((head - postB).Length(), 0.0f, 1.0e-3f)
                 << grade << " degrees, span " << i << " head misses its post";
         }
     }
@@ -1099,7 +1198,7 @@ TEST(FenceLayout, TheRollEscapeOnlyFiresNearVertical)
         BuildFenceLayout(shallow, PanelRunParams(boundaries, piece));
     ASSERT_FALSE(below.Spans.empty());
     EXPECT_EQ(below.RollBorrowedSpans, 0u);
-    EXPECT_NEAR(below.Spans.front().Pose.Forward.y, std::sin(80.0f * kPiF / 180.0f), 0.02f);
+    EXPECT_NEAR(below.Spans.front().Pose.Forward.y, std::sin(80.0f * Mathematics::Pi / 180.0f), 0.02f);
 
     // Past it: the escape takes over and the run reports it.
     const auto steep = GradeRamp(88.0f, 20.0f, 161u);
@@ -1122,7 +1221,7 @@ TEST(FenceLayout, ANearVerticalSpanStaysUprightInsteadOfLyingFlat)
 
     for (const FenceSpan& span : result.Spans)
     {
-        EXPECT_GT(span.Pose.Up.y, std::cos(36.0f * kPiF / 180.0f))
+        EXPECT_GT(span.Pose.Up.y, std::cos(36.0f * Mathematics::Pi / 180.0f))
             << "span " << span.Index << " up = (" << span.Pose.Up.x << ", " << span.Pose.Up.y
             << ", " << span.Pose.Up.z << ")";
         EXPECT_NEAR(V3::Dot(span.Pose.Right, span.Pose.Right), 1.0f, 1.0e-4f);
@@ -1224,7 +1323,7 @@ std::vector<CenterSample> BumpedLineZ(float32 length, uint32 sampleCount,
             const float32 d = std::abs(z - bump.AtZ);
             if (d < bump.Width * 0.5f)
                 y = std::max(y,
-                             bump.Height * 0.5f * (1.0f + std::cos(2.0f * kPiF * d / bump.Width)));
+                             bump.Height * 0.5f * (1.0f + std::cos(2.0f * Mathematics::Pi * d / bump.Width)));
         }
         CenterSample s;
         s.Pos = V3(0.0f, y, z);
@@ -1406,7 +1505,7 @@ constexpr float32 kShearTestGradeDegrees = 20.0f;
 
 float32 ShearTestGradeTangent()
 {
-    return std::tan(kShearTestGradeDegrees * kPiF / 180.0f);
+    return std::tan(kShearTestGradeDegrees * Mathematics::Pi / 180.0f);
 }
 
 // Where a span's two ends actually are: its own footprint walked along its own
@@ -1469,10 +1568,10 @@ TEST(FenceLayout, ShearedSpansStandPlumbAndReachBothStations)
 
         // Both ends land on their own station, taken from the layout's stations
         // rather than re-derived from the span's own numbers.
-        EXPECT_NEAR(VectorLength(SpanTail(span, piece) - sheared.Stations[i].Pose.Base), 0.0f,
+        EXPECT_NEAR((SpanTail(span, piece) - sheared.Stations[i].Pose.Base).Length(), 0.0f,
                     1.0e-3f)
             << "span " << i << " tail misses its station";
-        EXPECT_NEAR(VectorLength(SpanHead(span, piece) - sheared.Stations[i + 1u].Pose.Base), 0.0f,
+        EXPECT_NEAR((SpanHead(span, piece) - sheared.Stations[i + 1u].Pose.Base).Length(), 0.0f,
                     1.0e-3f)
             << "span " << i << " head misses its station";
     }
@@ -1484,7 +1583,7 @@ TEST(FenceLayout, ShearedSpansStandPlumbAndReachBothStations)
     ASSERT_EQ(stepped.Spans.size(), sheared.Spans.size())
         << "the two arms must differ in the grade mode and nothing else";
     EXPECT_NEAR(stepped.Spans.front().Pose.Up.y, 1.0f, 1.0e-4f);
-    EXPECT_GT(VectorLength(SpanHead(stepped.Spans.front(), piece) - stepped.Stations[1].Pose.Base),
+    EXPECT_GT((SpanHead(stepped.Spans.front(), piece) - stepped.Stations[1].Pose.Base).Length(),
               0.5f)
         << "a level panel cannot reach the higher of the two stations it joins";
 }
@@ -1519,7 +1618,7 @@ TEST(FenceLayout, ShearedRunLeavesNoStepBetweenAdjacentPanels)
     const FenceLayoutResult racked = BuildFenceLayout(center, params);
     ASSERT_EQ(racked.Spans.size(), stepped.Spans.size());
     EXPECT_NEAR(WorstAdjacentEndStep(racked, piece), 0.0f, 1.0e-3f);
-    EXPECT_NEAR(racked.Spans.front().Pose.Up.y, std::cos(kShearTestGradeDegrees * kPiF / 180.0f),
+    EXPECT_NEAR(racked.Spans.front().Pose.Up.y, std::cos(kShearTestGradeDegrees * Mathematics::Pi / 180.0f),
                 1.0e-3f)
         << "racked leans the piece, which is what sheared exists not to do";
 }
@@ -1609,7 +1708,7 @@ TEST(FenceLayout, ShearedSpansStillReportGroundThatStandsThroughThem)
     {
         const float32 d = std::abs(sample.Pos.z - 1.13f);
         if (d < 0.5f)
-            sample.Pos.y += 0.30f * 0.5f * (1.0f + std::cos(2.0f * kPiF * d / 1.0f));
+            sample.Pos.y += 0.30f * 0.5f * (1.0f + std::cos(2.0f * Mathematics::Pi * d / 1.0f));
     }
     const float32 boundaries[2] = {0.0f, 240.0f};
 
@@ -1652,7 +1751,7 @@ TEST(FenceLayout, ShearedSpansTakeTheRollEscapeNearVertical)
             << "span " << span.Index;
         EXPECT_NEAR(V3::Dot(span.Pose.Up, span.Pose.Forward), 0.0f, 1.0e-4f)
             << "span " << span.Index;
-        EXPECT_GT(span.Pose.Up.y, std::cos(36.0f * kPiF / 180.0f)) << "span " << span.Index;
+        EXPECT_GT(span.Pose.Up.y, std::cos(36.0f * Mathematics::Pi / 180.0f)) << "span " << span.Index;
         EXPECT_LT(span.LengthScale, 3.0f) << "span " << span.Index << " stretched off the face";
     }
 }
@@ -1701,7 +1800,7 @@ TEST(FenceLayout, ShearedSpanEmitsAPlumbColumnAndAGradedRun)
     Components::Transform rackedEmitted{};
     WriteParentLocalPose(rackedEmitted, IdentityPlacer(), racked.Spans.front().Pose, axis,
                          racked.Spans.front().LengthScale);
-    EXPECT_NEAR(Column(rackedEmitted, 1).y, std::cos(kShearTestGradeDegrees * kPiF / 180.0f),
+    EXPECT_NEAR(Column(rackedEmitted, 1).y, std::cos(kShearTestGradeDegrees * Mathematics::Pi / 180.0f),
                 1.0e-3f);
 }
 
@@ -1726,7 +1825,7 @@ TEST(FenceLayout, ShearedMatchesSteppedOnLevelGround)
     {
         EXPECT_NEAR(sheared.Spans[i].LengthScale, stepped.Spans[i].LengthScale, 1.0e-5f) << i;
         EXPECT_NEAR(sheared.Spans[i].Pose.Forward.y, 0.0f, 1.0e-5f) << i;
-        EXPECT_NEAR(VectorLength(sheared.Spans[i].Pose.Position - stepped.Spans[i].Pose.Position),
+        EXPECT_NEAR((sheared.Spans[i].Pose.Position - stepped.Spans[i].Pose.Position).Length(),
                     0.0f, 1.0e-4f)
             << i;
     }
@@ -1772,7 +1871,7 @@ TEST(FenceLayout, ShearedSpansTakeTheirUpFromTheStationsNotFromWorldUp)
     // A ramp carrying its TRUE surface normal, so blending toward it does
     // something: the default RampZ reports world up at every sample and cannot
     // reach this case.
-    const float32 rise = 20.0f * std::tan(kShearTestGradeDegrees * kPiF / 180.0f);
+    const float32 rise = 20.0f * std::tan(kShearTestGradeDegrees * Mathematics::Pi / 180.0f);
     auto center = RampZ(20.0f, rise, 161u);
     const V3 slopeNormal = V3(0.0f, 20.0f, -rise) *
                            (1.0f / std::sqrt(20.0f * 20.0f + rise * rise));
@@ -1790,7 +1889,7 @@ TEST(FenceLayout, ShearedSpansTakeTheirUpFromTheStationsNotFromWorldUp)
 
     // The fixture must reach the case: these stations are NOT plumb.
     EXPECT_NEAR(result.Stations.front().Pose.Up.y,
-                std::cos(kShearTestGradeDegrees * kPiF / 180.0f), 1.0e-3f)
+                std::cos(kShearTestGradeDegrees * Mathematics::Pi / 180.0f), 1.0e-3f)
         << "fixture must reach the case: SlopeBlend 1 has to lean the stations";
 
     for (size_t i = 0; i < result.Spans.size(); ++i)
@@ -1810,10 +1909,10 @@ TEST(FenceLayout, ShearedSpansTakeTheirUpFromTheStationsNotFromWorldUp)
             << i;
         // The invariant that does not care which way up is: both ends still
         // land on the stations they join.
-        EXPECT_NEAR(VectorLength(SpanTail(span, piece) - result.Stations[i].Pose.Base), 0.0f,
+        EXPECT_NEAR((SpanTail(span, piece) - result.Stations[i].Pose.Base).Length(), 0.0f,
                     1.0e-3f)
             << "span " << i << " tail";
-        EXPECT_NEAR(VectorLength(SpanHead(span, piece) - result.Stations[i + 1u].Pose.Base), 0.0f,
+        EXPECT_NEAR((SpanHead(span, piece) - result.Stations[i + 1u].Pose.Base).Length(), 0.0f,
                     1.0e-3f)
             << "span " << i << " head";
     }
@@ -2438,7 +2537,7 @@ TEST(FenceLayout, StraightCastleRowRegistersFlushAtScaleOne)
         EXPECT_NEAR(crest.Pose.Position.z, 2.5f + 5.0f * static_cast<float32>(k), 1.0e-4f) << k;
         // On the top of the spans, which stand 1 m tall on the centerline.
         EXPECT_NEAR(crest.Pose.Position.y, 1.0f, 1.0e-4f) << k;
-        EXPECT_NEAR(VectorLength(crest.Pose.Forward), 1.0f, 1.0e-5f) << k;
+        EXPECT_NEAR(crest.Pose.Forward.Length(), 1.0f, 1.0e-5f) << k;
         EXPECT_NEAR(crest.LengthScale, 1.0f, 1.0e-6f) << k;
     }
     EXPECT_TRUE(result.Validation.empty());
@@ -2581,7 +2680,7 @@ TEST(FenceLayout, CrestRowOverABumpFillsTheSpanItStandsOn)
     const float32 boundaries[2] = {0.0f, 200.0f};
     float32 drapedLength = 0.0f;
     for (size_t i = 1; i < bumped.size(); ++i)
-        drapedLength += VectorLength(bumped[i].Pos - bumped[i - 1u].Pos);
+        drapedLength += (bumped[i].Pos - bumped[i - 1u].Pos).Length();
     ASSERT_GT(drapedLength, 11.0f)
         << "fixture must reach the case: the draped run has to be longer than its chord";
     // One span over the whole run, flat or draped: the draped run is inside the
@@ -2641,7 +2740,7 @@ TEST(FenceLayout, CrestRowOverABumpFillsTheSpanItStandsOn)
         {
             const FenceCrest& crest = draped.Crests[k];
             EXPECT_EQ(crest.OrdinalInRun, level.Crests[k].OrdinalInRun) << arm.Name << " " << k;
-            EXPECT_NEAR(VectorLength(crest.Pose.Position - level.Crests[k].Pose.Position), 0.0f,
+            EXPECT_NEAR((crest.Pose.Position - level.Crests[k].Pose.Position).Length(), 0.0f,
                         1.0e-3f)
                 << arm.Name << " " << k;
         }
@@ -3328,13 +3427,13 @@ TEST(FenceLayout, CrestPiecesStayRigidOnEveryGrade)
         // One span piece on a straight ramp: every span shares one frame, so
         // the row can be held against the first of them.
         const FenceSpan& span = result.Spans.front();
-        const V3 alongSpan = span.Pose.Forward * (1.0f / VectorLength(span.Pose.Forward));
+        const V3 alongSpan = span.Pose.Forward * (1.0f / span.Pose.Forward.Length());
         for (const FenceCrest& crest : result.Crests)
         {
             const TilePose& pose = crest.Pose;
-            EXPECT_NEAR(VectorLength(pose.Forward), 1.0f, 1.0e-5f);
-            EXPECT_NEAR(VectorLength(pose.Right), 1.0f, 1.0e-5f);
-            EXPECT_NEAR(VectorLength(pose.Up), 1.0f, 1.0e-5f);
+            EXPECT_NEAR(pose.Forward.Length(), 1.0f, 1.0e-5f);
+            EXPECT_NEAR(pose.Right.Length(), 1.0f, 1.0e-5f);
+            EXPECT_NEAR(pose.Up.Length(), 1.0f, 1.0e-5f);
             EXPECT_NEAR(V3::Dot(pose.Right, pose.Up), 0.0f, 1.0e-5f);
             EXPECT_NEAR(V3::Dot(pose.Right, pose.Forward), 0.0f, 1.0e-5f);
             EXPECT_NEAR(V3::Dot(pose.Right, V3::Cross(pose.Up, pose.Forward)), 1.0f, 1.0e-5f);
@@ -3352,6 +3451,98 @@ TEST(FenceLayout, CrestPiecesStayRigidOnEveryGrade)
             }
         }
     }
+}
+
+// A pitch-grid crest stands at from + (to - from) * u on its span's base line, plus the span's up
+// times its top, bit for bit, far from the origin and across zero near it. Samples step 1.25 m, so
+// u is the float the layout computes, and u is 0 where a centre is a station.
+TEST(FenceLayout, PitchGridCrestBaseIsItsSpanLineAtItsCentreBitForBit)
+{
+    const V3 origins[2] = {kFarOrigin, V3(0.3125f, -2.875f, -4.125f)};
+    const float32 boundaries[2] = {0.0f, 8.0f};
+    const FencePieceBounds spans[1] = {Piece(2.5f)};
+    const FencePieceBounds crests[1] = {Piece(1.0f)};
+    FenceLayoutParams params;
+    params.RunBoundaries = boundaries;
+    params.SpanPieces = spans;
+    params.CrestPieces = crests;
+    params.SpanGrade = Components::SplineSpanGrade::Racked;
+    params.PlantMode = Components::SplinePlantMode::PivotPlane;
+    const float32 stations[5] = {0.0f, 2.5f, 5.0f, 7.5f, 10.0f};
+    // PivotPlane plants the pivot on the base line, so the span's top is its piece's top.
+    const float32 top = spans[0].Center.y + spans[0].HalfExtents.y;
+
+    for (const V3& origin : origins)
+    {
+        const char* fixture = &origin == &origins[0] ? "far" : "near";
+        const FenceLayoutResult result = BuildFenceLayout(StraightLineFrom(origin, V3(0.0f, 0.75f, 1.0f), 9u), params);
+        ASSERT_EQ(result.Spans.size(), 4u) << fixture;
+        ASSERT_EQ(result.Stations.size(), 5u) << fixture;
+        ASSERT_EQ(result.Crests.size(), 10u) << fixture;
+        bool reachesAStation = false;
+        for (size_t cell = 0; cell < result.Crests.size(); ++cell)
+        {
+            const FenceCrest& crest = result.Crests[cell];
+            ASSERT_FALSE(crest.IsCap) << fixture << " " << cell;
+            ASSERT_EQ(crest.OrdinalInRun, cell) << fixture;
+            const float32 centre = static_cast<float32>(cell) * 1.0f + 1.0f * 0.5f;
+            const size_t span = std::min<size_t>(
+                static_cast<size_t>(std::upper_bound(stations, stations + 5, centre) - stations) - 1u, 3u);
+            const float32 u = Math::Clamp01((centre - stations[span]) /
+                                            std::max(stations[span + 1u] - stations[span], 1.0e-3f));
+            reachesAStation = reachesAStation || u == 0.0f;
+            const V3& from = result.Stations[span].Pose.Base;
+            const V3& to = result.Stations[span + 1u].Pose.Base;
+            const V3 expected = from + (to - from) * u + result.Spans[span].Pose.Up * top;
+            EXPECT_EQ(crest.Pose.Base.x, expected.x) << fixture << ", crest " << cell;
+            EXPECT_EQ(crest.Pose.Base.y, expected.y) << fixture << ", crest " << cell;
+            EXPECT_EQ(crest.Pose.Base.z, expected.z) << fixture << ", crest " << cell;
+        }
+        EXPECT_TRUE(reachesAStation) << fixture << ": fixture must reach the case: a crest centred on a station";
+    }
+}
+
+// A run that opens between two samples starts on a + (b - a) * t of their positions and normals,
+// bit for bit: its first station is the tile layout of that slice of the centerline.
+TEST(FenceLayout, ARunOpeningBetweenTwoSamplesStartsOnTheirLerpBitForBit)
+{
+    const std::vector<CenterSample> center = ZigzagNearOrigin();
+    const float32 boundaries[3] = {0.37f, 6.81f, 20.0f};
+    FenceLayoutParams params;
+    params.RunBoundaries = boundaries;
+    params.AlignToSurfaceNormal = true;
+    params.SlopeBlend = 1.0f;
+    const FenceLayoutResult result = BuildFenceLayout(center, params);
+    ASSERT_FALSE(result.Stations.empty());
+
+    std::vector<CenterSample> slice = {SampleBetween(center, boundaries[0])};
+    for (size_t sample = 1; sample <= 6u; ++sample)
+        slice.push_back(center[sample]);
+    slice.push_back(SampleBetween(center, boundaries[1]));
+
+    // The fence's own station template (BuildFenceLayout, pass D), for a run's opening station.
+    const float32 opening[1] = {0.0f};
+    const V3 noFacing[1] = {V3(0.0f, 0.0f, 0.0f)};
+    SplineLayout::TileLayoutParams tiles;
+    tiles.Spacing = std::max(params.PostPitch, 0.05f);
+    tiles.AlignToSurfaceNormal = params.AlignToSurfaceNormal;
+    tiles.SlopeBlend = params.SlopeBlend;
+    tiles.MeshBoundsCenter = params.PostPiece.Center;
+    tiles.MeshBoundsHalfExtents = params.PostPiece.HalfExtents;
+    tiles.PlantMode = params.PlantMode;
+    tiles.MaxTiles = params.MaxPieces;
+    tiles.MaxTiltDegrees = params.MaxTiltDegrees;
+    tiles.StationDistances = opening;
+    tiles.StationForwards = noFacing;
+    const std::vector<TilePose> expected = SplineLayout::BuildTilePoses(slice, tiles);
+    ASSERT_EQ(expected.size(), 1u);
+
+    const TilePose& station = result.Stations.front().Pose;
+    ExpectSameVector(station.Base, expected[0].Base, "base");
+    ExpectSameVector(station.Position, expected[0].Position, "position");
+    ExpectSameVector(station.Up, expected[0].Up, "up");
+    ExpectSameVector(station.Right, expected[0].Right, "right");
+    ExpectSameVector(station.Forward, expected[0].Forward, "forward");
 }
 
 // ---- Crest row: registered to the spans ------------------------------------
@@ -3400,7 +3591,7 @@ float32 DistanceToNearestWallTop(const FenceLayoutResult& result, const V3& poin
         const V3 along = head - tail;
         const float32 t = std::clamp(V3::Dot(point - tail, along) / V3::Dot(along, along), 0.0f,
                                      1.0f);
-        nearest = std::min(nearest, VectorLength(point - (tail + along * t)));
+        nearest = std::min(nearest, (point - (tail + along * t)).Length());
     }
     return nearest;
 }
@@ -3459,7 +3650,7 @@ TEST(FenceLayout, CrestRegisteredToItsSpanClosesTheRowAsTheWallsDo)
         for (const FenceSpan& span : result.Spans)
         {
             reaches = reaches || std::abs(span.LengthScale - 1.0f) > 0.01f ||
-                      std::abs(VectorLength(span.Pose.Forward) - 1.0f) > 0.01f;
+                      std::abs(span.Pose.Forward.Length() - 1.0f) > 0.01f;
         }
         ASSERT_TRUE(reaches) << arm.Name;
 
@@ -3498,8 +3689,8 @@ TEST(FenceLayout, CrestRegisteredToItsSpanClosesTheRowAsTheWallsDo)
             V3 wallHead;
             PieceEnds(span.Pose, kCastleWallTop, CastleWall().Length(), span.LengthScale, wallTail,
                       wallHead);
-            EXPECT_LE(VectorLength(crestTail - wallTail), kTouching) << arm.Name << " " << k;
-            EXPECT_LE(VectorLength(crestHead - wallHead), kTouching) << arm.Name << " " << k;
+            EXPECT_LE((crestTail - wallTail).Length(), kTouching) << arm.Name << " " << k;
+            EXPECT_LE((crestHead - wallHead).Length(), kTouching) << arm.Name << " " << k;
 
             // The joint closes: no bare wall top between neighbours and no
             // overlap past the touching millimetre, across authored points too.
@@ -3515,7 +3706,7 @@ TEST(FenceLayout, CrestRegisteredToItsSpanClosesTheRowAsTheWallsDo)
                           nextHead);
                 if (!crest.End.Mitered)
                 {
-                    EXPECT_LE(VectorLength(nextTail - crestHead), kTouching) << arm.Name << " " << k;
+                    EXPECT_LE((nextTail - crestHead).Length(), kTouching) << arm.Name << " " << k;
                     continue;
                 }
                 ASSERT_TRUE(next.Start.Mitered) << arm.Name << " " << k;
@@ -3631,8 +3822,8 @@ TEST(FenceLayout, RegisteredCrestRowStandsBetweenItsPosts)
             V3 wallHead;
             PieceEnds(span.Pose, kCastleWallTop, CastleWall().Length(), span.LengthScale, wallTail,
                       wallHead);
-            EXPECT_LE(VectorLength(crestTail - wallTail), kTouching) << arm.Name << " " << k;
-            EXPECT_LE(VectorLength(crestHead - wallHead), kTouching) << arm.Name << " " << k;
+            EXPECT_LE((crestTail - wallTail).Length(), kTouching) << arm.Name << " " << k;
+            EXPECT_LE((crestHead - wallHead).Length(), kTouching) << arm.Name << " " << k;
         }
     }
 }
@@ -4012,7 +4203,7 @@ TEST(FenceLayout, UncoveredArcJoinMeetsOnTheBisector)
     {
         const FenceSpan& span = result.Spans[k];
         const float32 chord =
-            VectorLength(result.Stations[k + 1u].Pose.Base - result.Stations[k].Pose.Base);
+            (result.Stations[k + 1u].Pose.Base - result.Stations[k].Pose.Base).Length();
         float32 overhangs = 0.0f;
         for (const FenceEndPlane* end : {&span.Start, &span.End})
         {
@@ -4034,7 +4225,7 @@ TEST(FenceLayout, UncoveredArcJoinMeetsOnTheBisector)
         const V3 openingCorner(wall.Center.x - wall.HalfExtents.x, 0.0f, half);
         const V3 a = LocalToWorld(before.Pose, wall.Axis(), before.LengthScale, closingCorner);
         const V3 b = LocalToWorld(after.Pose, wall.Axis(), after.LengthScale, openingCorner);
-        EXPECT_LT(VectorLength(a - b), 5e-4f) << "join " << k << " still shows a notch";
+        EXPECT_LT((a - b).Length(), 5e-4f) << "join " << k << " still shows a notch";
     }
 }
 

@@ -47,8 +47,9 @@ public:
         }
     };
 
-    // Record the region touched by `version`. Versions must be appended in
-    // ascending order (the producer bumps a monotonic counter per edit).
+    // Record the region touched by `version`. Versions must not descend (the
+    // producer bumps a monotonic counter per edit; a whole re-upload appends at
+    // the current version).
     // When the log is full, the two oldest entries coalesce — the log never
     // forgets a region, it only answers stale cursors more conservatively.
     void Append(uint64 version, const Region& region)

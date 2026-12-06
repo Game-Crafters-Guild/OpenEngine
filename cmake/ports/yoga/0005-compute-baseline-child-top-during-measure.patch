@@ -1,0 +1,641 @@
+GameEngine overlay patch for yoga 3.2.1.
+
+algorithm: compute the baseline child's Top offset during measure passes so
+calculateBaseline does not read unpopulated or stale child layout positions.
+
+calculateBaseline (yoga/algorithm/Baseline.cpp) returns
+calculateBaseline(baselineChild) + baselineChild->getLayout().position(Top).
+In CalculateLayout.cpp, justifyMainAxis calls calculateBaseline during both
+measure passes (performLayout == false) and layout passes (performLayout ==
+true) to compute maxAscentForCurrentLine, maxDescentForCurrentLine and the
+flex line's cross size. Every setLayoutPosition(..., Top) in
+calculateLayoutImpl is guarded by performLayout == true, so during a measure
+pass baselineChild->getLayout().position(Top) is either 0 (on a fresh node) or
+stale from a previous layout pass.
+
+The failing case (#7688): a Markdown paragraph (.markdown-flow, a wrapping
+baseline-aligned row) is a child of the column .markdown-text. Computing its
+flex basis measures the paragraph with performLayout == false, which measures
+each .markdown-word-group (a baseline-aligned row holding an inline-code chip
+and its trailing space) with performLayout == false. Inside the word group, a
+19 px chip with a 14 px baseline sits 1 px below a 19 px plain label with a
+15 px baseline (group height 20, chip Top 1, true group baseline 15, descent
+5). During the measure pass chip Top stays 0, so calculateBaseline(group)
+returns 14 and descent becomes 6; the row measures 15 + 6 = 21 px instead of
+20 px (42 px for two rows instead of 40 px). The subsequent performLayout ==
+true pass receives height 42 with StretchFit and distributes the extra 2 px
+across the two rows via align-content: stretch, starting row 2 at y = 21. In a
+list item (.markdown-list-item, a baseline-aligned row), .markdown-list-text
+has flex-basis: 0 and skips the measure pass, so its word groups run
+performLayout == true first and each row measures 20 px. Any padded or aligned
+wrapper inside a baseline-aligned row measured by a column fails the same way
+and also retains stale child Top values across restyles.
+
+The fix stores the baseline child's vertical offset within its container on
+LayoutResults (measuredBaselineChildTop_) and CachedMeasurement
+(computedBaselineChildTop), without mutating any child's layout_.position_
+during performLayout == false. When performLayout == true, the field records
+firstLineBaseline.child->getLayout().position(Top) after Steps 6-10; when
+performLayout == false, calculateLayoutImpl computes the same line-0 offset
+from the non-mutating layout state already available at the end of Step 9
+(computeMeasuredBaselineChildTop mirrors Steps 7-9 for line 0 and must be
+re-cut with CalculateLayout.cpp on a Yoga version update).
+calculateBaseline adds measuredBaselineChildTop when defined and falls back to
+baselineChild->getLayout().position(Top) otherwise, and skips display: none
+children to match calculateFlexLine. Each node grows by 40 bytes before
+padding (8 cached measurements and 1 cached layout add 36 bytes, and
+LayoutResults::measuredBaselineChildTop_ adds 4 bytes); nothing allocates and
+no extra baseline callbacks run on non-baseline trees.
+
+Limit: when a measure pass (performLayout == false) takes Yoga's fixed-size
+skip paths — either measureNodeWithFixedSize (both axes StretchFit, exiting
+before Steps 1-10) or canSkipFlex on a Row container (height StretchFit with
+indefinite width, setting firstLine.skippedFlex and skipping Step 5
+resolveFlexibleLength and Step 6 cross-axis/baseline measurement) — Yoga does
+not measure child cross dimensions or baselines. computeMeasuredBaselineChildTop
+returns YGUndefined on firstLine.skippedFlex (Column containers still resolve
+line-0 mainOffset before that check), so calculateBaseline falls back to
+baselineChild->getLayout().position(Top) (0 on a fresh node or the prior
+layout pass's Top) on those paths rather than disabling Yoga's fixed-size
+measure fast paths.
+
+diff --git a/yoga/algorithm/Baseline.cpp b/yoga/algorithm/Baseline.cpp
+index b300201..d963ff1 100644
+--- a/yoga/algorithm/Baseline.cpp
++++ b/yoga/algorithm/Baseline.cpp
+@@ -36,7 +36,8 @@ float calculateBaseline(const yoga::Node* node) {
+     if (child->getLineIndex() > 0) {
+       break;
+     }
+-    if (child->style().positionType() == PositionType::Absolute) {
++    if (child->style().display() == Display::None ||
++        child->style().positionType() == PositionType::Absolute) {
+       continue;
+     }
+     if (resolveChildAlignment(node, child) == Align::Baseline ||
+@@ -55,7 +56,11 @@ float calculateBaseline(const yoga::Node* node) {
+   }
+ 
+   const float baseline = calculateBaseline(baselineChild);
+-  return baseline + baselineChild->getLayout().position(PhysicalEdge::Top);
++  const float childTop =
++      yoga::isDefined(node->getLayout().measuredBaselineChildTop())
++          ? node->getLayout().measuredBaselineChildTop()
++          : baselineChild->getLayout().position(PhysicalEdge::Top);
++  return baseline + childTop;
+ }
+ 
+ bool isBaselineLayout(const yoga::Node* node) {
+diff --git a/yoga/algorithm/CalculateLayout.cpp b/yoga/algorithm/CalculateLayout.cpp
+index 2eb72ee..686782b 100644
+--- a/yoga/algorithm/CalculateLayout.cpp
++++ b/yoga/algorithm/CalculateLayout.cpp
+@@ -991,6 +991,230 @@ static void resolveFlexibleLength(
+   flexLine.layout.remainingFreeSpace = originalFreeSpace - distributedFreeSpace;
+ }
+ 
++// Line-0 geometry captured during a measure pass (performLayout == false) so
++// calculateLayoutImpl can compute the baseline child's Top offset inside the
++// container without mutating any child's layout_.position_.
++struct FirstLineBaselineInfo {
++  yoga::Node* child{nullptr};
++  float mainOffset{0.0f};
++  float maxItemCrossDim{0.0f};
++  float maxBaselineAscent{0.0f};
++  float maxBaselineDescent{0.0f};
++  float childBaseline{YGUndefined};
++  float containerCrossAxis{YGUndefined};
++  bool skippedFlex{false};
++};
++
++static yoga::Node* findFirstLineBaselineChild(
++    const yoga::Node* const node,
++    const std::vector<yoga::Node*>& itemsInFlow) {
++  yoga::Node* baselineChild = nullptr;
++  for (auto child : itemsInFlow) {
++    if (resolveChildAlignment(node, child) == Align::Baseline ||
++        child->isReferenceBaseline()) {
++      return child;
++    }
++    if (baselineChild == nullptr) {
++      baselineChild = child;
++    }
++  }
++  return baselineChild;
++}
++
++static float computeMeasuredBaselineChildTop(
++    yoga::Node* const node,
++    const FirstLineBaselineInfo& firstLine,
++    const FlexDirection mainAxis,
++    const FlexDirection crossAxis,
++    const Direction direction,
++    const SizingMode sizingModeCrossDim,
++    const float availableInnerWidth,
++    const float availableInnerHeight,
++    const float availableInnerCrossDim,
++    const float ownerWidth,
++    const float ownerHeight,
++    const float crossAxisOwnerSize,
++    const float paddingAndBorderAxisCross,
++    const float leadingPaddingAndBorderCross,
++    const float totalLineCrossDim,
++    const size_t lineCount) {
++  yoga::Node* const child = firstLine.child;
++  if (child == nullptr) {
++    return YGUndefined;
++  }
++
++  const bool isMainAxisRow = isRow(mainAxis);
++  const bool isNodeFlexWrap = node->style().flexWrap() != Wrap::NoWrap;
++  const Direction childDirection = child->resolveDirection(direction);
++
++  if (!isMainAxisRow) {
++    const float initialStart = child->computeInitialVerticalPosition(
++        flexStartEdge(mainAxis),
++        childDirection,
++        availableInnerWidth,
++        availableInnerHeight);
++    const float startPos = initialStart + firstLine.mainOffset;
++    if (mainAxis == FlexDirection::ColumnReverse) {
++      const float childHeight =
++          child->isLayoutDimensionDefined(FlexDirection::Column)
++          ? child->getLayout().measuredDimension(Dimension::Height)
++          : child->getLayout().computedFlexBasis.unwrap();
++      if (yoga::isUndefined(childHeight)) {
++        return YGUndefined;
++      }
++      return node->getLayout().measuredDimension(Dimension::Height) -
++          childHeight - startPos;
++    }
++    return startPos;
++  }
++
++  if (firstLine.skippedFlex) {
++    return YGUndefined;
++  }
++
++  float top = child->computeInitialVerticalPosition(
++      PhysicalEdge::Top,
++      childDirection,
++      availableInnerWidth,
++      availableInnerHeight);
++  const Align alignItem = resolveChildAlignment(node, child);
++
++  if (isNodeFlexWrap || isBaselineLayout(node)) {
++    float currentLead = leadingPaddingAndBorderCross;
++    float extraSpacePerLine = 0.0f;
++
++    const float unclampedCrossDim =
++        sizingModeCrossDim == SizingMode::StretchFit
++        ? availableInnerCrossDim + paddingAndBorderAxisCross
++        : node->hasDefiniteLength(dimension(crossAxis), crossAxisOwnerSize)
++        ? node->getResolvedDimension(
++                  direction,
++                  dimension(crossAxis),
++                  crossAxisOwnerSize,
++                  ownerWidth)
++              .unwrap()
++        : totalLineCrossDim + paddingAndBorderAxisCross;
++
++    const float innerCrossDim = boundAxis(
++                                    node,
++                                    crossAxis,
++                                    direction,
++                                    unclampedCrossDim,
++                                    ownerHeight,
++                                    ownerWidth) -
++        paddingAndBorderAxisCross;
++
++    const float remainingAlignContentDim = innerCrossDim - totalLineCrossDim;
++    const auto alignContent = remainingAlignContentDim >= 0
++        ? node->style().alignContent()
++        : fallbackAlignment(node->style().alignContent());
++
++    switch (alignContent) {
++      case Align::FlexEnd:
++        currentLead += remainingAlignContentDim;
++        break;
++      case Align::Center:
++        currentLead += remainingAlignContentDim / 2;
++        break;
++      case Align::Stretch:
++        extraSpacePerLine =
++            remainingAlignContentDim / static_cast<float>(lineCount);
++        break;
++      case Align::SpaceAround:
++        currentLead +=
++            remainingAlignContentDim / (2 * static_cast<float>(lineCount));
++        break;
++      case Align::SpaceEvenly:
++        currentLead +=
++            remainingAlignContentDim / static_cast<float>(lineCount + 1);
++        break;
++      case Align::SpaceBetween:
++      case Align::Auto:
++      case Align::FlexStart:
++      case Align::Baseline:
++        break;
++    }
++
++    const float lineHeight = yoga::maxOrDefined(
++                                 firstLine.maxItemCrossDim,
++                                 firstLine.maxBaselineAscent +
++                                     firstLine.maxBaselineDescent) +
++        extraSpacePerLine;
++
++    switch (alignItem) {
++      case Align::FlexStart:
++        top = currentLead +
++            child->style().computeFlexStartPosition(
++                crossAxis, direction, availableInnerWidth);
++        break;
++      case Align::FlexEnd:
++        top = currentLead + lineHeight -
++            child->style().computeFlexEndMargin(
++                crossAxis, direction, availableInnerWidth) -
++            child->getLayout().measuredDimension(dimension(crossAxis));
++        break;
++      case Align::Center:
++        top = currentLead +
++            (lineHeight -
++             child->getLayout().measuredDimension(dimension(crossAxis))) /
++                2;
++        break;
++      case Align::Stretch:
++        top = currentLead +
++            child->style().computeFlexStartMargin(
++                crossAxis, direction, availableInnerWidth);
++        break;
++      case Align::Baseline:
++        if (yoga::isUndefined(firstLine.childBaseline)) {
++          return YGUndefined;
++        }
++        top = currentLead + firstLine.maxBaselineAscent -
++            firstLine.childBaseline +
++            child->style().computeFlexStartPosition(
++                FlexDirection::Column, direction, availableInnerCrossDim);
++        break;
++      case Align::Auto:
++      case Align::SpaceBetween:
++      case Align::SpaceAround:
++      case Align::SpaceEvenly:
++        break;
++    }
++  } else {
++    float leadingCrossDim = leadingPaddingAndBorderCross;
++    if (!(alignItem == Align::Stretch &&
++          !child->style().flexStartMarginIsAuto(crossAxis, direction) &&
++          !child->style().flexEndMarginIsAuto(crossAxis, direction))) {
++      const float childCrossWithMargin =
++          child->getLayout().measuredDimension(dimension(crossAxis)) +
++          child->style().computeMarginForAxis(crossAxis, availableInnerWidth);
++      const float remainingCrossDim =
++          firstLine.containerCrossAxis - childCrossWithMargin;
++
++      if (child->style().flexStartMarginIsAuto(crossAxis, direction) &&
++          child->style().flexEndMarginIsAuto(crossAxis, direction)) {
++        leadingCrossDim += yoga::maxOrDefined(0.0f, remainingCrossDim / 2);
++      } else if (child->style().flexEndMarginIsAuto(crossAxis, direction)) {
++        // No-Op
++      } else if (child->style().flexStartMarginIsAuto(crossAxis, direction)) {
++        leadingCrossDim += yoga::maxOrDefined(0.0f, remainingCrossDim);
++      } else if (alignItem == Align::FlexStart) {
++        // No-Op
++      } else if (alignItem == Align::Center) {
++        leadingCrossDim += remainingCrossDim / 2;
++      } else {
++        leadingCrossDim += remainingCrossDim;
++      }
++    }
++    top += leadingCrossDim;
++  }
++
++  if (node->style().flexWrap() == Wrap::WrapReverse) {
++    top = node->getLayout().measuredDimension(Dimension::Height) - top -
++        child->getLayout().measuredDimension(Dimension::Height);
++  }
++  return top;
++}
++
+ static void justifyMainAxis(
+     yoga::Node* const node,
+     FlexLine& flexLine,
+@@ -1004,7 +1228,8 @@ static void justifyMainAxis(
+     const float availableInnerMainDim,
+     const float availableInnerCrossDim,
+     const float availableInnerWidth,
+-    const bool performLayout) {
++    const bool performLayout,
++    FirstLineBaselineInfo* const firstLineBaseline) {
+   const auto& style = node->style();
+ 
+   const float leadingPaddingAndBorderMain =
+@@ -1106,6 +1331,8 @@ static void justifyMainAxis(
+           childLayout.position(flexStartEdge(mainAxis)) +
+               flexLine.layout.mainDim,
+           flexStartEdge(mainAxis));
++    } else if (firstLineBaseline != nullptr && child == firstLineBaseline->child) {
++      firstLineBaseline->mainOffset = flexLine.layout.mainDim;
+     }
+ 
+     if (child != flexLine.itemsInFlow.back()) {
+@@ -1120,6 +1347,9 @@ static void justifyMainAxis(
+     bool canSkipFlex =
+         !performLayout && sizingModeCrossDim == SizingMode::StretchFit;
+     if (canSkipFlex) {
++      if (firstLineBaseline != nullptr) {
++        firstLineBaseline->skippedFlex = true;
++      }
+       // If we skipped the flex step, then we can't rely on the measuredDims
+       // because they weren't computed. This means we can't call
+       // dimensionWithMargin.
+@@ -1133,10 +1363,20 @@ static void justifyMainAxis(
+       flexLine.layout.mainDim +=
+           child->dimensionWithMargin(mainAxis, availableInnerWidth);
+ 
++      if (firstLineBaseline != nullptr && isRow(mainAxis) &&
++          child->isLayoutDimensionDefined(crossAxis)) {
++        firstLineBaseline->maxItemCrossDim = yoga::maxOrDefined(
++            firstLineBaseline->maxItemCrossDim,
++            child->getLayout().measuredDimension(dimension(crossAxis)) +
++                child->style().computeMarginForAxis(
++                    crossAxis, availableInnerWidth));
++      }
++
+       if (isNodeBaselineLayout) {
+         // If the child is baseline aligned then the cross dimension is
+         // calculated by adding maxAscent and maxDescent from the baseline.
+-        const float ascent = calculateBaseline(child) +
++        const float childBaseline = calculateBaseline(child);
++        const float ascent = childBaseline +
+             child->style().computeFlexStartMargin(
+                 FlexDirection::Column, direction, availableInnerWidth);
+         const float descent =
+@@ -1149,6 +1389,17 @@ static void justifyMainAxis(
+             yoga::maxOrDefined(maxAscentForCurrentLine, ascent);
+         maxDescentForCurrentLine =
+             yoga::maxOrDefined(maxDescentForCurrentLine, descent);
++
++        if (firstLineBaseline != nullptr &&
++            resolveChildAlignment(node, child) == Align::Baseline) {
++          firstLineBaseline->maxBaselineAscent = yoga::maxOrDefined(
++              firstLineBaseline->maxBaselineAscent, ascent);
++          firstLineBaseline->maxBaselineDescent = yoga::maxOrDefined(
++              firstLineBaseline->maxBaselineDescent, descent);
++          if (child == firstLineBaseline->child) {
++            firstLineBaseline->childBaseline = childBaseline;
++          }
++        }
+       } else {
+         // The cross dimension is the max of the elements dimension since
+         // there can only be one element in that cross dimension in the case
+@@ -1314,6 +1565,8 @@ static void calculateLayoutImpl(
+           flexColumnDirection, direction, ownerWidth),
+       PhysicalEdge::Bottom);
+ 
++  node->setLayoutMeasuredBaselineChildTop(YGUndefined);
++
+   if (node->hasMeasureFunc()) {
+     measureNodeWithMeasureFunc(
+         node,
+@@ -1479,6 +1732,7 @@ static void calculateLayoutImpl(
+ 
+   // Max main dimension of all the lines.
+   float maxLineMainDim = 0;
++  FirstLineBaselineInfo firstLineBaseline{};
+   for (; startOfLineIterator != node->getLayoutChildren().end(); lineCount++) {
+     auto flexLine = calculateFlexLine(
+         node,
+@@ -1489,6 +1743,10 @@ static void calculateLayoutImpl(
+         availableInnerMainDim,
+         startOfLineIterator,
+         lineCount);
++    if (lineCount == 0) {
++      firstLineBaseline.child =
++          findFirstLineBaselineChild(node, flexLine.itemsInFlow);
++    }
+ 
+     // If we don't need to measure the cross axis, we can skip the entire flex
+     // step.
+@@ -1617,7 +1875,8 @@ static void calculateLayoutImpl(
+         availableInnerMainDim,
+         availableInnerCrossDim,
+         availableInnerWidth,
+-        performLayout);
++        performLayout,
++        (!performLayout && lineCount == 0) ? &firstLineBaseline : nullptr);
+ 
+     float containerCrossAxis = availableInnerCrossDim;
+     if (sizingModeCrossDim == SizingMode::MaxContent ||
+@@ -1633,6 +1892,9 @@ static void calculateLayoutImpl(
+               ownerWidth) -
+           paddingAndBorderAxisCross;
+     }
++    if (!performLayout && lineCount == 0) {
++      firstLineBaseline.containerCrossAxis = containerCrossAxis;
++    }
+ 
+     // If there's no flex wrap, the cross dimension is defined by the container.
+     if (!isNodeFlexWrap && sizingModeCrossDim == SizingMode::StretchFit) {
+@@ -2130,6 +2392,11 @@ static void calculateLayoutImpl(
+       }
+     }
+ 
++    if (firstLineBaseline.child != nullptr) {
++      node->setLayoutMeasuredBaselineChildTop(
++          firstLineBaseline.child->getLayout().position(PhysicalEdge::Top));
++    }
++
+     // STEP 11: SIZING AND POSITIONING ABSOLUTE CHILDREN
+     // Let the containing block layout its absolute descendants.
+     if (node->style().positionType() != PositionType::Static ||
+@@ -2147,6 +2414,24 @@ static void calculateLayoutImpl(
+           availableInnerWidth,
+           availableInnerHeight);
+     }
++  } else if (firstLineBaseline.child != nullptr) {
++    node->setLayoutMeasuredBaselineChildTop(computeMeasuredBaselineChildTop(
++        node,
++        firstLineBaseline,
++        mainAxis,
++        crossAxis,
++        direction,
++        sizingModeCrossDim,
++        availableInnerWidth,
++        availableInnerHeight,
++        availableInnerCrossDim,
++        ownerWidth,
++        ownerHeight,
++        crossAxisOwnerSize,
++        paddingAndBorderAxisCross,
++        leadingPaddingAndBorderCross,
++        totalLineCrossDim,
++        lineCount));
+   }
+ }
+ 
+@@ -2222,6 +2507,7 @@ bool calculateLayoutInternal(
+     layout->cachedLayout.heightSizingMode = SizingMode::MaxContent;
+     layout->cachedLayout.computedWidth = -1;
+     layout->cachedLayout.computedHeight = -1;
++    layout->cachedLayout.computedBaselineChildTop = YGUndefined;
+   }
+ 
+   CachedMeasurement* cachedResults = nullptr;
+@@ -2313,6 +2599,8 @@ bool calculateLayoutInternal(
+         Dimension::Width, cachedResults->computedWidth);
+     layout->setMeasuredDimension(
+         Dimension::Height, cachedResults->computedHeight);
++    layout->setMeasuredBaselineChildTop(
++        cachedResults->computedBaselineChildTop);
+ 
+     (performLayout ? layoutMarkerData.cachedLayouts
+                    : layoutMarkerData.cachedMeasures) += 1;
+@@ -2366,6 +2654,8 @@ bool calculateLayoutInternal(
+           layout->measuredDimension(Dimension::Height);
+       newCacheEntry->ownerWidth = ownerWidth;
+       newCacheEntry->ownerHeight = ownerHeight;
++      newCacheEntry->computedBaselineChildTop =
++          layout->measuredBaselineChildTop();
+     }
+   }
+ 
+diff --git a/yoga/node/CachedMeasurement.h b/yoga/node/CachedMeasurement.h
+index e150fef..2c67062 100644
+--- a/yoga/node/CachedMeasurement.h
++++ b/yoga/node/CachedMeasurement.h
+@@ -31,6 +31,11 @@ struct CachedMeasurement {
+   float ownerWidth{-1};
+   float ownerHeight{-1};
+ 
++  // Top offset of this node's baseline child within this node, saved alongside
++  // computedWidth/computedHeight so calculateBaseline does not rely on
++  // layout_.position_ written only during performLayout == true.
++  float computedBaselineChildTop{YGUndefined};
++
+   bool operator==(CachedMeasurement measurement) const {
+     bool isEqual = widthSizingMode == measurement.widthSizingMode &&
+         heightSizingMode == measurement.heightSizingMode;
+@@ -60,6 +65,11 @@ struct CachedMeasurement {
+         !yoga::isUndefined(measurement.ownerHeight)) {
+       isEqual = isEqual && ownerHeight == measurement.ownerHeight;
+     }
++    if (!yoga::isUndefined(computedBaselineChildTop) ||
++        !yoga::isUndefined(measurement.computedBaselineChildTop)) {
++      isEqual = isEqual &&
++          computedBaselineChildTop == measurement.computedBaselineChildTop;
++    }
+ 
+     return isEqual;
+   }
+diff --git a/yoga/node/LayoutResults.cpp b/yoga/node/LayoutResults.cpp
+index acc37a1..549df6f 100644
+--- a/yoga/node/LayoutResults.cpp
++++ b/yoga/node/LayoutResults.cpp
+@@ -41,6 +41,11 @@ bool LayoutResults::operator==(LayoutResults layout) const {
+     isEqual =
+         isEqual && (measuredDimensions_[1] == layout.measuredDimensions_[1]);
+   }
++  if (!yoga::isUndefined(measuredBaselineChildTop_) ||
++      !yoga::isUndefined(layout.measuredBaselineChildTop_)) {
++    isEqual = isEqual &&
++        (measuredBaselineChildTop_ == layout.measuredBaselineChildTop_);
++  }
+ 
+   return isEqual;
+ }
+diff --git a/yoga/node/LayoutResults.h b/yoga/node/LayoutResults.h
+index 9f0aeaf..c38d294 100644
+--- a/yoga/node/LayoutResults.h
++++ b/yoga/node/LayoutResults.h
+@@ -70,6 +70,14 @@ struct LayoutResults {
+     measuredDimensions_[yoga::to_underlying(axis)] = dimension;
+   }
+ 
++  float measuredBaselineChildTop() const {
++    return measuredBaselineChildTop_;
++  }
++
++  void setMeasuredBaselineChildTop(float top) {
++    measuredBaselineChildTop_ = top;
++  }
++
+   float position(PhysicalEdge physicalEdge) const {
+     return position_[yoga::to_underlying(physicalEdge)];
+   }
+@@ -113,6 +121,7 @@ struct LayoutResults {
+ 
+   std::array<float, 2> dimensions_ = {{YGUndefined, YGUndefined}};
+   std::array<float, 2> measuredDimensions_ = {{YGUndefined, YGUndefined}};
++  float measuredBaselineChildTop_ = YGUndefined;
+   std::array<float, 4> position_ = {};
+   std::array<float, 4> margin_ = {};
+   std::array<float, 4> border_ = {};
+diff --git a/yoga/node/Node.cpp b/yoga/node/Node.cpp
+index cf36ab0..7e33dc8 100644
+--- a/yoga/node/Node.cpp
++++ b/yoga/node/Node.cpp
+@@ -241,6 +241,10 @@ void Node::setLayoutMeasuredDimension(
+   layout_.setMeasuredDimension(dimension, measuredDimension);
+ }
+ 
++void Node::setLayoutMeasuredBaselineChildTop(float top) {
++  layout_.setMeasuredBaselineChildTop(top);
++}
++
+ void Node::setLayoutHadOverflow(bool hadOverflow) {
+   layout_.setHadOverflow(hadOverflow);
+ }
+@@ -314,6 +318,27 @@ void Node::setPosition(
+       crossAxisTrailingEdge);
+ }
+ 
++float Node::computeInitialVerticalPosition(
++    const PhysicalEdge edge,
++    const Direction direction,
++    const float ownerWidth,
++    const float ownerHeight) const {
++  const Direction directionRespectingRoot =
++      owner_ != nullptr ? direction : Direction::LTR;
++  const FlexDirection mainAxis =
++      yoga::resolveDirection(style_.flexDirection(), directionRespectingRoot);
++  const FlexDirection crossAxis =
++      yoga::resolveCrossDirection(mainAxis, directionRespectingRoot);
++  const FlexDirection verticalAxis =
++      isColumn(mainAxis) ? mainAxis : crossAxis;
++  const float relPos =
++      relativePosition(verticalAxis, directionRespectingRoot, ownerHeight);
++  const float margin = edge == inlineStartEdge(verticalAxis, direction)
++      ? style_.computeInlineStartMargin(verticalAxis, direction, ownerWidth)
++      : style_.computeInlineEndMargin(verticalAxis, direction, ownerWidth);
++  return margin + relPos;
++}
++
+ Style::Length Node::processFlexBasis() const {
+   Style::Length flexBasis = style_.flexBasis();
+   if (flexBasis.unit() != Unit::Auto && flexBasis.unit() != Unit::Undefined) {
+diff --git a/yoga/node/Node.h b/yoga/node/Node.h
+index d596c56..ec89b52 100644
+--- a/yoga/node/Node.h
++++ b/yoga/node/Node.h
+@@ -258,6 +258,7 @@ class YG_EXPORT Node : public ::YGNode {
+   void setLayoutComputedFlexBasisGeneration(
+       uint32_t computedFlexBasisGeneration);
+   void setLayoutMeasuredDimension(float measuredDimension, Dimension dimension);
++  void setLayoutMeasuredBaselineChildTop(float top);
+   void setLayoutHadOverflow(bool hadOverflow);
+   void setLayoutDimension(float LengthValue, Dimension dimension);
+   void setLayoutDirection(Direction direction);
+@@ -266,6 +267,11 @@ class YG_EXPORT Node : public ::YGNode {
+   void setLayoutPadding(float padding, PhysicalEdge edge);
+   void setLayoutPosition(float position, PhysicalEdge edge);
+   void setPosition(Direction direction, float ownerWidth, float ownerHeight);
++  float computeInitialVerticalPosition(
++      PhysicalEdge edge,
++      Direction direction,
++      float ownerWidth,
++      float ownerHeight) const;
+ 
+   // Other methods
+   Style::Length processFlexBasis() const;

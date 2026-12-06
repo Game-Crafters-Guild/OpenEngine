@@ -4,6 +4,10 @@
 #include "ECS/Systems.h"
 #include "ECS/World.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Systems/AiApplySystem.h"
+#include "Systems/AiDecideSystem.h"
+#include "Systems/AiKnowledgeSystem.h"
+#include "Systems/AiTickSystem.h"
 
 #include <gtest/gtest.h>
 
@@ -103,7 +107,9 @@ TEST(AiScheduleTests, SystemsRunInOrderOnTheSimulationCadence)
         ASSERT_NE(wave, kWaveNotFound) << name;
         EXPECT_EQ(plan.Waves[wave].Cadence, ECS::SystemCadence::Simulation) << name;
         if (previousWave != kWaveNotFound)
+        {
             EXPECT_GT(wave, previousWave) << name;
+        }
         previousWave = wave;
     }
 }
@@ -127,4 +133,13 @@ TEST(AiScheduleTests, TickSystemRunsAloneOnTheCallingThread)
 TEST(AiScheduleTests, DecideSystemRunsAloneOnTheCallingThread)
 {
     ExpectRunsAloneOnTheCallingThread("AiDecideSystem", 14, {"AiKnowledgeSystem"});
+}
+
+// The AI systems run only in Play: in the editor's edit mode no agent ticks, decides or applies a command.
+TEST(AiScheduleTests, EachSystemRunsOnlyInPlay)
+{
+    EXPECT_EQ(ECS::RunsInOf<AIECS::AiTickSystem>(), ECS::SystemRunsIn::PlayOnly);
+    EXPECT_EQ(ECS::RunsInOf<AIECS::AiKnowledgeSystem>(), ECS::SystemRunsIn::PlayOnly);
+    EXPECT_EQ(ECS::RunsInOf<AIECS::AiDecideSystem>(), ECS::SystemRunsIn::PlayOnly);
+    EXPECT_EQ(ECS::RunsInOf<AIECS::AiApplySystem>(), ECS::SystemRunsIn::PlayOnly);
 }

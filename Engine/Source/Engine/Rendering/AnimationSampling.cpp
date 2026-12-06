@@ -3,7 +3,6 @@
 #include "Animation/AnimationEvent.h"
 #include "Animation/PoseToSkinMatrices.h"
 #include "ECSModules/Rendering/ClipStore.h"
-#include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
 
 #include <algorithm>
@@ -12,8 +11,9 @@
 #include <cctype>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <string>
-#include <unordered_map>
+#include <vector>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -99,16 +99,14 @@ void InitPoseToRest(const SkeletonData& skeleton, PoseSampleWorkspace& ws)
     ws.ChangedScale.assign(bones, 0u);
 }
 
-// BuildPoseToSkinMatrices was moved to GameEngine::Animation in Phase 0c.
+} // namespace
 
-} // namespace {
-
-void SampleAnimationPose(const SkeletonData& skeleton,
-                         const AnimationClip* clip,
-                         float time,
-                         std::vector<float>* outNodeWorldMatrices,
-                         std::vector<float>* outCompactSkinMatrices,
-                         PoseSampleWorkspace& ws)
+// The bones that no channel writes keep their rest transform. A channel past the end of `channelBones`, or bound to
+// UINT32_MAX or to a bone past the skeleton, writes nothing.
+void SampleAnimationPose(const SkeletonData& skeleton, const AnimationClip* clip,
+                         std::span<const uint32> channelBones, float time,
+                         std::vector<float>* outNodeWorldMatrices, std::vector<float>* outCompactSkinMatrices,
+                         PoseSampleWorkspace& workspace)
 {
     const uint32 bones = skeleton.BoneCount;
     if (bones == 0)
@@ -121,33 +119,33 @@ void SampleAnimationPose(const SkeletonData& skeleton,
     }
 
     // Prepare workspace vectors (clear + resize retains capacity after first call).
-    ws.Pose.clear();
-    ws.Pose.resize(bones);
+    workspace.Pose.clear();
+    workspace.Pose.resize(bones);
     if (skeleton.RestTranslation.size() == bones * 3u &&
         skeleton.RestRotation.size() == bones * 4u &&
         skeleton.RestScale.size() == bones * 3u)
     {
-        for (uint32 i = 0; i < bones; ++i)
+        for (uint32 boneIndex = 0; boneIndex < bones; ++boneIndex)
         {
-            ws.Pose[i].t = glm::vec3(skeleton.RestTranslation[i * 3 + 0],
-                                     skeleton.RestTranslation[i * 3 + 1],
-                                     skeleton.RestTranslation[i * 3 + 2]);
-            ws.Pose[i].r = glm::quat(skeleton.RestRotation[i * 4 + 3],
-                                     skeleton.RestRotation[i * 4 + 0],
-                                     skeleton.RestRotation[i * 4 + 1],
-                                     skeleton.RestRotation[i * 4 + 2]);
-            ws.Pose[i].s = glm::vec3(skeleton.RestScale[i * 3 + 0],
-                                     skeleton.RestScale[i * 3 + 1],
-                                     skeleton.RestScale[i * 3 + 2]);
+            workspace.Pose[boneIndex].t = glm::vec3(skeleton.RestTranslation[boneIndex * 3 + 0],
+                                                    skeleton.RestTranslation[boneIndex * 3 + 1],
+                                                    skeleton.RestTranslation[boneIndex * 3 + 2]);
+            workspace.Pose[boneIndex].r = glm::quat(skeleton.RestRotation[boneIndex * 4 + 3],
+                                                    skeleton.RestRotation[boneIndex * 4 + 0],
+                                                    skeleton.RestRotation[boneIndex * 4 + 1],
+                                                    skeleton.RestRotation[boneIndex * 4 + 2]);
+            workspace.Pose[boneIndex].s = glm::vec3(skeleton.RestScale[boneIndex * 3 + 0],
+                                                    skeleton.RestScale[boneIndex * 3 + 1],
+                                                    skeleton.RestScale[boneIndex * 3 + 2]);
         }
     }
 
-    ws.ChangedTranslation.clear();
-    ws.ChangedTranslation.resize(bones, 0u);
-    ws.ChangedRotation.clear();
-    ws.ChangedRotation.resize(bones, 0u);
-    ws.ChangedScale.clear();
-    ws.ChangedScale.resize(bones, 0u);
+    workspace.ChangedTranslation.clear();
+    workspace.ChangedTranslation.resize(bones, 0u);
+    workspace.ChangedRotation.clear();
+    workspace.ChangedRotation.resize(bones, 0u);
+    workspace.ChangedScale.clear();
+    workspace.ChangedScale.resize(bones, 0u);
 
     if (clip)
     {
@@ -176,11 +174,11 @@ void SampleAnimationPose(const SkeletonData& skeleton,
                 const glm::vec3 value0(k0.translation[0], k0.translation[1], k0.translation[2]);
                 if (useStep)
                 {
-                    ws.Pose[nodeIndex].t = value0;
+                    workspace.Pose[nodeIndex].t = value0;
                 }
                 else if (segInterp == AnimInterp::CubicSpline)
                 {
-                    ws.Pose[nodeIndex].t = glm::vec3(
+                    workspace.Pose[nodeIndex].t = glm::vec3(
                         EvalCubicHermite(value0.x, k0.outTangent[0], k0.outWeight[0], k1.translation[0], k1.inTangent[0], k1.inWeight[0], dt, alpha),
                         EvalCubicHermite(value0.y, k0.outTangent[1], k0.outWeight[1], k1.translation[1], k1.inTangent[1], k1.inWeight[1], dt, alpha),
                         EvalCubicHermite(value0.z, k0.outTangent[2], k0.outWeight[2], k1.translation[2], k1.inTangent[2], k1.inWeight[2], dt, alpha));
@@ -188,20 +186,20 @@ void SampleAnimationPose(const SkeletonData& skeleton,
                 else
                 {
                     const glm::vec3 value1(k1.translation[0], k1.translation[1], k1.translation[2]);
-                    ws.Pose[nodeIndex].t = glm::mix(value0, value1, alpha);
+                    workspace.Pose[nodeIndex].t = glm::mix(value0, value1, alpha);
                 }
-                ws.ChangedTranslation[nodeIndex] = 1u;
+                workspace.ChangedTranslation[nodeIndex] = 1u;
             }
             else if (path == AnimPath::Scale)
             {
                 const glm::vec3 value0(k0.scale[0], k0.scale[1], k0.scale[2]);
                 if (useStep)
                 {
-                    ws.Pose[nodeIndex].s = value0;
+                    workspace.Pose[nodeIndex].s = value0;
                 }
                 else if (segInterp == AnimInterp::CubicSpline)
                 {
-                    ws.Pose[nodeIndex].s = glm::vec3(
+                    workspace.Pose[nodeIndex].s = glm::vec3(
                         EvalCubicHermite(value0.x, k0.outTangent[0], k0.outWeight[0], k1.scale[0], k1.inTangent[0], k1.inWeight[0], dt, alpha),
                         EvalCubicHermite(value0.y, k0.outTangent[1], k0.outWeight[1], k1.scale[1], k1.inTangent[1], k1.inWeight[1], dt, alpha),
                         EvalCubicHermite(value0.z, k0.outTangent[2], k0.outWeight[2], k1.scale[2], k1.inTangent[2], k1.inWeight[2], dt, alpha));
@@ -209,16 +207,16 @@ void SampleAnimationPose(const SkeletonData& skeleton,
                 else
                 {
                     const glm::vec3 value1(k1.scale[0], k1.scale[1], k1.scale[2]);
-                    ws.Pose[nodeIndex].s = glm::mix(value0, value1, alpha);
+                    workspace.Pose[nodeIndex].s = glm::mix(value0, value1, alpha);
                 }
-                ws.ChangedScale[nodeIndex] = 1u;
+                workspace.ChangedScale[nodeIndex] = 1u;
             }
             else
             {
                 const glm::quat value0(k0.rotation[3], k0.rotation[0], k0.rotation[1], k0.rotation[2]);
                 if (useStep)
                 {
-                    ws.Pose[nodeIndex].r = value0;
+                    workspace.Pose[nodeIndex].r = value0;
                 }
                 else if (segInterp == AnimInterp::CubicSpline)
                 {
@@ -227,101 +225,28 @@ void SampleAnimationPose(const SkeletonData& skeleton,
                         EvalCubicHermite(value0.x, k0.outTangent[0], k0.outWeight[0], k1.rotation[0], k1.inTangent[0], k1.inWeight[0], dt, alpha),
                         EvalCubicHermite(value0.y, k0.outTangent[1], k0.outWeight[1], k1.rotation[1], k1.inTangent[1], k1.inWeight[1], dt, alpha),
                         EvalCubicHermite(value0.z, k0.outTangent[2], k0.outWeight[2], k1.rotation[2], k1.inTangent[2], k1.inWeight[2], dt, alpha));
-                    ws.Pose[nodeIndex].r = glm::normalize(q);
+                    workspace.Pose[nodeIndex].r = glm::normalize(q);
                 }
                 else
                 {
                     const glm::quat value1(k1.rotation[3], k1.rotation[0], k1.rotation[1], k1.rotation[2]);
-                    ws.Pose[nodeIndex].r = glm::slerp(value0, value1, alpha);
+                    workspace.Pose[nodeIndex].r = glm::slerp(value0, value1, alpha);
                 }
-                ws.ChangedRotation[nodeIndex] = 1u;
+                workspace.ChangedRotation[nodeIndex] = 1u;
             }
         };
 
-        // Resolution policy:
-        //   - If both clip channel and skeleton carry name hashes (StringId),
-        //     look up the channel's targetNameId in the skeleton's pre-built
-        //     hashmap and write to that bone.
-        //   - If a name id is set but the skeleton can't resolve it, drop
-        //     the channel. The legacy `channel.boneIndex` is the source-
-        //     skeleton's index and would write to whatever unrelated bone
-        //     happens to live at that slot in the destination skeleton —
-        //     actively corrupting the pose. Skipping leaves the bone at its
-        //     rest transform, which is correct.
-        //   - Otherwise (legacy clips with no name id, or skeletons with no
-        //     name table — e.g. unit tests), trust the stored boneIndex.
-        const bool skeletonHasNames = !skeleton.BoneNameLookup.empty();
-        uint32 resolvedByName = 0;
-        uint32 dropped = 0;
-        std::vector<std::string> unmatchedNames;
-        for (const AnimChannel& channel : channels)
+        const size_t boundChannels = std::min(channels.size(), channelBones.size());
+        for (size_t channelIndex = 0; channelIndex < boundChannels; ++channelIndex)
         {
-            if (channel.path == AnimPath::MorphWeight)
-                continue;
-            uint32 resolvedIndex;
-            if (channel.targetNameId != 0 && skeletonHasNames)
-            {
-                resolvedIndex = skeleton.ResolveBoneIndex(channel.targetNameId, UINT32_MAX);
-                if (resolvedIndex == UINT32_MAX)
-                {
-                    ++dropped;
-                    if (!channel.targetName.empty()
-                        && std::find(unmatchedNames.begin(), unmatchedNames.end(), channel.targetName) == unmatchedNames.end())
-                        unmatchedNames.push_back(channel.targetName);
-                    continue; // drop — see policy comment above
-                }
-                if (resolvedIndex != channel.boneIndex)
-                    ++resolvedByName;
-            }
-            else
-            {
-                resolvedIndex = channel.boneIndex;
-            }
-            sampleChannel(channel.keys, channel.path, channel.interp, resolvedIndex);
-        }
-
-        // One-shot diagnostic per (skeletonBoneCount, channelCount) pair.
-        static std::unordered_map<uint64_t, bool> s_LoggedPairs;
-        const uint64_t pairKey = (static_cast<uint64_t>(bones) << 32) | static_cast<uint64_t>(channels.size());
-        if (s_LoggedPairs.find(pairKey) == s_LoggedPairs.end())
-        {
-            s_LoggedPairs[pairKey] = true;
-            Logger::Log::Info("AnimationSampling: skeletonBones={} clipChannels={} | resolvedByName={} dropped={}",
-                              bones, channels.size(), resolvedByName, dropped);
-            std::string skelHead;
-            for (uint32 i = 0; i < std::min<uint32>(bones, 6u); ++i)
-            {
-                if (i < skeleton.BoneNames.size() && !skeleton.BoneNames[i].empty())
-                {
-                    if (!skelHead.empty()) skelHead += ", ";
-                    skelHead += skeleton.BoneNames[i];
-                }
-            }
-            std::string clipHead;
-            for (size_t i = 0; i < std::min<size_t>(channels.size(), 6u); ++i)
-            {
-                if (!channels[i].targetName.empty())
-                {
-                    if (!clipHead.empty()) clipHead += ", ";
-                    clipHead += channels[i].targetName;
-                }
-            }
-            Logger::Log::Info("AnimationSampling: skel head=[{}] | clip head=[{}]", skelHead, clipHead);
-            if (!unmatchedNames.empty())
-            {
-                std::string unmatched;
-                for (size_t i = 0; i < std::min<size_t>(unmatchedNames.size(), 30u); ++i)
-                {
-                    if (!unmatched.empty()) unmatched += ", ";
-                    unmatched += unmatchedNames[i];
-                }
-                Logger::Log::Info("AnimationSampling: unmatched clip bones (first 30 of {}): [{}]",
-                                  unmatchedNames.size(), unmatched);
-            }
+            const AnimChannel& channel = channels[channelIndex];
+            const uint32 bone = channelBones[channelIndex];
+            if (channel.path != AnimPath::MorphWeight && bone != UINT32_MAX)
+                sampleChannel(channel.keys, channel.path, channel.interp, bone);
         }
     }
 
-    ::GameEngine::Animation::BuildPoseToSkinMatrices(skeleton, outNodeWorldMatrices, outCompactSkinMatrices, ws);
+    ::GameEngine::Animation::BuildPoseToSkinMatrices(skeleton, outNodeWorldMatrices, outCompactSkinMatrices, workspace);
 }
 
 namespace

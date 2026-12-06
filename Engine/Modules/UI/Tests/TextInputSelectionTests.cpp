@@ -14,14 +14,16 @@
 // that stale anchor instead of from the caret.
 
 #include "UI/Controls/TextField.h"
+#include "UI/Controls/FloatField.h"
+#include "FixedScalePlatform.h"
 
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <string>
+
+#include <gtest/gtest.h>
 
 using namespace GameEngine;
 
@@ -434,4 +436,190 @@ TEST(TextInputSelectionTests, CtrlShiftRightSelectsToTheNextWordBoundary)
     EXPECT_EQ(sel.End, input.GetCaretIndex());
     EXPECT_GT(input.GetCaretIndex(), 0);
     EXPECT_LE(input.GetCaretIndex(), 11);
+}
+
+// ---------------------------------------------------------------------------
+// Caret and selection after a host value write
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+TextInput* FindEmbeddedEditor(UIElement& field)
+{
+    for (const auto& child : field.GetChildren())
+    {
+        if (TextInput* editor = child->GetAsTextInput())
+            return editor;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+TEST(TextInputSelectionTests, HostWriteIntoFocusedFloatFieldMovesCaretToEndAndClearsSelection)
+{
+    for (const bool notify : {false, true})
+    {
+        SCOPED_TRACE(notify ? "SetValue" : "SetValueWithoutNotify");
+
+        FloatField field;
+        field.SetValue(1.5f);
+        field.OnFocusChanged(true);
+        field.SelectAll();
+
+        TextInput* editor = FindEmbeddedEditor(field);
+        ASSERT_NE(editor, nullptr);
+        ASSERT_EQ(editor->GetValue(), "1.5");
+        ASSERT_TRUE(HasSelection(*editor, 0, 3));
+        ASSERT_EQ(editor->GetCaretIndex(), 3);
+
+        if (notify)
+            field.SetValue(123.25f);
+        else
+            field.SetValueWithoutNotify(123.25f);
+
+        EXPECT_EQ(editor->GetValue(), "123.25");
+        EXPECT_EQ(editor->GetCaretIndex(), 6);
+        EXPECT_EQ(editor->GetSelectionStart(), -1);
+        EXPECT_EQ(editor->GetSelectionEnd(), -1);
+        EXPECT_TRUE(HasNoSelection(*editor));
+
+        field.OnChar(static_cast<unsigned int>('7'));
+        EXPECT_EQ(editor->GetValue(), "123.257");
+        EXPECT_EQ(editor->GetCaretIndex(), 7);
+    }
+}
+
+TEST(TextInputSelectionTests, HostWriteIntoFocusedTextFieldMovesCaretToEndForShorterAndMultiByteText)
+{
+    for (const bool notify : {false, true})
+    {
+        SCOPED_TRACE(notify ? "SetValue" : "SetValueWithoutNotify");
+
+        TextField field;
+        field.SetValue("abcdef");
+        field.OnFocusChanged(true);
+        field.SelectAll();
+
+        TextInput* editor = FindEmbeddedEditor(field);
+        ASSERT_NE(editor, nullptr);
+        ASSERT_TRUE(HasSelection(*editor, 0, 6));
+
+        // Shorter text clears selection and moves the caret to the new end.
+        if (notify)
+            field.SetValue("a");
+        else
+            field.SetValueWithoutNotify("a");
+        EXPECT_EQ(editor->GetCaretIndex(), 1);
+        EXPECT_EQ(editor->GetSelectionStart(), -1);
+        EXPECT_EQ(editor->GetSelectionEnd(), -1);
+
+        // Multi-byte UTF-8 text: byte 1 falls inside the first two-byte character.
+        field.SetValue("abc");
+        PressKey(*editor, Input::kKeyCode_Home);
+        PressKey(*editor, Input::kKeyCode_Right);
+        PressKey(*editor, Input::kKeyCode_Right, Input::kModShift);
+        ASSERT_EQ(editor->GetCaretIndex(), 2);
+        ASSERT_TRUE(HasSelection(*editor, 1, 2));
+
+        const std::string multiByte = "\xC3\xA9\xC3\xA9";
+        ASSERT_EQ(multiByte.size(), 4u);
+        if (notify)
+            field.SetValue(multiByte);
+        else
+            field.SetValueWithoutNotify(multiByte);
+
+        EXPECT_EQ(editor->GetCaretIndex(), 4);
+        EXPECT_EQ(editor->GetSelectionStart(), -1);
+        EXPECT_EQ(editor->GetSelectionEnd(), -1);
+
+        field.OnChar(static_cast<unsigned int>('!'));
+        EXPECT_EQ(editor->GetValue(), multiByte + "!");
+        EXPECT_EQ(editor->GetCaretIndex(), 5);
+
+        // Empty text puts the caret at byte 0 with no selection.
+        field.SelectAll();
+        if (notify)
+            field.SetValue("");
+        else
+            field.SetValueWithoutNotify("");
+        EXPECT_EQ(editor->GetCaretIndex(), 0);
+        EXPECT_EQ(editor->GetSelectionStart(), -1);
+        EXPECT_EQ(editor->GetSelectionEnd(), -1);
+    }
+}
+
+TEST(TextInputSelectionTests, DirectTextInputHostWriteMovesCaretToEndAndClearsSelection)
+{
+    for (const bool notify : {false, true})
+    {
+        SCOPED_TRACE(notify ? "SetValue" : "SetValueWithoutNotify");
+
+        TextInput input;
+        input.SetValue("1.5");
+        input.OnFocusChanged(true);
+        input.SelectAll();
+        ASSERT_TRUE(HasSelection(input, 0, 3));
+
+        if (notify)
+            input.SetValue("123.25");
+        else
+            input.SetValueWithoutNotify("123.25");
+
+        EXPECT_EQ(input.GetCaretIndex(), 6);
+        EXPECT_EQ(input.GetSelectionStart(), -1);
+        EXPECT_EQ(input.GetSelectionEnd(), -1);
+
+        // Writing the identical string leaves the selection and caret untouched.
+        input.SelectAll();
+        if (notify)
+            input.SetValue("123.25");
+        else
+            input.SetValueWithoutNotify("123.25");
+        EXPECT_TRUE(HasSelection(input, 0, 6));
+        EXPECT_EQ(input.GetCaretIndex(), 6);
+    }
+}
+
+TEST(TextInputSelectionTests, MidTextEditingKeepsCaretPositionDuringTypingAndWriteBack)
+{
+    FloatField field;
+    field.SetValue(1234.0f);
+    field.SetOnValueChanging([&field](float value) { field.SetValueWithoutNotify(value); });
+    field.OnFocusChanged(true);
+
+    TextInput* editor = FindEmbeddedEditor(field);
+    ASSERT_NE(editor, nullptr);
+    PressKey(*editor, Input::kKeyCode_Home);
+    PressKey(*editor, Input::kKeyCode_Right);
+    ASSERT_EQ(editor->GetCaretIndex(), 1);
+
+    field.OnChar(static_cast<unsigned int>('5'));
+    EXPECT_EQ(editor->GetValue(), "15234");
+    EXPECT_EQ(editor->GetCaretIndex(), 2);
+
+    field.OnChar(static_cast<unsigned int>('6'));
+    EXPECT_EQ(editor->GetValue(), "156234");
+    EXPECT_EQ(editor->GetCaretIndex(), 3);
+
+    PressKey(*editor, Input::kKeyCode_Backspace);
+    EXPECT_EQ(editor->GetValue(), "15234");
+    EXPECT_EQ(editor->GetCaretIndex(), 2);
+
+    PressKey(*editor, Input::kKeyCode_Delete);
+    EXPECT_EQ(editor->GetValue(), "1534");
+    EXPECT_EQ(editor->GetCaretIndex(), 2);
+
+    UITesting::FixedScalePlatform platform(1.0f);
+    PressKey(*editor, Input::kKeyCode_Right, Input::kModShift);
+    ASSERT_TRUE(HasSelection(*editor, 2, 3));
+    editor->OnKey(Input::kKeyCode_X, Input::kModControl, &platform);
+    EXPECT_EQ(editor->GetValue(), "154");
+    EXPECT_EQ(editor->GetCaretIndex(), 2);
+
+    platform.SetClipboardText("99");
+    editor->OnKey(Input::kKeyCode_V, Input::kModControl, &platform);
+    EXPECT_EQ(editor->GetValue(), "15994");
+    EXPECT_EQ(editor->GetCaretIndex(), 4);
 }

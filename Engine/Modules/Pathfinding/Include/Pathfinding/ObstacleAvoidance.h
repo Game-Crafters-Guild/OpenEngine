@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Mathematics/WorldPosition.h"
 #include "Types/Types.h"
 
 #include <memory>
@@ -51,32 +52,40 @@ public:
     bool Initialize(DetourNavMap& navMap, uint32 maxAgents);
     void Shutdown();
     bool IsInitialized() const;
-    // True while the crowd steers on `navMap`'s current Detour mesh. A DetourNavMap::Initialize
-    // replaces that mesh, after which the crowd must be shut down before it steps again.
-    bool IsBoundTo(const DetourNavMap& navMap) const;
     // Counts the crowd's starts; 0 before the first. A handle AddAgent returned under another
-    // generation names a slot of an earlier crowd, which another agent may now hold.
+    // generation names a slot of an earlier start, which another agent may now hold.
     uint32 GetGeneration() const;
 
-    CrowdAgentHandle AddAgent(float32 x, float32 y, float32 z, const CrowdAgentParams& params);
+    CrowdAgentHandle AddAgent(const Mathematics::WorldPosition& position, const CrowdAgentParams& params);
     void RemoveAgent(CrowdAgentHandle agent);
 
-    void SetAgentTarget(CrowdAgentHandle agent, float32 x, float32 y, float32 z);
+    void SetAgentTarget(CrowdAgentHandle agent, const Mathematics::WorldPosition& target);
     // Marks the agent arrived at the goal it steered to: it drops its move target and stays in the
     // crowd as a stationary member, which keeps its place and yields to a push. A new target or its
     // removal ends that.
     void MarkAgentArrived(CrowdAgentHandle agent);
     void SetAgentParams(CrowdAgentHandle agent, const CrowdAgentParams& params);
+    // The parameters the agent steers with. CollisionQueryRange and PathOptimizationRange hold the
+    // ranges in use, derived from the radius when set as 0. A handle that names no active agent gives the defaults.
+    CrowdAgentParams GetAgentParams(CrowdAgentHandle agent) const;
 
-    void GetAgentPosition(CrowdAgentHandle agent, float32& outX, float32& outY, float32& outZ) const;
-    void GetAgentVelocity(CrowdAgentHandle agent, float32& outVx, float32& outVy, float32& outVz) const;
-    void GetAgentTarget(CrowdAgentHandle agent, float32& outX, float32& outY, float32& outZ) const;
+    // The origin for an agent that the crowd does not hold.
+    Mathematics::WorldPosition GetAgentPosition(CrowdAgentHandle agent) const;
+    // True when the crowd holds `agent` at the chart-local value of `position`, compared in the crowd's 32-bit
+    // chart frame: the crowd did not move an agent that stands at `position`. False for an agent it does not hold.
+    bool HoldsAgentAt(CrowdAgentHandle agent, const Mathematics::WorldPosition& position) const;
+    // Meters per second; zero for an agent that the crowd does not hold.
+    Mathematics::Vector3 GetAgentVelocity(CrowdAgentHandle agent) const;
+    Mathematics::WorldPosition GetAgentTarget(CrowdAgentHandle agent) const;
     bool IsAgentActive(CrowdAgentHandle agent) const;
-    // True when the agent's next steering corner is the end of its path (a straight line to its
-    // goal, nothing to walk around) and a neighbor agent that touches it stands nearer that goal or
-    // has arrived at the same goal: the crowd's separation, not the route, keeps it from the goal.
-    bool IsAgentHeldOffGoal(CrowdAgentHandle agent) const;
+    /// The active agents of this start; 0 when the crowd is not started.
+    uint32 GetAgentCount() const;
+    // Seconds of crowd steps without a break in which the agent came nearer its goal slower than a
+    // tenth of its MaxSpeed while a neighbor beside it, arrived at the same goal or on it, held it off.
+    // 0 after a new target, an arrival or a join.
+    float32 GetAgentHeldOffSeconds(CrowdAgentHandle agent) const;
 
+    // Advances the crowd by one step of `deltaTime` seconds.
     void Update(float32 deltaTime);
 
 private:

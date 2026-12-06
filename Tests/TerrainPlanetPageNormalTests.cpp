@@ -5,8 +5,14 @@
 #include <gtest/gtest.h>
 
 #include "GlslShim.h"
+#include "CBTPlanetPageParams.h" // CBTTerrainECS/Source: FillPlanetPageParams
+#include "CBTTerrain/CBTLayout.h"
 #include "CBTTerrain/CBTPlanetShading.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Mathematics/CubeFaces.h"
+#include "Mathematics/Vector3F64.h"
+#include "Mathematics/WorldPosition.h"
+#include "Rendering/Camera/CameraTypes.h"
 #include "PageStreaming/GeneratedHeightPageProvider.h"
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
@@ -19,6 +25,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <random>
 #include <string>
 #include <tuple>
@@ -206,16 +213,11 @@ Shader::CBTPagePoint FacePoint(uint32_t face, float x, float z)
 }
 
 // float64 for the oracle: a tangent differences two unit directions 0.003 apart.
-struct Double3
-{
-    double X = 0.0;
-    double Y = 0.0;
-    double Z = 0.0;
-};
+using GameEngine::Mathematics::Vector3F64;
 
 // The unit direction of level-0 sample (x, z) of `face` in float64 (EqualAngleSampleDirection, before its
 // fp32 result).
-Double3 Direction(uint32_t face, uint32_t x, uint32_t z)
+Vector3F64 Direction(uint32_t face, uint32_t x, uint32_t z)
 {
     using namespace GameEngine::PageStreaming;
     const GameEngine::Mathematics::CubeFaceAxes& axes = GameEngine::Mathematics::kCubeFaceAxes[face];
@@ -223,49 +225,31 @@ Double3 Direction(uint32_t face, uint32_t x, uint32_t z)
     v[axes.NormalAxis] = axes.NormalSign;
     v[axes.XAxis] = axes.XSign * GnomonicFaceCoordinate(EqualAngleSampleCoordinate(x, kFaceSamples));
     v[axes.ZAxis] = axes.ZSign * GnomonicFaceCoordinate(EqualAngleSampleCoordinate(z, kFaceSamples));
-    const double length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    return {v[0] / length, v[1] / length, v[2] / length};
-}
-
-Double3 Cross(const Double3& a, const Double3& b)
-{
-    return {a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X};
-}
-
-Double3 Normalized(const Double3& v)
-{
-    const double length = std::sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z);
-    return {v.X / length, v.Y / length, v.Z / length};
+    return Vector3F64(v[0], v[1], v[2]).Normalize();
 }
 
 // One axis of the surface's central-difference tangent at lattice sample (x, z): (R + h) (d+ - d-) + (h+ - h-) d.
-Double3 CentralTangent(PlanetPageField& field, uint32_t face, uint32_t x, uint32_t z, bool alongZ)
+Vector3F64 CentralTangent(PlanetPageField& field, uint32_t face, uint32_t x, uint32_t z, bool alongZ)
 {
     const uint32_t plusX = alongZ ? x : x + 1u;
     const uint32_t minusX = alongZ ? x : x - 1u;
     const uint32_t plusZ = alongZ ? z + 1u : z;
     const uint32_t minusZ = alongZ ? z - 1u : z;
-    const Double3 plus = Direction(face, plusX, plusZ);
-    const Double3 minus = Direction(face, minusX, minusZ);
-    const Double3 center = Direction(face, x, z);
+    const Vector3F64 plus = Direction(face, plusX, plusZ);
+    const Vector3F64 minus = Direction(face, minusX, minusZ);
+    const Vector3F64 center = Direction(face, x, z);
     const double base = kRadius + double(field.Height(face, x, z));
     const double rise = double(field.Height(face, plusX, plusZ)) - double(field.Height(face, minusX, minusZ));
-    return {base * (plus.X - minus.X) + rise * center.X, base * (plus.Y - minus.Y) + rise * center.Y,
-            base * (plus.Z - minus.Z) + rise * center.Z};
+    return (plus - minus) * base + center * rise;
 }
 
 // The unit normal of the two central-difference tangents at lattice sample (x, z), on the side of its direction.
-Double3 CentralNormal(PlanetPageField& field, uint32_t face, uint32_t x, uint32_t z)
+Vector3F64 CentralNormal(PlanetPageField& field, uint32_t face, uint32_t x, uint32_t z)
 {
-    const Double3 d = Direction(face, x, z);
-    const Double3 n =
-        Normalized(Cross(CentralTangent(field, face, x, z, true), CentralTangent(field, face, x, z, false)));
-    return n.X * d.X + n.Y * d.Y + n.Z * d.Z < 0.0 ? Double3{-n.X, -n.Y, -n.Z} : n;
-}
-
-double Distance(const Double3& a, const Double3& b)
-{
-    return std::sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y) + (a.Z - b.Z) * (a.Z - b.Z));
+    const Vector3F64 d = Direction(face, x, z);
+    const Vector3F64 n =
+        Vector3F64::Cross(CentralTangent(field, face, x, z, true), CentralTangent(field, face, x, z, false)).Normalize();
+    return Vector3F64::Dot(n, d) < 0.0 ? n * -1.0 : n;
 }
 
 // The anchor of `face` for the eye at `eye`, the lattice point of its projection split in float64.
@@ -311,19 +295,18 @@ TEST(PlanetPageNormal, TheFragmentNormalAtALatticePointIsTheCentralDifferenceOfT
             field.Height(face, x, z + 1u);
             const Shader::CBTPageField shape = FieldShape(field);
 
-            const Double3 d = Direction(face, x, z);
+            const Vector3F64 d = Direction(face, x, z);
             const double r = kRadius + double(field.Height(face, x, z));
-            const Double3 tangentX = CentralTangent(field, face, x, z, false);
-            const Double3 tangentZ = CentralTangent(field, face, x, z, true);
-            Double3 expected = Normalized(Cross(tangentZ, tangentX));
-            if (expected.X * d.X + expected.Y * d.Y + expected.Z * d.Z < 0.0)
-                expected = {-expected.X, -expected.Y, -expected.Z};
+            const Vector3F64 tangentX = CentralTangent(field, face, x, z, false);
+            const Vector3F64 tangentZ = CentralTangent(field, face, x, z, true);
+            Vector3F64 expected = Vector3F64::Cross(tangentZ, tangentX).Normalize();
+            if (Vector3F64::Dot(expected, d) < 0.0)
+                expected = expected * -1.0;
 
             // The eye 300 m above and 150 m along the surface; every other sample has no anchor.
-            const Double3 position{d.X * r, d.Y * r, d.Z * r};
-            const Double3 side = Normalized(Cross(d, Double3{0.3, 0.5, 0.8}));
-            const Double3 eye{position.X + 300.0 * d.X + 150.0 * side.X, position.Y + 300.0 * d.Y + 150.0 * side.Y,
-                              position.Z + 300.0 * d.Z + 150.0 * side.Z};
+            const Vector3F64 position = d * r;
+            const Vector3F64 side = Vector3F64::Cross(d, Vector3F64{0.3, 0.5, 0.8}).Normalize();
+            const Vector3F64 eye = position + d * 300.0 + side * 150.0;
             const Shader::vec3 eyeF(float(eye.X), float(eye.Y), float(eye.Z));
             const Shader::vec3 positionF(float(position.X), float(position.Y), float(position.Z));
             const Shader::vec3 fromEyeF(float(position.X - double(eyeF.x)), float(position.Y - double(eyeF.y)),
@@ -337,14 +320,12 @@ TEST(PlanetPageNormal, TheFragmentNormalAtALatticePointIsTheCentralDifferenceOfT
             const Shader::vec3 dir = Shader::normalize(positionF);
             const Shader::vec3 normal =
                 Shader::normalize(dir - surface.Gradient * (1.0f / (float(kRadius) + surface.Height)));
-            const double error = std::sqrt((normal.x - expected.X) * (normal.x - expected.X) +
-                                           (normal.y - expected.Y) * (normal.y - expected.Y) +
-                                           (normal.z - expected.Z) * (normal.z - expected.Z));
+            const double error = (Vector3F64(normal.x, normal.y, normal.z) - expected).Length();
             EXPECT_LE(error, kNormalTolerance) << "face " << face << " texel (" << x << ", " << z << ")"
                                                << (anchored ? " anchored" : " no anchor");
             EXPECT_NEAR(surface.Height, field.Height(face, x, z), 1e-3f) << "face " << face;
             worst[anchored ? 1 : 0] = std::max(worst[anchored ? 1 : 0], error);
-            worstRelief = std::max(worstRelief, 1.0 - (expected.X * d.X + expected.Y * d.Y + expected.Z * d.Z));
+            worstRelief = std::max(worstRelief, 1.0 - Vector3F64::Dot(expected, d));
             ++compared;
         }
     EXPECT_EQ(compared, 72u);
@@ -380,7 +361,7 @@ TEST(PlanetPageNormal, TheSurfacePageNormalIsTheFragmentNormalOnASweep)
             field.Height(face, x, z - 1u);
             field.Height(face, x, z + 1u);
             const Shader::CBTPageField shape = FieldShape(field);
-            const Double3 d = Direction(face, x, z);
+            const Vector3F64 d = Direction(face, x, z);
             const double r = kRadius + double(field.Height(face, x, z));
             const Shader::vec3 positionF(float(d.X * r), float(d.Y * r), float(d.Z * r));
             const Shader::CBTPlanetPageSurface paged = Shader::CBT_PlanetPageSurfaceAt(
@@ -419,7 +400,7 @@ TEST(PlanetPageNormal, TheFragmentDecodesASurfacePageNormalInTheProvidersFaceFra
     for (uint32_t face = 0; face < GameEngine::Mathematics::kCubeFaceCount; ++face)
         for (uint32_t i = 0; i < 16u; ++i)
         {
-            const Double3 d = Direction(face, interior(random), interior(random));
+            const Vector3F64 d = Direction(face, interior(random), interior(random));
             const Vector3 direction(float(d.X), float(d.Y), float(d.Z));
             const GameEngine::Mathematics::CubeFaceAxes& axes = GameEngine::Mathematics::kCubeFaceAxes[face];
             Vector3 faceX(0.0f, 0.0f, 0.0f);
@@ -448,7 +429,7 @@ TEST(PlanetPageNormal, TheFragmentWalksTheTableOnceInsideAPage)
     constexpr uint32_t kTexel = 4u * kOwned + kOwned / 2u; // the middle of level-0 page 4
     field.Height(kFace, kTexel, kTexel);
     const Shader::CBTPageField shape = FieldShape(field);
-    const Double3 d = Direction(kFace, kTexel, kTexel);
+    const Vector3F64 d = Direction(kFace, kTexel, kTexel);
     const double r = kRadius + double(field.Height(kFace, kTexel, kTexel));
     const Shader::vec3 position(float(d.X * r), float(d.Y * r), float(d.Z * r));
     const Shader::vec3 eye = position * 1.1f;
@@ -475,12 +456,12 @@ TEST(PlanetPageNormal, TheFragmentNormalFollowsAPageThatDiffersFromTheProvider)
     s_Field = &field;
     constexpr uint32_t kFace = 0u;
     constexpr uint32_t kTexel = 4u * kOwned + kOwned / 2u; // inside level-0 page 4: the tap has no apron copy
-    const Double3 d = Direction(kFace, kTexel, kTexel);
+    const Vector3F64 d = Direction(kFace, kTexel, kTexel);
     const double r = kRadius + double(field.Height(kFace, kTexel, kTexel));
     const Shader::vec3 position(float(d.X * r), float(d.Y * r), float(d.Z * r));
     const Shader::vec3 eye = position * 1.1f;
-    Double3 normals[2]; // provider texels, bumped texels
-    Double3 expected[2];
+    Vector3F64 normals[2]; // provider texels, bumped texels
+    Vector3F64 expected[2];
     for (uint32_t bumped = 0; bumped < 2u; ++bumped)
     {
         field.Height(kFace, kTexel + 1u, kTexel) += bumped != 0u ? 5.0f : 0.0f;
@@ -490,17 +471,15 @@ TEST(PlanetPageNormal, TheFragmentNormalFollowsAPageThatDiffersFromTheProvider)
                                                       surface.Gradient * (1.0f / (float(kRadius) + surface.Height)));
         normals[bumped] = {normal.x, normal.y, normal.z};
         expected[bumped] = CentralNormal(field, kFace, kTexel, kTexel);
-        EXPECT_LE(Distance(normals[bumped], expected[bumped]), kNormalTolerance)
+        EXPECT_LE((normals[bumped] - expected[bumped]).Length(), kNormalTolerance)
             << (bumped != 0u ? "bumped" : "provider");
     }
-    const double tilt = Distance(expected[0], expected[1]);
+    const double tilt = (expected[0] - expected[1]).Length();
     EXPECT_GT(tilt, 0.1) << "the bump tilts the central difference";
-    EXPECT_NEAR(Distance(normals[0], normals[1]), tilt, 2.0 * kNormalTolerance);
+    EXPECT_NEAR((normals[0] - normals[1]).Length(), tilt, 2.0 * kNormalTolerance);
     // Away from the bump: the normal moves against the +X tangent.
-    const Double3 tangentX = CentralTangent(field, kFace, kTexel, kTexel, false);
-    EXPECT_LT((normals[1].X - normals[0].X) * tangentX.X + (normals[1].Y - normals[0].Y) * tangentX.Y +
-                  (normals[1].Z - normals[0].Z) * tangentX.Z,
-              0.0);
+    const Vector3F64 tangentX = CentralTangent(field, kFace, kTexel, kTexel, false);
+    EXPECT_LT(Vector3F64::Dot(normals[1] - normals[0], tangentX), 0.0);
     s_Field = nullptr;
 }
 
@@ -523,11 +502,11 @@ TEST(PlanetPageNormal, TheFragmentNormalFollowsAnOverlayBumpOnItsFace)
     EXPECT_FLOAT_EQ(overlaid.Height(0u, kTexel + 1u, kTexel), formula.Height(0u, kTexel + 1u, kTexel))
         << "another face's page at the same place";
 
-    const Double3 d = Direction(kFace, kTexel, kTexel);
+    const Vector3F64 d = Direction(kFace, kTexel, kTexel);
     const double r = kRadius + double(formula.Height(kFace, kTexel, kTexel));
     const Shader::vec3 position(float(d.X * r), float(d.Y * r), float(d.Z * r));
     const Shader::vec3 eye = position * 1.1f;
-    Double3 normals[2]; // formula, overlaid
+    Vector3F64 normals[2]; // formula, overlaid
     PlanetPageField* fields[2] = {&formula, &overlaid};
     for (uint32_t i = 0; i < 2u; ++i)
     {
@@ -538,12 +517,12 @@ TEST(PlanetPageNormal, TheFragmentNormalFollowsAnOverlayBumpOnItsFace)
         const Shader::vec3 normal = Shader::normalize(Shader::normalize(position) -
                                                       surface.Gradient * (1.0f / (float(kRadius) + surface.Height)));
         normals[i] = {normal.x, normal.y, normal.z};
-        EXPECT_LE(Distance(normals[i], CentralNormal(*fields[i], kFace, kTexel, kTexel)), kNormalTolerance) << i;
+        EXPECT_LE((normals[i] - CentralNormal(*fields[i], kFace, kTexel, kTexel)).Length(), kNormalTolerance) << i;
     }
     const double slopeTilt =
-        Distance(CentralNormal(formula, kFace, kTexel, kTexel), CentralNormal(overlaid, kFace, kTexel, kTexel));
+        (CentralNormal(formula, kFace, kTexel, kTexel) - CentralNormal(overlaid, kFace, kTexel, kTexel)).Length();
     EXPECT_GT(slopeTilt, 0.1) << "the bump's slope tilts the central difference";
-    EXPECT_NEAR(Distance(normals[0], normals[1]), slopeTilt, 2.0 * kNormalTolerance);
+    EXPECT_NEAR((normals[0] - normals[1]).Length(), slopeTilt, 2.0 * kNormalTolerance);
     s_Field = nullptr;
 }
 
@@ -617,11 +596,11 @@ TEST(PlanetPageNormal, TheAnchorKeepsTheLatticeCoordinatePreciseOnALargePlanet)
     for (uint32_t i = 0; i < 256u; ++i)
     {
         // Face 0 (+X): X along world Y, Z along world Z. The eye 200 m above the surface.
-        const Double3 eyeDirection = Normalized(Double3{1.0, along(random), along(random)});
+        const Vector3F64 eyeDirection = Vector3F64{1.0, along(random), along(random)}.Normalize();
         const Shader::vec3 eye(float(eyeDirection.X * (kLargeRadius + 200.0)),
                                float(eyeDirection.Y * (kLargeRadius + 200.0)),
                                float(eyeDirection.Z * (kLargeRadius + 200.0)));
-        const Double3 position{double(eye.x) - 200.0 * eyeDirection.X,
+        const Vector3F64 position{double(eye.x) - 200.0 * eyeDirection.X,
                                double(eye.y) - 200.0 * eyeDirection.Y + step(random),
                                double(eye.z) - 200.0 * eyeDirection.Z + step(random)};
         using GameEngine::PageStreaming::EqualAngleFaceCoordinate;
@@ -639,4 +618,64 @@ TEST(PlanetPageNormal, TheAnchorKeepsTheLatticeCoordinatePreciseOnALargePlanet)
     EXPECT_GT(worstDirect, 10.0 * worstAnchored) << "the anchor is what keeps the coordinate precise";
     RecordProperty("WorstAnchoredTexelError", std::to_string(worstAnchored));
     RecordProperty("WorstDirectTexelError", std::to_string(worstDirect));
+}
+
+// A 600 km planet whose center (8192.3, 0, -4096.7) is off the 32-bit grid of the eye's offset, the eye 2 m over
+// its ground: a fragment 1 m to 500 m away, with the inputs of cbt_surface.glsl from FillPlanetPageParams, draws
+// the lattice point of its exact position within 1e-3 texel.
+TEST(PlanetPageNormal, AFragmentOfAPlanetOffTheEyesGridDrawsItsExactLatticePoint)
+{
+    constexpr uint32_t kLargeSamples = 2094397u;
+    constexpr double kLargeRadius = 600000.0;
+    constexpr uint32_t kFace = 0u;
+    const GameEngine::Mathematics::CubeFaceAxes& axes = GameEngine::Mathematics::kCubeFaceAxes[kFace];
+    const GameEngine::Mathematics::WorldPosition center{8192.3, 0.0, -4096.7};
+    const double half = 0.5 * double(kLargeSamples - 1u);
+    std::mt19937 random(0x0FF6u);
+    std::uniform_real_distribution<double> along(-0.9, 0.9);
+    std::uniform_real_distribution<double> distance(1.0, 500.0);
+    std::uniform_real_distribution<double> heading(0.0, 2.0 * std::numbers::pi);
+    double worst = 0.0;
+    for (uint32_t i = 0; i < 256u; ++i)
+    {
+        double upAxes[3] = {};
+        upAxes[axes.NormalAxis] = axes.NormalSign;
+        upAxes[axes.XAxis] = along(random);
+        upAxes[axes.ZAxis] = along(random);
+        const Vector3F64 up = Vector3F64(upAxes[0], upAxes[1], upAxes[2]).Normalize();
+        const Vector3F64 tangentX = Vector3F64::Cross(up, Vector3F64{0.0, 0.0, 1.0}).Normalize();
+        const Vector3F64 tangentZ = Vector3F64::Cross(up, tangentX);
+        const GameEngine::Mathematics::WorldPosition eye =
+            center + up * (kLargeRadius + 2.0);
+        GameEngine::Rendering::CameraData camera{};
+        GameEngine::Engine::Renderer::SetCameraEye(camera, eye);
+        GameEngine::CBTTerrain::CBTSurfaceParams params{};
+        GameEngine::CBTTerrainECS::FillPlanetPageParams(camera, center, kLargeSamples, params);
+
+        // The fragment on the sphere of the radius, `away` meters from the point under the eye.
+        const double angle = heading(random);
+        const double away = distance(random);
+        const Vector3F64 toward = tangentX * std::cos(angle) + tangentZ * std::sin(angle);
+        const Vector3F64 local = (up * kLargeRadius + toward * away).Normalize() * kLargeRadius;
+        const GameEngine::Mathematics::Vector3 relative =
+            GameEngine::Engine::Renderer::ViewRelativePoint(camera, center + local);
+        const Shader::vec3 fromEye(relative.x - params.PageEyeRelative.x, relative.y - params.PageEyeRelative.y,
+                                   relative.z - params.PageEyeRelative.z);
+        const Shader::vec3 position(float(local.X), float(local.Y), float(local.Z));
+        const Shader::vec3 pageEye(params.PageEye.x, params.PageEye.y, params.PageEye.z);
+        const GameEngine::CBTTerrain::CBTPlanetPageAnchor& anchor = params.PageAnchors[kFace];
+        ASSERT_NE(anchor.TexelX, GameEngine::CBTTerrain::kCBTPlanetPageNoAnchor) << "eye " << i;
+        const Shader::CBTPlanetPagePoint drawn =
+            Shader::CBT_PlanetPagePointAt(position, fromEye, pageEye, anchor.TexelX, anchor.TexelZ, anchor.FractionX,
+                                          anchor.FractionZ, kLargeSamples);
+        ASSERT_EQ(drawn.Face, kFace) << "eye " << i;
+        using GameEngine::PageStreaming::EqualAngleFaceCoordinate;
+        const double normal = axes.NormalSign * local[axes.NormalAxis];
+        const double truthX = (EqualAngleFaceCoordinate(axes.XSign * local[axes.XAxis] / normal) + 1.0) * half;
+        const double truthZ = (EqualAngleFaceCoordinate(axes.ZSign * local[axes.ZAxis] / normal) + 1.0) * half;
+        worst = std::max(worst, std::abs(double(drawn.OriginX) + double(drawn.OffsetX) - truthX));
+        worst = std::max(worst, std::abs(double(drawn.OriginZ) + double(drawn.OffsetZ) - truthZ));
+    }
+    EXPECT_LE(worst, 1e-3);
+    RecordProperty("WorstDrawnTexelError", std::to_string(worst));
 }

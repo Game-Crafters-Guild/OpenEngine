@@ -2,6 +2,7 @@
 
 #include "Engine/Build/AssetCollector.h"
 
+#include "FileSystem/FileSystem.h"
 #include "PageStreaming/Height/HeightStoreCache.h"
 #include "PageStreaming/TerrainPageContainer.h"
 #include "TerrainECS/RawHeightmap.h"
@@ -13,9 +14,12 @@ namespace GameEngine
 namespace
 {
 
+constexpr std::string_view kPageStoreExtension = ".gepage";
+
 // Packs the surface stores of each terrain of `scene` into one container a terrain,
 // <contentRoot>/Assets/Cooked/Terrain/<scene guid>-<terrain>.geterrain. A Normal store's samples
-// cache is a bake cache and stays behind.
+// cache is a bake cache and stays behind. A terrain with a store that a running bake writes ships no
+// container: the container never holds a plane that a bake is changing.
 void ExportSceneSurfaceStores(const std::filesystem::path& cacheDirectory, const std::filesystem::path& contentRoot,
                               const GUID& scene, TerrainPageExportResult& result)
 {
@@ -23,12 +27,22 @@ void ExportSceneSurfaceStores(const std::filesystem::path& cacheDirectory, const
     for (std::size_t first = 0; first < stores.size();)
     {
         std::vector<PageStreaming::TerrainContainerField> fields;
+        const TerrainECS::SceneSurfaceStore* writing = nullptr;
         std::size_t next = first;
         for (; next < stores.size() && stores[next].Terrain == stores[first].Terrain; ++next)
+        {
             fields.push_back({stores[next].Plane, stores[next].File});
+            if (stores[next].Writing && !writing)
+                writing = &stores[next];
+        }
         const std::string name = scene.ToString() + "-" + stores[first].Terrain + ".geterrain";
         const std::filesystem::path container = contentRoot / "Assets" / "Cooked" / "Terrain" / name;
-        if (std::string reason = PageStreaming::WriteTerrainContainer(container, fields); !reason.empty())
+        if (writing)
+            result.Warnings.push_back("Terrain surface pages: " + name + ": the " +
+                                      TerrainECS::SurfacePlaneName(writing->Plane) +
+                                      " store is still being baked, so this terrain ships no surface pages. Let the "
+                                      "terrain's surface bake finish in the editor, then build again.");
+        else if (std::string reason = PageStreaming::WriteTerrainContainer(container, fields); !reason.empty())
             result.Warnings.push_back("Terrain surface pages: " + name + ": " + reason);
         else
             result.Containers.push_back(container);
@@ -86,6 +100,8 @@ TerrainPageExportResult ExportTerrainPages(const std::filesystem::path& projectR
         }
         result.Containers.push_back(container);
     }
+    // Only a running writer's temporary file is a bake in progress: the files of writers that are gone go first.
+    FileSystem::RemoveOrphanedTemporaryFiles(cacheDirectory, kPageStoreExtension);
     for (const AssetManifestEntry& entry : manifest.entries)
         if (entry.type == AssetType::Scene)
             ExportSceneSurfaceStores(cacheDirectory, contentRoot, entry.guid, result);

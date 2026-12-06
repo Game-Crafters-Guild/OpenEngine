@@ -96,6 +96,10 @@ bool ViewFinalizeEligible(::GameEngine::Rendering::IDevice* device);
 /// crossing sits upstream of the whole post chain — a resample after the dither
 /// would low-pass the noise and then re-round the recovered detail undithered.
 ///
+/// `presentTarget` is the image the view is presented into. The finalized image
+/// has its extent, so a view color at another extent (a render-scale crossing
+/// that declined) is resampled while it is linear, before the dither.
+///
 /// `pipelineSpace` is the stamp for the unfinalized image, returned unchanged
 /// when the finalize declines (HDR active, invalid input, shaders unstaged).
 ///
@@ -128,6 +132,7 @@ bool ViewFinalizeEligible(::GameEngine::Rendering::IDevice* device);
 /// it would merely cost.
 ViewFinalizeResult DeclareViewFinalize(::GameEngine::Rendering::RenderGraph::RGFrame& frame,
                                        ::GameEngine::Rendering::RenderGraph::RGTexture viewColor,
+                                       ::GameEngine::Rendering::RenderGraph::RGTexture presentTarget,
                                        ::GameEngine::UI::UITextureSpace pipelineSpace,
                                        const char* viewName, float volumeDebandThresholdLsb,
                                        ::GameEngine::Rendering::TextureFormat presentedFormat,

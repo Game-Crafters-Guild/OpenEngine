@@ -125,7 +125,7 @@ private:
     std::vector<float64> m_Z;
     std::vector<float32> m_Radius;
     std::vector<uint32> m_Mask;
-    std::vector<uint32> m_Id;
+    std::vector<uint64> m_Id;
     // The low 10 bits of each cell coordinate: a bucket can hold movers of several cells.
     std::vector<uint32> m_Tag;
     // Run starts per bucket, one more entry than buckets.

@@ -24,11 +24,12 @@ inline constexpr uint32 kMaxOctaves = 8u;
 /// lattice instead of repeating the previous one at a finer scale.
 inline constexpr uint32 kOctaveSeedStride = 31u;
 
-/// @brief Fractional Brownian motion over the gradient-noise lattice.
+/// @brief Fractional Brownian motion over the gradient-noise lattice, at a point of a frame.
 ///
 /// Each octave multiplies frequency by @p lacunarity and amplitude by
-/// @p persistence. The octave count is clamped to kMaxOctaves.
-inline float32 FBMNoise2D(float32 x, float32 z, float32 frequency, float32 amplitude,
+/// @p persistence, and reads the point's lattice coordinate at its frequency
+/// (NoiseLatticeCoordinate2D::FromFramePoint). The octave count is clamped to kMaxOctaves.
+inline float32 FBMNoise2D(const NoiseFramePoint2D& point, float32 frequency, float32 amplitude,
                           uint32 octaves, uint32 seed, float32 lacunarity, float32 persistence)
 {
     float32 value = 0.0f;
@@ -37,7 +38,8 @@ inline float32 FBMNoise2D(float32 x, float32 z, float32 frequency, float32 ampli
     const uint32 count = std::min(octaves, kMaxOctaves);
     for (uint32 i = 0; i < count; ++i)
     {
-        value = Math::MulAdd(GradientNoise2D(x * freq, z * freq, seed + i * kOctaveSeedStride), amp, value);
+        const NoiseLatticeCoordinate2D coordinate = NoiseLatticeCoordinate2D::FromFramePoint(point, freq);
+        value = Math::MulAdd(GradientNoise2D(coordinate, seed + i * kOctaveSeedStride), amp, value);
         freq *= lacunarity;
         amp *= persistence;
     }
@@ -48,7 +50,7 @@ inline float32 FBMNoise2D(float32 x, float32 z, float32 frequency, float32 ampli
 ///
 /// Value reproduces FBMNoise2D expression for expression, so the two agree bit
 /// for bit; the derivatives accumulate through the same octave loop.
-inline NoiseSample FBMNoise2DWithDerivatives(float32 x, float32 z, float32 frequency,
+inline NoiseSample FBMNoise2DWithDerivatives(const NoiseFramePoint2D& point, float32 frequency,
                                              float32 amplitude, uint32 octaves, uint32 seed,
                                              float32 lacunarity, float32 persistence)
 {
@@ -58,8 +60,8 @@ inline NoiseSample FBMNoise2DWithDerivatives(float32 x, float32 z, float32 frequ
     const uint32 count = std::min(octaves, kMaxOctaves);
     for (uint32 i = 0; i < count; ++i)
     {
-        const NoiseSample n =
-            GradientNoise2DWithDerivatives(x * freq, z * freq, seed + i * kOctaveSeedStride);
+        const NoiseLatticeCoordinate2D coordinate = NoiseLatticeCoordinate2D::FromFramePoint(point, freq);
+        const NoiseSample n = GradientNoise2DWithDerivatives(coordinate, seed + i * kOctaveSeedStride);
         out.Value = Math::MulAdd(n.Value, amp, out.Value);
         // Chain rule through the octave's frequency scaling of x and z.
         out.DValueDX = Math::MulAdd(n.DValueDX * freq, amp, out.DValueDX);

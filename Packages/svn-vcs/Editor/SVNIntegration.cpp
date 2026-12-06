@@ -49,7 +49,7 @@ bool SVNIntegration::Initialize(const std::filesystem::path& projectRoot,
 
         if (m_SVNExecutable.empty())
         {
-            Logger::Log::Warning("SVN executable not found. SVN integration disabled.");
+            Logger::Log::Warning("SVN was not found in a PATH folder or in its install folder, so the SVN integration is off. Install SVN, put the folder of svn.exe on PATH, or set the full path of svn.exe in the version control settings.");
             m_IsAvailable = false;
             return false;
         }

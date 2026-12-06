@@ -18,9 +18,9 @@ Hit Play. The character walks.
 Copy your character FBX / glTF into `Assets/Models/` (project mount).
 Example: `Assets/Models/MyCharacter.glb`.
 
-The asset pipeline imports the mesh, skeleton, and bind pose. The first
-time the editor sees the file, `Animation::AutoImportHumanoidRig`
-runs:
+The asset pipeline imports the mesh, skeleton, and bind pose. Each time
+the model loads, `Animation::AutoImportHumanoidRig` works out its
+humanoid rig:
 
 1. The bone-name regex matcher (`Animation::HumanoidNameMatcher`) maps
    each source-rig bone name onto a `HumanBone` canonical slot. Mixamo
@@ -32,11 +32,15 @@ runs:
    A-pose binds get non-identity rotations on shoulders / upper arms.
    Mixamo / MetaHuman T-pose binds get identity (no fix-up needed).
 
-The result lands at `Assets/Models/MyCharacter.humanoidrig.json`.
+The model keeps the rig. No file is written. The model's Inspector shows on
+its **Rig** tab whether the model has a humanoid rig.
 
 If required-bone coverage drops below `kAutoImportCoverageThreshold`
-(0.8), the import fails and logs a warning with the coverage. Fix the
-mapping in `HumanoidRigInspector`. Otherwise: silent success.
+(0.8), the model gets no rig. To correct a rig, click **Edit rig** on the
+Rig tab: the rig is saved to `Assets/Models/MyCharacter.humanoidrig.json`,
+the model uses that file from then on, and the file opens in the
+Inspector. **Use automatic rig** goes back to the rig that the model works
+out; the file stays in the project.
 
 ## Step 2: drop the animation clip
 
@@ -44,9 +48,8 @@ Copy a clip authored on another humanoid skeleton into
 `Assets/Animations/`. Example:
 `Assets/Animations/Walk.glb`.
 
-The clip's source skeleton triggers a second `AutoImportHumanoidRig`
-pass: one rig per skeleton, even if many clips share a skeleton. The
-result lands at `Assets/Animations/Walk.humanoidrig.json`.
+The clip's model gets its own humanoid rig in the same way, when it
+loads. No file is written.
 
 ## Step 3: place the character in a scene
 
@@ -67,14 +70,15 @@ on. When the clip's source model differs
 from the entity's model and the clip's bone indices do not match the
 entity's skeleton, `AnimationSystem` runs the auto-bootstrap:
 
-1. Loads the target `HumanoidRig` (next to your character mesh),
-   importing and writing it if needed.
-2. Loads the source `HumanoidRig` (next to `Walk.glb`), which
-   must already exist.
+1. Takes the target `HumanoidRig` from your character's model, and loads
+   the model if it is not loaded.
+2. Takes the source `HumanoidRig` from `Walk.glb` in the same way.
 3. Looks for `Walk_to_MyCharacter.retargetmap.json` next to the
    target model.
-4. If absent, calls `Animation::AutoCreateRetargetMap` to synthesize one
-   with default chain pairings and saves it there.
+4. If absent, or refused because it does not load or does not name its
+   two models, builds a map with default chain pairings in memory and
+   writes no file. A refused file logs one error that names the file
+   and both fixes.
 5. Adds `Components::HumanoidRetargeterComponent` to the entity with
    `Map = <map GUID>`, `SourceClipIndex = <clip store index>`, defaults
    for the rest.

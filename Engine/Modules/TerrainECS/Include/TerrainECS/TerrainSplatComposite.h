@@ -3,9 +3,22 @@
 #include "Types/Types.h"
 
 #include <algorithm>
+#include <array>
 
 namespace GameEngine::TerrainECS
 {
+
+// `byte / 255.0f` for each byte value of a splat channel.
+inline std::array<float32, 256> MakeSplatByteWeights()
+{
+    std::array<float32, 256> weights{};
+    for (uint32 byte = 0; byte < weights.size(); ++byte)
+        weights[byte] = static_cast<float32>(byte) / 255.0f;
+    return weights;
+}
+
+// The weight of each byte value, read in place of the division: the same quotients.
+inline const std::array<float32, 256> kSplatByteWeights = MakeSplatByteWeights();
 
 // Write one material's weight into an RGBA8 splat texel.
 //
@@ -46,20 +59,50 @@ inline void CompositeSplatTexel(uint8* pixel, uint32 layerIdx, float32 weight, b
         return;
     }
 
+    // Add the raw weight, and scale the texel down only when its byte sum passes 255: a zero weight
+    // leaves the texel as it is. A texel under 255 keeps its remainder for FillSplatRemainder, so the
+    // result is continuous in every row's weight.
+    const uint32 bytesBefore = static_cast<uint32>(pixel[0]) + pixel[1] + pixel[2] + pixel[3];
+    const bool scaleDown = static_cast<float32>(bytesBefore) + weight * 255.0f > 255.0f;
     float32 weights[4];
     for (uint32 i = 0; i < 4; ++i)
-        weights[i] = pixel[i] / 255.0f;
+        weights[i] = kSplatByteWeights[pixel[i]];
 
     weights[layerIdx] += weight;
 
+    if (!scaleDown)
+    {
+        // The divisor is 1 and x / 1 is x, so each channel only scales by 255.
+        for (uint32 i = 0; i < 4; ++i)
+            pixel[i] = static_cast<uint8>(std::clamp(weights[i] * 255.0f, 0.0f, 255.0f));
+        return;
+    }
     float32 total = 0.0f;
     for (float32 wt : weights)
         total += wt;
-    if (total > 0.0f)
+    const float32 divisor = std::max(total, 1.0f);
+    uint32 sum = 0;
+    uint32 largest = 0;
+    for (uint32 i = 0; i < 4; ++i)
     {
-        for (uint32 i = 0; i < 4; ++i)
-            pixel[i] = static_cast<uint8>(std::clamp(weights[i] / total * 255.0f, 0.0f, 255.0f));
+        pixel[i] = static_cast<uint8>(std::clamp(weights[i] / divisor * 255.0f, 0.0f, 255.0f));
+        sum += pixel[i];
+        if (pixel[i] > pixel[largest])
+            largest = i;
     }
+    // A scaled-down texel is fully covered: the bytes the truncation lost go to its largest channel.
+    if (sum < 255u)
+        pixel[largest] = static_cast<uint8>(pixel[largest] + (255u - sum));
+}
+
+// Give the uncovered remainder of a written splat texel to channel 0, the implicit base that an
+// all-zero texel already reads as. Run once per texel after the last write of a bake, so that a
+// written texel sums to 255. An all-zero texel stays zero: it is the unbaked base.
+inline void FillSplatRemainder(uint8* pixel)
+{
+    const uint32 sum = static_cast<uint32>(pixel[0]) + pixel[1] + pixel[2] + pixel[3];
+    if (sum > 0u && sum < 255u)
+        pixel[0] = static_cast<uint8>(pixel[0] + (255u - sum));
 }
 
 } // namespace GameEngine::TerrainECS

@@ -6,13 +6,14 @@
 
 #include "ModelAxisConversion.h"
 #include "Assets/FbxLoaderOptions.h"
+#include "Mathematics/Vector3.h"
 
 #include <ufbx.h>
 
 namespace GameEngine::FbxImport
 {
 
-inline bool AxisVector(ufbx_coordinate_axis axis, float out[3])
+inline bool AxisVector(ufbx_coordinate_axis axis, Mathematics::Vector3& out)
 {
     out[0] = out[1] = out[2] = 0.0f;
     switch (axis)
@@ -31,7 +32,7 @@ inline ModelImport::AxisConversion Make(ufbx_coordinate_axes axes)
 {
     ModelImport::AxisConversion c{};
 
-    float sourceRight[3], sourceUp[3], sourceFront[3];
+    Mathematics::Vector3 sourceRight, sourceUp, sourceFront;
     if (!AxisVector(axes.right, sourceRight)
         || !AxisVector(axes.up, sourceUp)
         || !AxisVector(axes.front, sourceFront))

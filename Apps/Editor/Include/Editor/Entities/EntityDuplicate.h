@@ -7,13 +7,14 @@
 #include "ECS/Query.h"
 #include "ECS/World.h"
 #include "Editor/Entities/CopiedEntityRuntimeRefs.h"
+#include "Editor/Entities/EntityDisplayName.h"
 #include "Scene/PrefabAuthoring.h"
+#include "Types/Types.h"
 
 #include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -33,19 +34,36 @@ inline Components::Name MakeDuplicateNameComponent(const std::string& text)
     return n;
 }
 
-inline std::string MakeUniqueDuplicateName(const std::string& originalName,
-                                           std::unordered_set<std::string>& usedNames)
+/// The first name "<stem> (N)", N from 1, that is not in usedNames; it adds that name to usedNames. The stem stays
+/// whole, also when it ends in a number in brackets. When all N up to 99999 are in use, it returns the stem and
+/// adds nothing.
+inline std::string MakeNumberedName(const std::string& stem, std::unordered_set<std::string>& usedNames)
 {
-    std::string base = originalName;
+    for (int suffix = 1; suffix < 100000; ++suffix)
+    {
+        std::string candidate = stem + " (" + std::to_string(suffix) + ")";
+        if (usedNames.find(candidate) == usedNames.end())
+        {
+            usedNames.insert(candidate);
+            return candidate;
+        }
+    }
+    return stem;
+}
+
+/// The name without its copy number: "Spline (2)" gives "Spline". A copy of an entity is numbered from this stem.
+inline std::string DuplicateNameStem(const std::string& name)
+{
+    std::string base = name;
     if (base.size() >= 4 && base.back() == ')')
     {
         const size_t open = base.rfind(" (");
         if (open != std::string::npos && open + 2 < base.size() - 1)
         {
             bool allDigits = true;
-            for (size_t i = open + 2; i < base.size() - 1; ++i)
+            for (size_t index = open + 2; index < base.size() - 1; ++index)
             {
-                if (!std::isdigit(static_cast<unsigned char>(base[i])))
+                if (!std::isdigit(static_cast<unsigned char>(base[index])))
                 {
                     allDigits = false;
                     break;
@@ -56,17 +74,7 @@ inline std::string MakeUniqueDuplicateName(const std::string& originalName,
         }
     }
 
-    for (int suffix = 1; suffix < 100000; ++suffix)
-    {
-        std::string candidate = base + " (" + std::to_string(suffix) + ")";
-        if (usedNames.find(candidate) == usedNames.end())
-        {
-            usedNames.insert(candidate);
-            return candidate;
-        }
-    }
-
-    return originalName;
+    return base;
 }
 
 inline EntityDuplicateResult DuplicateEntitySubtreeRoots(ECS::World& world,
@@ -76,48 +84,24 @@ inline EntityDuplicateResult DuplicateEntitySubtreeRoots(ECS::World& world,
     if (selected.empty())
         return result;
 
-    std::unordered_set<std::uint32_t> selectedSet;
-    selectedSet.reserve(selected.size());
-
     std::vector<ECS::EntityHandle> roots;
     roots.reserve(selected.size());
     for (ECS::EntityHandle h : selected)
     {
         if (!h.IsValid() || !world.IsValid(h))
             continue;
-        selectedSet.insert(h.index);
         roots.push_back(h);
     }
     if (roots.empty())
         return result;
 
-    std::vector<ECS::EntityHandle> topRoots;
-    topRoots.reserve(roots.size());
-    for (ECS::EntityHandle root : roots)
-    {
-        bool ancestorSelected = false;
-        ECS::EntityHandle walk = root;
-        for (;;)
-        {
-            const auto* p = world.GetComponent<Components::Parent>(walk);
-            if (!p || !p->Entity.IsValid() || !world.IsValid(p->Entity))
-                break;
-            if (selectedSet.count(p->Entity.index))
-            {
-                ancestorSelected = true;
-                break;
-            }
-            walk = p->Entity;
-        }
-        if (!ancestorSelected)
-            topRoots.push_back(root);
-    }
+    const std::vector<ECS::EntityHandle> topRoots = EntitySubtreeRoots(world, roots);
 
     // RuntimeOnlyEntity children are generator output (spline placement pieces,
     // fence posts and spans), not part of the user's entity. Cloning them would
     // hand the duplicate a stale copy that its own generator then duplicates
     // again; the clone regenerates its own from the recipe it carries.
-    std::unordered_map<std::uint32_t, std::vector<ECS::EntityHandle>> childMap;
+    FastHashMap<ECS::EntityIndex, std::vector<ECS::EntityHandle>> childMap;
     childMap.reserve(128);
     // Duplication copies the scene as authored, disabled branches included.
     world.Query<ECS::Read<Components::Parent>>().IncludeDisabled().Each(
@@ -125,7 +109,7 @@ inline EntityDuplicateResult DuplicateEntitySubtreeRoots(ECS::World& world,
         {
             if (e.IsValid() && world.IsValid(e) && p.Entity.IsValid() && world.IsValid(p.Entity) &&
                 !world.HasComponent<Components::RuntimeOnlyEntity>(e))
-                childMap[p.Entity.index].push_back(e);
+                childMap[p.Entity.Index].push_back(e);
         });
 
     std::unordered_set<std::string> usedNames;
@@ -178,7 +162,7 @@ inline EntityDuplicateResult DuplicateEntitySubtreeRoots(ECS::World& world,
                 world.AddComponentImmediate(clonedH, parentComp);
             }
 
-            auto it = childMap.find(orig.index);
+            auto it = childMap.find(orig.Index);
             if (it != childMap.end())
             {
                 for (ECS::EntityHandle child : it->second)
@@ -190,7 +174,8 @@ inline EntityDuplicateResult DuplicateEntitySubtreeRoots(ECS::World& world,
         {
             const auto* originalName = world.GetComponent<Components::Name>(root);
             const std::string baseName = originalName ? std::string(originalName->View()) : std::string{};
-            world.AddComponentImmediate(clonedRoot, MakeDuplicateNameComponent(MakeUniqueDuplicateName(baseName, usedNames)));
+            const std::string copyName = MakeNumberedName(DuplicateNameStem(baseName), usedNames);
+            world.AddComponentImmediate(clonedRoot, MakeDuplicateNameComponent(copyName));
             result.NewRoots.push_back(clonedRoot);
         }
     }

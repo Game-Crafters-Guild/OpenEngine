@@ -7,6 +7,7 @@
 #include "TerrainGrass/GrassPlacementModel.h"
 #include "Types/Types.h"
 
+#include <cstddef>
 #include <unordered_map>
 #include <vector>
 
@@ -58,9 +59,13 @@ struct GrassIndirectBlockGPU
     uint32 FittedRangeScaleBits = 0;
     uint32 Capacity = 0;
     uint32 CellsPlaced = 0; // counted cells whose own box is in view and that get slots
-    uint32 _Pad[2] = {};
+    // The wind's indirect dispatch command (VkDispatchIndirectCommand): one invocation per slot of the draw ranges.
+    uint32 WindGroupCountX = 0;
+    uint32 WindGroupCountY = 1;
+    uint32 WindGroupCountZ = 1;
 };
-static_assert(sizeof(GrassIndirectBlockGPU) == 20 * kGrassLodCount + 32);
+static_assert(sizeof(GrassIndirectBlockGPU) == 20 * kGrassLodCount + 36);
+static_assert(offsetof(GrassIndirectBlockGPU, WindGroupCountX) % sizeof(uint32) == 0);
 
 class TerrainGrassPlacementStats
 {

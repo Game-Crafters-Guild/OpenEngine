@@ -1,7 +1,7 @@
 #include "AssetDatabase/AssetDatabasePaths.h"
 
-#include <algorithm>
-#include <cctype>
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 namespace GameEngine::AssetDatabase
 {
@@ -36,12 +36,7 @@ AssetDatabasePaths GetDefaultPathsForAssetRoot(const std::filesystem::path& asse
     std::filesystem::path projectRoot = root;
     if (!root.empty())
     {
-        const std::string leaf = root.filename().string();
-        std::string lower = leaf;
-        std::transform(lower.begin(), lower.end(), lower.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-        if (lower == "assets")
+        if (ToLowerAscii(PathToUtf8(root.filename())) == "assets")
         {
             projectRoot = root.parent_path();
         }

@@ -12,9 +12,8 @@ static std::vector<uint8_t> ReadAllPerf(const std::filesystem::path& p) {
 }
 
 // Optional micro-benchmark: token invoke throughput
-TEST(ScriptingAbi_Perf, TokenInvokeThroughput_DebugOnly)
+TEST(ScriptingAbi_Perf, TokenInvokeThroughput)
 {
-#ifndef NDEBUG
     // Prepare assembly bytes
     std::filesystem::path dllPath = GameEngine::Tests::DomainRoutingTestDll();
     ASSERT_TRUE(std::filesystem::exists(dllPath));
@@ -38,8 +37,5 @@ TEST(ScriptingAbi_Perf, TokenInvokeThroughput_DebugOnly)
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
     // Not asserting on time; just ensure it runs
     SUCCEED() << "TokenInvokeThroughput ran " << kIterations << " calls in " << ms << " ms";
-#else
-    GTEST_SKIP() << "Perf test is Debug-only";
-#endif
 }
 

@@ -8,19 +8,26 @@
 #include "Animation/Humanoid/HumanoidRig.h"
 #include "Animation/Humanoid/HumanoidRigEdit.h"
 #include "AssetCore/Asset.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/FloatField.h"
+#include "UI/Controls/IntField.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/TextField.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
+#include "UndoRedo/UndoRedoService.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <fstream>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -53,11 +60,59 @@ bool IsRotationIdentity(const Mathematics::Quaternion& q)
     return q.GetGLM().w >= kRotationIdentityEpsilonW;
 }
 
-// Persist the rig back to its source path. Mirrors MaterialInspector's
-// SaveDocToDisk pattern: silent on failure (the asset stays in-memory clean
-// either way).
-void SaveRig(Animation::HumanoidRig& rig)
+Editor::UndoRedoService* s_UndoService = nullptr;
+// The inspector root and the rig it shows. An undo step rebuilds the root only while it shows the step's rig.
+UIElement::WeakRef<> s_ShownRoot;
+Animation::HumanoidRig* s_ShownRig = nullptr;
+
+void RequestRebuild(UIElement* root, Animation::HumanoidRig* rig);
+
+// The rig file's bytes: the state that an undo of an inspector edit restores.
+bool CaptureRigFile(Animation::HumanoidRig* const& rig, Editor::UndoRedoService::SnapshotTarget::Snapshot& outSnapshot)
 {
+    String text;
+    if (!rig || !ReadFileTextShared(rig->GetPath(), text))
+        return false;
+    outSnapshot.assign(text.begin(), text.end());
+    return true;
+}
+
+// Writes the bytes to the rig file and loads the rig from them.
+bool ApplyRigFile(Animation::HumanoidRig* const& rig, const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot)
+{
+    if (!rig)
+        return false;
+    {
+        std::ofstream out(rig->GetPath(), std::ios::binary | std::ios::trunc);
+        if (!out.is_open())
+            return false;
+        out.write(reinterpret_cast<const char*>(snapshot.data()), static_cast<std::streamsize>(snapshot.size()));
+    }
+    return rig->LoadFromData(std::span<const uint8>(snapshot.data(), snapshot.size()));
+}
+
+// After an undo or a redo, rebuilds the inspector so that its fields show the loaded rig.
+void NotifyRigFile(Animation::HumanoidRig* const& rig, Editor::UndoRedoService::SnapshotTarget::ChangeKind kind)
+{
+    if (kind == Editor::EditChangeKind::UndoRedo && rig && rig == s_ShownRig)
+        RequestRebuild(s_ShownRoot.Get(), rig);
+}
+
+// Saves the rig to its file as one undo step named `label`. The step's start is the
+// file before the save, so a caller changes the rig in memory first, then calls this.
+void SaveRig(Animation::HumanoidRig& rig, const std::string& label)
+{
+    if (s_UndoService)
+    {
+        Editor::UndoRedoService::InteractiveEdit edit = s_UndoService->BeginInteractiveEdit(
+            "Humanoid Rig " + label, Editor::UndoRedoService::SnapshotTarget(&rig, &CaptureRigFile, &ApplyRigFile, &NotifyRigFile));
+        if (edit)
+        {
+            rig.SaveToPath(rig.GetPath());
+            edit.Commit();
+            return;
+        }
+    }
     rig.SaveToPath(rig.GetPath());
 }
 
@@ -186,12 +241,37 @@ void BuildBoneSlotRow(UIElement* host,
             if (m.SourceBoneName == newValue)
                 return;
             m.SourceBoneName = newValue;
-            // Source-name change invalidates the cached resolver index; the
-            // RetargetSession resolver repopulates it on next bind.
+            // A typed name addresses the first bone of that name; the
+            // RetargetSession resolver repopulates the cached index on next bind.
+            m.SourceBoneOccurrence = 0;
             m.CachedSourceIndex = ~0u;
-            SaveRig(*rig);
+            SaveRig(*rig, "Source Bone");
         });
     row->AddChild(std::move(field));
+
+    // A repeated name: the row shows which bone of that name it maps, and the user can pick another.
+    if (rig && mapping && !mapping->SourceBoneName.empty() && Animation::SourceNameRepeats(*rig, *mapping))
+    {
+        auto occurrenceLabel = std::make_unique<Label>();
+        occurrenceLabel->AddClass("humanoid-rig-slot-occurrence-label");
+        occurrenceLabel->SetText("Bone #");
+        occurrenceLabel->SetTooltip("0 is the first bone of this name");
+        row->AddChild(std::move(occurrenceLabel));
+
+        constexpr auto kMaxShownOccurrence = static_cast<uint32_t>(std::numeric_limits<int>::max());
+        auto occurrence = std::make_unique<IntField>();
+        occurrence->AddClass("humanoid-rig-slot-occurrence");
+        occurrence->SetRange(0, std::numeric_limits<int>::max());
+        occurrence->SetValue(static_cast<int>(std::min(mapping->SourceBoneOccurrence, kMaxShownOccurrence)));
+        occurrence->SetTooltip("Which bone of this name the row maps: 0 is the first bone of this name in skeleton order");
+        occurrence->SetOnValueChanged(
+            [rig, canonical](const int& value)
+            {
+                if (Animation::SetSourceBoneOccurrence(*rig, canonical, static_cast<uint32_t>(std::max(value, 0))))
+                    SaveRig(*rig, "Bone #");
+            });
+        row->AddChild(std::move(occurrence));
+    }
 
     // Trash / clear binding button.
     auto clearBtn = std::make_unique<Button>();
@@ -210,7 +290,7 @@ void BuildBoneSlotRow(UIElement* host,
                     break;
                 }
             }
-            SaveRig(*rig);
+            SaveRig(*rig, "Clear Source Bone");
             // Walk up to the inspector root to request rebuild.
             UIElement* cur = host;
             while (cur && !cur->HasClass("humanoid-rig-inspector"))
@@ -289,9 +369,12 @@ void BuildRetargetPoseButtonsSection(UIElement* root, Animation::HumanoidRig* ri
                 for (auto& m : bm)
                 {
                     if (m.SourceBoneName.empty())
+                    {
                         m.RetargetPoseRotation = Mathematics::Quaternion::Identity();
+                        m.HandTurnSource = Animation::HandTurn::AsWritten;
+                    }
                 }
-                SaveRig(*rig);
+                SaveRig(*rig, "Capture Retarget Pose");
                 RequestRebuild(root, rig);
             });
         row->AddChild(std::move(btn));
@@ -310,7 +393,7 @@ void BuildRetargetPoseButtonsSection(UIElement* root, Animation::HumanoidRig* ri
                 // tested; this inspector entry just opens the modal. For
                 // now, the click is a no-op so the button is visible
                 // (and tested via the helper directly, not the click path).
-                SaveRig(*rig);
+                SaveRig(*rig, "Bake Retarget Pose");
             });
         row->AddChild(std::move(btn));
     }
@@ -323,7 +406,7 @@ void BuildRetargetPoseButtonsSection(UIElement* root, Animation::HumanoidRig* ri
                 if (!rig)
                     return;
                 Animation::ForceRetargetPoseToIdentity(*rig);
-                SaveRig(*rig);
+                SaveRig(*rig, "Set Retarget Pose to Bind Pose");
                 RequestRebuild(root, rig);
             });
         row->AddChild(std::move(btn));
@@ -350,14 +433,14 @@ void BuildBodyProportionsSection(UIElement* root, Animation::HumanoidRig* rig)
         field->AddClass(cls);
         field->SetValue(*outRef);
         field->SetOnValueChanged(
-            [rig, outRef](const float& v)
+            [rig, outRef, label](const float& v)
             {
                 if (!rig)
                     return;
                 if (*outRef == v)
                     return;
                 *outRef = v;
-                SaveRig(*rig);
+                SaveRig(*rig, label);
             });
         row->AddChild(std::move(field));
         host->AddChild(std::move(row));
@@ -415,7 +498,7 @@ void BuildAttachmentsSection(UIElement* root, Animation::HumanoidRig* rig)
                     if (mut[i].Name == newName)
                         return;
                     mut[i].Name = newName;
-                    SaveRig(*rig);
+                    SaveRig(*rig, "Attachment Name");
                 });
             row->AddChild(std::move(nameField));
 
@@ -442,7 +525,7 @@ void BuildAttachmentsSection(UIElement* root, Animation::HumanoidRig* rig)
                     if (mut[i].ParentBone == parsed)
                         return;
                     mut[i].ParentBone = parsed;
-                    SaveRig(*rig);
+                    SaveRig(*rig, "Attachment Parent");
                 });
             row->AddChild(std::move(dd));
 
@@ -464,7 +547,7 @@ void BuildAttachmentsSection(UIElement* root, Animation::HumanoidRig* rig)
                     if (mut[i].Mode == parsed)
                         return;
                     mut[i].Mode = parsed;
-                    SaveRig(*rig);
+                    SaveRig(*rig, "Attachment Mode");
                 });
             row->AddChild(std::move(modeDd));
 
@@ -479,7 +562,7 @@ void BuildAttachmentsSection(UIElement* root, Animation::HumanoidRig* rig)
                     auto& mut = rig->AttachmentsMutable();
                     if (i < mut.size())
                         mut.erase(mut.begin() + static_cast<std::ptrdiff_t>(i));
-                    SaveRig(*rig);
+                    SaveRig(*rig, "Remove Attachment");
                     RequestRebuild(root, rig);
                 });
             row->AddChild(std::move(removeBtn));
@@ -500,7 +583,7 @@ void BuildAttachmentsSection(UIElement* root, Animation::HumanoidRig* rig)
             fresh.ParentBone = Animation::HumanBone::Chest;
             fresh.Mode = Animation::AttachmentPassthroughMode::CopyLocal;
             rig->AttachmentsMutable().push_back(fresh);
-            SaveRig(*rig);
+            SaveRig(*rig, "Add Attachment");
             RequestRebuild(root, rig);
         });
     host->AddChild(std::move(addBtn));
@@ -577,6 +660,9 @@ void RegisterHumanoidRigInspector()
             if (!rig)
                 return;
 
+            s_UndoService = ctx.Undo;
+            s_ShownRoot = UIElement::MakeWeakRef(ctx.Parent);
+            s_ShownRig = rig;
             BuildHumanoidRigInspector(ctx.Parent, rig);
         });
 }

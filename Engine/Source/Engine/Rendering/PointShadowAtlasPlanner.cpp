@@ -1,8 +1,15 @@
 #include "Engine/Rendering/PointShadowAtlasPlanner.h"
 
+#include "Engine/Rendering/MaterialDeformationMargins.h"
 #include "Engine/Rendering/ShadowFrameInfo.h"
+#include "Mathematics/Vector3Int.h"
+#include "Rendering/Core/GPUScene.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <cassert>
 #include <cmath>
 #include <vector>
 
@@ -29,23 +36,57 @@ constexpr uint32_t kTierLow = 1u;
 constexpr uint32_t kTierMedium = 2u;
 constexpr uint32_t kTierHigh = 3u;
 
-// L1b: does any changed caster's (old ∪ new) sphere intersect the light's
-// influence sphere? Squared-distance compare; both are world-space.
-bool AnyCasterIntersects(std::span<const ShadowCasterChangeSphere> casters,
-                         const float lightSphere[4])
+// A light's range sphere relative to the origin of the light's own sector, the frame where
+// the light and a caster near it both stay small. In sector (0,0,0) it is the fp32 world sphere.
+struct InfluenceFrame
 {
-    for (const ShadowCasterChangeSphere& s : casters)
-    {
-        const float dx = s.X - lightSphere[0];
-        const float dy = s.Y - lightSphere[1];
-        const float dz = s.Z - lightSphere[2];
-        const float rr = s.Radius + lightSphere[3];
-        if (dx * dx + dy * dy + dz * dz <= rr * rr)
-            return true;
-    }
-    return false;
+    Mathematics::Vector3Int Sector{0, 0, 0};
+    Mathematics::Vector3 Center{};
+    float Range = 0.0f;
+};
+
+InfluenceFrame MakeInfluenceFrame(const PointShadowInfluence& light)
+{
+    InfluenceFrame frame{};
+    light.Center.ToSector(frame.Sector, frame.Center);
+    frame.Range = light.Range;
+    return frame;
+}
+
+// True when a caster sphere, its center relative to the light's sector, meets the light's range sphere.
+bool MeetsInfluence(const Mathematics::Vector3& center, float radius, const InfluenceFrame& light)
+{
+    const float reach = radius + light.Range;
+    return (center - light.Center).LengthSquared() <= reach * reach;
+}
+
+// L1b: does any changed caster's (old ∪ new) sphere meet the light's range sphere?
+bool AnyCasterIntersects(std::span<const ShadowCasterChangeSphere> casters, const PointShadowInfluence& light)
+{
+    const InfluenceFrame frame = MakeInfluenceFrame(light);
+    const Mathematics::WorldPosition origin = Mathematics::WorldPosition::FromSector(frame.Sector, Mathematics::Vector3{});
+    return std::any_of(casters.begin(), casters.end(), [&frame, &origin](const ShadowCasterChangeSphere& caster)
+                       { return MeetsInfluence(caster.Center - origin, caster.Radius, frame); });
 }
 } // namespace
+
+uint64_t HashPointShadowContent(const Mathematics::WorldPosition& position, float range, uint8_t faceMask,
+                                uint32_t renderLayerMask)
+{
+    Mathematics::Vector3Int sector;
+    Mathematics::Vector3 local;
+    position.ToSector(sector, local);
+    const std::array<uint32_t, 9> words = {static_cast<uint32_t>(sector.x),
+                                           static_cast<uint32_t>(sector.y),
+                                           static_cast<uint32_t>(sector.z),
+                                           std::bit_cast<uint32_t>(local.x),
+                                           std::bit_cast<uint32_t>(local.y),
+                                           std::bit_cast<uint32_t>(local.z),
+                                           std::bit_cast<uint32_t>(range),
+                                           renderLayerMask,
+                                           faceMask};
+    return Hashing::Fnv1a64(words.data(), sizeof(words));
+}
 
 uint32_t ResolvePointShadowTileResolution(uint32_t tier, uint32_t inheritResolution)
 {
@@ -71,6 +112,41 @@ PointShadowAtlasUV PointShadowTileToAtlasUV(float faceU, float faceV, uint32_t t
     out.U = std::clamp(faceU * scale, halfTexel, hi);
     out.V = std::clamp(faceV * scale, halfTexel, hi);
     return out;
+}
+
+uint32_t FindSlotsReachedByDeformingCasters(std::span<const uint32_t> deformingCasters,
+                                            std::span<const Rendering::GPUInstance> instances,
+                                            std::span<const float> deformationMargins,
+                                            std::span<const PointShadowLightReach> lights)
+{
+    uint32_t everyLight = 0;
+    std::array<InfluenceFrame, kMaxPointShadowSlots> frames{};
+    assert(lights.size() <= frames.size());
+    for (size_t lightIndex = 0; lightIndex < lights.size(); ++lightIndex)
+    {
+        assert(lights[lightIndex].Slot < kMaxPointShadowSlots);
+        everyLight |= 1u << lights[lightIndex].Slot;
+        frames[lightIndex] = MakeInfluenceFrame(lights[lightIndex].Influence);
+    }
+    uint32_t reached = 0;
+    for (const uint32_t index : deformingCasters)
+    {
+        if (reached == everyLight)
+            break;
+        if (index >= instances.size())
+            continue;
+        const Rendering::GPUInstance& caster = instances[index];
+        const float radius = DeformedCullRadius(caster, deformationMargins);
+        for (size_t lightIndex = 0; lightIndex < lights.size(); ++lightIndex)
+        {
+            // The caster center is composed against the light's sector, the frame of its sphere.
+            const Mathematics::Vector3 center = Rendering::SectorLocalPointRelativeTo(
+                caster.boundingCenter, caster.sectorPacked[0], caster.sectorPacked[1], frames[lightIndex].Sector);
+            if (MeetsInfluence(center, radius, frames[lightIndex]))
+                reached |= 1u << lights[lightIndex].Slot;
+        }
+    }
+    return reached;
 }
 
 uint32_t PointShadowAtlasPlanner::DesiredTier(float coverageRadiusPx, uint32_t currentTier,
@@ -105,7 +181,7 @@ uint32_t PointShadowAtlasPlanner::DesiredTier(float coverageRadiusPx, uint32_t c
 
 void PointShadowAtlasPlanner::Reset()
 {
-    m_States.clear();
+    m_States.Clear();
     m_LastCasterEpoch = 0;
     m_CasterEpochSeen = false;
     // A device rebuild / view teardown recreates the atlas texture, so every
@@ -116,12 +192,37 @@ void PointShadowAtlasPlanner::Reset()
 void PointShadowAtlasPlanner::InvalidateRenderCache()
 {
     m_SlotRenderStates = {};
+    m_RenderedSlots = 0;
 }
 
-uint32_t PointShadowAtlasPlanner::CommittedTier(uint32_t sortId) const
+void PointShadowAtlasPlanner::RecordDeformingCasterReach(uint32_t reachedSlots)
 {
-    const auto it = m_States.find(sortId);
-    return it != m_States.end() ? it->second.Tier : 0u;
+    for (uint32_t slot = 0; slot < kMaxPointShadowSlots; ++slot)
+    {
+        if ((m_RenderedSlots >> slot) & 1u)
+            m_SlotRenderStates[slot].HoldsDeformingCaster = ((reachedSlots >> slot) & 1u) != 0u;
+    }
+}
+
+bool PointShadowAtlasPlanner::SlotHoldsDeformingCaster(const LightState& light, uint64_t sortId) const
+{
+    if (light.Slot < 0)
+        return true;
+    const SlotRenderState& record = m_SlotRenderStates[static_cast<uint32_t>(light.Slot)];
+    return !record.Rendered || record.SortId != sortId || record.HoldsDeformingCaster;
+}
+
+uint32_t PointShadowAtlasPlanner::CommittedTier(uint64_t sortId) const
+{
+    const LightState* state = m_States.Find(sortId);
+    return state ? state->Tier : 0u;
+}
+
+PointShadowAtlasPlanner::LightState& PointShadowAtlasPlanner::StateOf(uint64_t sortId)
+{
+    LightState* state = m_States.Find(sortId);
+    assert(state && "every candidate has a state after Step A");
+    return *state;
 }
 
 PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
@@ -140,22 +241,18 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
     // ── Step A: reap lights that dropped out (free their slots) + tick cooldowns.
     // A light no longer offered this frame releases its slot; on re-admission it
     // starts fresh (Slot=-1, Tier re-initialized) — design §4.4 / A8.
-    for (auto it = m_States.begin(); it != m_States.end();)
+    m_States.EraseIf([candidates](uint64_t sortId, const LightState&)
+                     {
+                         return std::none_of(candidates.begin(), candidates.end(),
+                                             [sortId](const Candidate& c) { return c.SortId == sortId; });
+                     });
+    for (auto& [sortId, state] : m_States)
     {
-        const bool present = std::any_of(
-            candidates.begin(), candidates.end(),
-            [&](const Candidate& c) { return c.SortId == it->first; });
-        if (!present)
-        {
-            it = m_States.erase(it);
-            continue;
-        }
-        if (it->second.TierCooldown > 0u)
-            --it->second.TierCooldown;
-        if (it->second.SlotCooldown > 0u)
-            --it->second.SlotCooldown;
-        it->second.LastFrame = frameIndex;
-        ++it;
+        if (state.TierCooldown > 0u)
+            --state.TierCooldown;
+        if (state.SlotCooldown > 0u)
+            --state.SlotCooldown;
+        state.LastFrame = frameIndex;
     }
 
     // Ensure a state exists for every candidate (new lights start uninitialized).
@@ -166,22 +263,25 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
     // from the same epoch stays cached.
     for (const Candidate& c : candidates)
     {
-        auto [it, inserted] = m_States.try_emplace(c.SortId, LightState{});
-        if (inserted)
-        {
-            it->second.LastFrame = frameIndex;
-            it->second.RelevantCasterEpoch = cache.CasterEpoch;
-        }
+        if (m_States.Contains(c.SortId))
+            continue;
+        LightState fresh{};
+        fresh.LastFrame = frameIndex;
+        fresh.RelevantCasterEpoch = cache.CasterEpoch;
+        m_States.InsertOrAssign(c.SortId, fresh);
     }
 
-    // ── Step A2: L1b caster-proximity keying. On an epoch advance, mark which
-    // lights the change is RELEVANT to. The changed-caster list explains exactly
-    // one advance from the epoch this planner last processed; every other
-    // transition (first sight, multi-step jump while the view was inactive, an
-    // unattributed change) conservatively affects every candidate — that is
-    // precisely the pre-L1b behavior, so attribution can only remove work.
-    // Runs regardless of cache.Enabled so a disable→enable window keeps the
-    // per-light epochs current instead of forcing a global re-render.
+    // ── Step A2: on an epoch advance, mark the lights the change is relevant to.
+    // The change list explains only a one-step advance; any other transition affects
+    // every light. A sway affects a light whose slot record holds a deforming caster.
+    if (cache.DeformingCasterSet != m_DeformingCasterSet ||
+        cache.DeformationMarginRevision != m_DeformationMarginRevision)
+    {
+        for (SlotRenderState& record : m_SlotRenderStates)
+            record.HoldsDeformingCaster = true;
+        m_DeformingCasterSet = cache.DeformingCasterSet;
+        m_DeformationMarginRevision = cache.DeformationMarginRevision;
+    }
     if (!m_CasterEpochSeen || cache.CasterEpoch != m_LastCasterEpoch)
     {
         const bool attributed = m_CasterEpochSeen &&
@@ -189,8 +289,9 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
                                 !cache.Unattributed;
         for (const Candidate& c : candidates)
         {
-            LightState& s = m_States[c.SortId];
-            if (!attributed || AnyCasterIntersects(cache.ChangedCasters, c.InfluenceSphere))
+            LightState& s = StateOf(c.SortId);
+            if (!attributed || AnyCasterIntersects(cache.ChangedCasters, c.Influence) ||
+                (cache.VertexDeformation && SlotHoldsDeformingCaster(s, c.SortId)))
                 s.RelevantCasterEpoch = cache.CasterEpoch;
         }
         m_LastCasterEpoch = cache.CasterEpoch;
@@ -202,7 +303,7 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
     // cooldown so the map is not re-tiered on the next frame.
     for (const Candidate& c : candidates)
     {
-        LightState& s = m_States[c.SortId];
+        LightState& s = StateOf(c.SortId);
         uint32_t newTier;
         if (c.ExplicitTier != 0u)
             newTier = c.ExplicitTier;
@@ -236,7 +337,7 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
     slotOwner.fill(-1);
     for (uint32_t ci = 0; ci < candCount; ++ci)
     {
-        LightState& s = m_States[candidates[ci].SortId];
+        LightState& s = StateOf(candidates[ci].SortId);
         if (s.Slot >= 0 && static_cast<uint32_t>(s.Slot) < budget)
             slotOwner[static_cast<uint32_t>(s.Slot)] = static_cast<int32_t>(ci);
         else
@@ -263,7 +364,7 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
                 worstSlot = static_cast<int32_t>(slot);
         if (worstSlot < 0)
             break;
-        m_States[candidates[static_cast<uint32_t>(slotOwner[static_cast<uint32_t>(worstSlot)])].SortId]
+        StateOf(candidates[static_cast<uint32_t>(slotOwner[static_cast<uint32_t>(worstSlot)])].SortId)
             .Slot = -1;
         slotOwner[static_cast<uint32_t>(worstSlot)] = -1;
         --occupied;
@@ -281,7 +382,7 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
     for (uint32_t r = 0; r < ranked.size(); ++r)
     {
         const uint32_t ci = ranked[r];
-        LightState& s = m_States[candidates[ci].SortId];
+        LightState& s = StateOf(candidates[ci].SortId);
         if (s.Slot >= 0)
             continue; // already an incumbent
         const int32_t slot = lowestFreeSlot();
@@ -298,7 +399,7 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
     for (uint32_t r = 0; r < ranked.size(); ++r)
     {
         const uint32_t ci = ranked[r];
-        LightState& challenger = m_States[candidates[ci].SortId];
+        LightState& challenger = StateOf(candidates[ci].SortId);
         if (challenger.Slot >= 0)
             continue;
         int32_t weakestSlot = -1;
@@ -307,7 +408,7 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
             const int32_t owner = slotOwner[slot];
             if (owner < 0)
                 continue;
-            LightState& inc = m_States[candidates[static_cast<uint32_t>(owner)].SortId];
+            LightState& inc = StateOf(candidates[static_cast<uint32_t>(owner)].SortId);
             if (inc.SlotCooldown > 0u)
                 continue; // freshly-admitted incumbent, protected from eviction
             if (weakestSlot < 0 ||
@@ -319,7 +420,7 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
         const int32_t incIdx = slotOwner[static_cast<uint32_t>(weakestSlot)];
         if (candidates[ci].CoverageRadiusPx <= coverageOf(incIdx) * kBudgetHysteresisFactor)
             continue; // not enough to justify a swap
-        m_States[candidates[static_cast<uint32_t>(incIdx)].SortId].Slot = -1;
+        StateOf(candidates[static_cast<uint32_t>(incIdx)].SortId).Slot = -1;
         challenger.Slot = weakestSlot;
         challenger.SlotCooldown = std::max(challenger.SlotCooldown, cooldownFrames);
         slotOwner[static_cast<uint32_t>(weakestSlot)] = static_cast<int32_t>(ci);
@@ -335,6 +436,8 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
     // skips a slot whose epoch/content/LOD key is byte-identical to its last cached
     // render, which the always-render path kept current, so the retained layer is
     // valid.
+    static_assert(kMaxPointShadowSlots <= 32u, "m_RenderedSlots holds one bit per slot");
+    m_RenderedSlots = 0;
     std::array<bool, kMaxPointShadowSlots> needsRender{};
     std::array<PointShadowDirtyCause, kMaxPointShadowSlots> dirtyCause{};
     needsRender.fill(true);
@@ -347,7 +450,7 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
         for (const uint32_t ci : ranked)
         {
             const Candidate& c = candidates[ci];
-            const LightState& s = m_States[c.SortId];
+            const LightState& s = StateOf(c.SortId);
             if (s.Slot < 0)
                 continue;
             const uint32_t slot = static_cast<uint32_t>(s.Slot);
@@ -391,6 +494,8 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
             srs.CasterEpoch = s.RelevantCasterEpoch;
             srs.Lod = cache.Lod;
             srs.Rendered = true;
+            srs.HoldsDeformingCaster = true;
+            m_RenderedSlots |= 1u << slot;
             ++rendered;
         }
     }
@@ -404,7 +509,7 @@ PointShadowAtlasPlanner::PlanResult PointShadowAtlasPlanner::Plan(
         if (owner < 0)
             continue;
         const Candidate& c = candidates[static_cast<uint32_t>(owner)];
-        const LightState& s = m_States[c.SortId];
+        const LightState& s = StateOf(c.SortId);
         SlotAssignment& a = result.Slots[slot];
         a.SortId = c.SortId;
         a.ClusterIndex = c.ClusterIndex;

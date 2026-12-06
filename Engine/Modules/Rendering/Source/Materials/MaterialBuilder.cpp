@@ -25,7 +25,7 @@ static DescriptorType MapBindingType(uint32_t t) {
 // Map the ShaderMeta stage mask (ShaderMetaStage) to backend-native flags (Vulkan by default)
 static uint32_t MapAbstractStagesToBackend(uint32_t m) {
     uint32_t out = 0;
-    // These constants mirror Vulkan VkShaderStageFlagBits values; D3D12 ignores them
+    // These constants mirror Vulkan VkShaderStageFlagBits values
     if (m & ShaderMetaStage::kVertex)                 out |= 0x00000001; // VK_SHADER_STAGE_VERTEX_BIT
     if (m & ShaderMetaStage::kFragment)               out |= 0x00000010; // VK_SHADER_STAGE_FRAGMENT_BIT
     if (m & ShaderMetaStage::kCompute)                out |= 0x00000020; // VK_SHADER_STAGE_COMPUTE_BIT
@@ -37,9 +37,10 @@ static uint32_t MapAbstractStagesToBackend(uint32_t m) {
 }
 
 
-DescriptorSetLayoutDesc MaterialBuilder::BuildSetLayout(const DescriptorSetMeta& setMeta) {
-    DescriptorSetLayoutDesc dsl{};
-    dsl.bindings.reserve(setMeta.Bindings.size());
+void MaterialBuilder::FillSetLayout(const DescriptorSetMeta& setMeta, DescriptorSetLayoutDesc& out) {
+    out.bindings.clear();
+    out.debugName = nullptr;
+    out.bindings.reserve(setMeta.Bindings.size());
     for (const auto& b : setMeta.Bindings) {
         DescriptorBinding db{};
         db.binding = b.Binding;
@@ -47,11 +48,10 @@ DescriptorSetLayoutDesc MaterialBuilder::BuildSetLayout(const DescriptorSetMeta&
         db.count = b.Count;
         db.shaderStages = MapAbstractStagesToBackend(b.StagesMask);
         db.debugName = b.Name.c_str();
-        dsl.bindings.push_back(db);
+        out.bindings.push_back(db);
     }
     // The storage access, texel format and image shape, by the rule hand-built layouts follow.
-    ApplySetMetaImageShapeToLayout(setMeta, dsl);
-    return dsl;
+    ApplySetMetaImageShapeToLayout(setMeta, out);
 }
 
 std::vector<DescriptorSetLayoutDesc> MaterialBuilder::BuildSetLayouts(const ShaderMeta& meta) {
@@ -63,7 +63,7 @@ std::vector<DescriptorSetLayoutDesc> MaterialBuilder::BuildSetLayouts(const Shad
     std::sort(sorted.begin(), sorted.end(), [](auto* a, auto* b){ return a->Set < b->Set; });
 
     for (auto* sm : sorted)
-        out.push_back(BuildSetLayout(*sm));
+        FillSetLayout(*sm, out.emplace_back());
     return out;
 }
 

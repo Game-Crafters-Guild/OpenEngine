@@ -2,6 +2,7 @@
 
 #include "Editor/Settings/EditorSettingsRegistry.h"
 #include "Editor/Settings/SettingsStore.h"
+#include "Types/ColorUtils.h"
 #include "Types/StringId.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Mount.h"
@@ -9,7 +10,6 @@
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
 
-#include <cstdio>
 #include <memory>
 #include <string>
 
@@ -25,14 +25,6 @@ constexpr const char* kPrefKeyOutlineColor = "ui.infoCardOutlineColor";
 constexpr const char* kPrefKeyShadow = "ui.infoCardShadow";
 constexpr const char* kPrefKeyVisible = "ui.infoCardsVisible";
 
-void WriteHexColor(char (&out)[8], uint32_t argb)
-{
-    std::snprintf(out, sizeof(out), "#%02X%02X%02X",
-                  (argb >> 16) & 0xFF,
-                  (argb >> 8) & 0xFF,
-                  argb & 0xFF);
-}
-
 void ApplyBackground(UIManager* ui, bool enabled, uint32_t argb)
 {
     if (!ui)
@@ -43,15 +35,9 @@ void ApplyBackground(UIManager* ui, bool enabled, uint32_t argb)
 
     const StringId backgroundVar = HashStringId("--ui_info_card_background");
     if (enabled)
-    {
-        char color[8];
-        WriteHexColor(color, argb);
-        root->Style().SetCustom(backgroundVar, color);
-    }
+        root->Style().SetCustom(backgroundVar, ColorUtils::FormatHexColor(argb, ColorUtils::HexColorForm::Rgb));
     else
-    {
         root->Style().SetCustom(backgroundVar, "transparent");
-    }
     ui->MarkStyleDirtyAll();
 }
 
@@ -79,9 +65,8 @@ void ApplyOutline(UIManager* ui, bool enabled, uint32_t argb)
     if (!root)
         return;
 
-    char color[8];
-    WriteHexColor(color, argb);
-    root->Style().SetCustom(HashStringId("--ui_info_card_outline_color"), color);
+    root->Style().SetCustom(HashStringId("--ui_info_card_outline_color"),
+                            ColorUtils::FormatHexColor(argb, ColorUtils::HexColorForm::Rgb));
     if (enabled)
     {
         root->Style().SetCustom(HashStringId("--ui_info_card_outline_width"), "1px");

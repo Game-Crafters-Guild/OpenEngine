@@ -1,13 +1,6 @@
-// AudioEmitterSystemTests.cpp — lock tests for AudioEmitterSystem's
-// lifecycle-events consumer behavior (P3 #389 + its must-fix f0d4c05) and
-// the shared SwapGenerationGuard gap recovery it migrated onto (S1 #406).
-// Both migrations previously shipped proven by inspection only. Charter 8
-// covers the distance falloff of a spatialized voice, read back from its sound
-// through AudioSystem::GetFalloff.
-//
-// Harness: a real AudioSystem on the default Silent output (no audio device opens), fed a clip
-// synthesized in memory. Voices loop, play 2D at volume 0 and persist, so the alive-voice count
-// (AudioSystem::GetAliveVoiceCount) is the observable.
+// AudioEmitterSystem: its lifecycle events, its sweep after a missed event window and the falloff
+// of a spatialized voice. The tests use an AudioSystem on the Silent output with a clip made in memory;
+// they read GetAliveVoiceCount and GetFalloff.
 
 #include <gtest/gtest.h>
 
@@ -193,6 +186,35 @@ TEST_F(AudioEmitterSystemTest, EntityDestroyStopsVoice)
     EXPECT_EQ(AliveVoices(), 0u);
 }
 
+// Five of eight emitters go in one frame. Each survivor keeps its record and its voice: a lost
+// record would start a second voice on the next frame, and a record out of order would not be
+// found when the survivor goes.
+TEST_F(AudioEmitterSystemTest, ManyRemovalsInOneFrameKeepTheSurvivorsAndTheirVoices)
+{
+    constexpr std::size_t kEmitterCount = 8;
+    std::vector<ECS::EntityHandle> emitters;
+    for (std::size_t index = 0; index < kEmitterCount; ++index)
+        emitters.push_back(CreateEmitterEntity());
+    SwapAndRun();
+    ASSERT_EQ(AliveVoices(), kEmitterCount);
+
+    m_World->DestroyEntityImmediate(emitters[0]);
+    m_World->RemoveComponentImmediate<AudioEmitter>(emitters[2]);
+    m_World->DestroyEntityImmediate(emitters[3]);
+    m_World->RemoveComponentImmediate<AudioEmitter>(emitters[5]);
+    m_World->DestroyEntityImmediate(emitters[7]);
+    SwapAndRun();
+    EXPECT_EQ(AliveVoices(), 3u);
+    SwapAndRun();
+    EXPECT_EQ(AliveVoices(), 3u) << "a survivor whose record was lost starts a second voice";
+
+    m_World->DestroyEntityImmediate(emitters[1]);
+    m_World->DestroyEntityImmediate(emitters[4]);
+    m_World->DestroyEntityImmediate(emitters[6]);
+    SwapAndRun();
+    EXPECT_EQ(AliveVoices(), 0u) << "each survivor's record must still find and stop its own voice";
+}
+
 // ---------------------------------------------------------------------------
 // Charter 2b — switching an emitter off (its own tag, or its entity) stops its
 // voice through GetDisabled<AudioEmitter>; the component stays, and switching
@@ -334,6 +356,31 @@ TEST_F(AudioEmitterSystemTest, PauseGapSweepStopsOrphanedVoice)
     EXPECT_EQ(AliveVoices(), 1u);
 }
 
+// The sweep erases the record of an entity that died in the gap. A kept record still says that its
+// one-shot played, so the same handle, revived later, would never play again.
+TEST_F(AudioEmitterSystemTest, PauseGapSweepErasesOrphanedRecord)
+{
+    AudioEmitter oneShot = MakeEmitter();
+    oneShot.loop = false;
+    auto e = m_World->CreateHandle(oneShot);
+    std::vector<std::uint8_t> bytes;
+    ASSERT_TRUE(m_World->CaptureComponentBytes(e, ECS::GetComponentTypeId<AudioEmitter>(), bytes));
+    SwapAndRun();
+    ASSERT_EQ(AliveVoices(), 1u);
+
+    m_World->DestroyEntityImmediatePreserveHandle(e);
+    m_World->SwapLifecycleEvents();
+    m_World->SwapLifecycleEvents();
+    ASSERT_TRUE(m_World->GetRemoved<AudioEmitter>().empty());
+    m_System->Update(*m_World, kDt);
+    ASSERT_EQ(AliveVoices(), 0u);
+
+    ASSERT_TRUE(m_World->ReviveEntityImmediatePreserveHandle(e));
+    ASSERT_TRUE(m_World->ApplyComponentBytesImmediate(e, ECS::GetComponentTypeId<AudioEmitter>(), bytes));
+    SwapAndRun();
+    EXPECT_EQ(AliveVoices(), 1u) << "the revived one-shot must play again from a new record";
+}
+
 // ---------------------------------------------------------------------------
 // Charter 6 — window idempotency: the editor multi-steps waves between
 // swaps, so the consumer sees the same Added/Removed spans repeatedly and
@@ -390,7 +437,8 @@ TEST_F(AudioEmitterSystemTest, VolumeAndPitchEditsReachLiveVoice)
 
 namespace
 {
-const GameEngine::Mathematics::Vector3 kZero{0.0f, 0.0f, 0.0f};
+const GameEngine::Mathematics::WorldPosition kOrigin{};
+const GameEngine::Mathematics::Vector3 kAtRest{0.0f, 0.0f, 0.0f};
 
 Audio::PlayOptions SilentLoopOptions()
 {
@@ -412,7 +460,7 @@ void ExpectFalloff(const Audio::AudioFalloff& actual, Audio::AudioAttenuationMod
 
 TEST_F(AudioEmitterSystemTest, DefaultFalloffIsInverseFromOneUnitTo10000)
 {
-    const auto voice = m_Audio->Play3D(m_ClipGuid, 0, kZero, kZero, SilentLoopOptions());
+    const auto voice = m_Audio->Play3D(m_ClipGuid, 0, kOrigin, kAtRest, SilentLoopOptions());
     ASSERT_TRUE(voice.IsValid());
 
     ExpectFalloff(m_Audio->GetFalloff(voice), Audio::AudioAttenuationModel::Inverse, 1.0f, 10000.0f, 1.0f);
@@ -425,7 +473,7 @@ TEST_F(AudioEmitterSystemTest, Play3DFalloffReachesTheSound)
     opts.falloff.minDistance = 50.0f;
     opts.falloff.maxDistance = 2000.0f;
     opts.falloff.rolloff = 0.5f;
-    const auto voice = m_Audio->Play3D(m_ClipGuid, 0, kZero, kZero, opts);
+    const auto voice = m_Audio->Play3D(m_ClipGuid, 0, kOrigin, kAtRest, opts);
     ASSERT_TRUE(voice.IsValid());
 
     ExpectFalloff(m_Audio->GetFalloff(voice), Audio::AudioAttenuationModel::Linear, 50.0f, 2000.0f, 0.5f);
@@ -433,7 +481,7 @@ TEST_F(AudioEmitterSystemTest, Play3DFalloffReachesTheSound)
 
 TEST_F(AudioEmitterSystemTest, SetFalloffReachesAPlayingSpatializedVoiceOnly)
 {
-    const auto voice3D = m_Audio->Play3D(m_ClipGuid, 0, kZero, kZero, SilentLoopOptions());
+    const auto voice3D = m_Audio->Play3D(m_ClipGuid, 0, kOrigin, kAtRest, SilentLoopOptions());
     const auto voice2D = m_Audio->Play2D(m_ClipGuid, SilentLoopOptions());
     ASSERT_TRUE(voice3D.IsValid());
     ASSERT_TRUE(voice2D.IsValid());
@@ -472,20 +520,20 @@ TEST_F(AudioEmitterSystemTest, OutOfRangeFalloffIsSanitized)
     negative.falloff.minDistance = -5.0f;
     negative.falloff.maxDistance = -10.0f;
     negative.falloff.rolloff = -2.0f;
-    const auto negativeVoice = m_Audio->Play3D(m_ClipGuid, 0, kZero, kZero, negative);
+    const auto negativeVoice = m_Audio->Play3D(m_ClipGuid, 0, kOrigin, kAtRest, negative);
     ASSERT_TRUE(negativeVoice.IsValid());
 
     Audio::PlayOptions nonFinite = SilentLoopOptions();
     nonFinite.falloff.minDistance = std::numeric_limits<float>::quiet_NaN();
     nonFinite.falloff.maxDistance = std::numeric_limits<float>::infinity();
     nonFinite.falloff.rolloff = std::numeric_limits<float>::quiet_NaN();
-    const auto nonFiniteVoice = m_Audio->Play3D(m_ClipGuid, 0, kZero, kZero, nonFinite);
+    const auto nonFiniteVoice = m_Audio->Play3D(m_ClipGuid, 0, kOrigin, kAtRest, nonFinite);
     ASSERT_TRUE(nonFiniteVoice.IsValid());
 
     Audio::PlayOptions inverted = SilentLoopOptions();
     inverted.falloff.minDistance = 100.0f;
     inverted.falloff.maxDistance = 10.0f;
-    const auto invertedVoice = m_Audio->Play3D(m_ClipGuid, 0, kZero, kZero, inverted);
+    const auto invertedVoice = m_Audio->Play3D(m_ClipGuid, 0, kOrigin, kAtRest, inverted);
     ASSERT_TRUE(invertedVoice.IsValid());
 
     // A negative or NaN minimum distance takes the default (1); the rest is sanitized.
@@ -502,7 +550,7 @@ TEST_F(AudioEmitterSystemTest, AZeroMinimumDistanceIsRefused)
 {
     Audio::PlayOptions opts = SilentLoopOptions();
     opts.falloff.minDistance = 0.0f;
-    const auto voice = m_Audio->Play3D(m_ClipGuid, 0, kZero, kZero, opts);
+    const auto voice = m_Audio->Play3D(m_ClipGuid, 0, kOrigin, kAtRest, opts);
     ASSERT_TRUE(voice.IsValid());
     EXPECT_EQ(m_Audio->GetFalloff(voice).minDistance, 1.0f);
 

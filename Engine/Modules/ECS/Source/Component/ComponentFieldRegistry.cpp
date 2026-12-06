@@ -1,5 +1,8 @@
 #include "ECS/Component/ComponentFieldRegistry.h"
 
+#include "ECS/BlobComponent.h"
+#include "ECS/Component/ComponentFactory.h"
+#include "ECS/Component/ComponentRegistry.h"
 #include "ECS/ModuleRegistration.h"
 
 #include <algorithm>
@@ -7,6 +10,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -440,6 +444,62 @@ void ComponentFieldRegistry::SetComponentScriptWrite(ComponentTypeId typeId, Scr
         return;
     it->second.ScriptAccess = access;
     it->second.Writer = writer;
+}
+
+bool ComponentFieldRegistry::ResolveStructArray(const FieldInfo& field, StructArrayLayout& out)
+{
+    if (field.ElementStruct == 0)
+        return false;
+    const std::span<const FieldInfo> elementFields = Get(field.ElementStruct);
+    const std::size_t stride = ComponentFactory::GetDefaultByteSize(field.ElementStruct);
+    if (elementFields.empty() || stride == 0 || field.Size < stride || field.Size % stride != 0)
+        return false;
+    out.ElementFields = elementFields;
+    out.Stride = static_cast<std::uint32_t>(stride);
+    out.Count = static_cast<std::uint32_t>(field.Size / stride);
+    return true;
+}
+
+namespace {
+bool ComponentFieldBytesEqualRecursive(ComponentTypeId typeId, std::span<const std::uint8_t> before,
+                                       std::span<const std::uint8_t> after, std::uint32_t depth)
+{
+    if (before.size() != after.size())
+        return false;
+    if (before.empty() || std::memcmp(before.data(), after.data(), before.size()) == 0)
+        return true;
+    if (depth >= kMaxStructArrayDepth || !ComponentFieldRegistry::Has(typeId))
+        return false;
+    if (dynamic_cast<const BlobComponentHandler*>(ComponentRegistry::GetHandler(typeId)) != nullptr)
+        return false;
+    const std::span<const FieldInfo> fields = ComponentFieldRegistry::Get(typeId);
+    for (const FieldInfo& field : fields)
+    {
+        if (field.Offset > before.size() || field.Size > before.size() - field.Offset)
+            return false;
+        const std::span<const std::uint8_t> oldField = before.subspan(field.Offset, field.Size);
+        const std::span<const std::uint8_t> newField = after.subspan(field.Offset, field.Size);
+        if (field.Size == 0 || std::memcmp(oldField.data(), newField.data(), field.Size) == 0)
+            continue;
+        StructArrayLayout layout;
+        if (!ComponentFieldRegistry::ResolveStructArray(field, layout))
+            return false;
+        for (std::uint32_t elementIndex = 0; elementIndex < layout.Count; ++elementIndex)
+        {
+            const std::size_t offset = static_cast<std::size_t>(elementIndex) * layout.Stride;
+            if (!ComponentFieldBytesEqualRecursive(field.ElementStruct, oldField.subspan(offset, layout.Stride),
+                                                   newField.subspan(offset, layout.Stride), depth + 1))
+                return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+bool ComponentFieldBytesEqual(ComponentTypeId typeId, std::span<const std::uint8_t> before,
+                              std::span<const std::uint8_t> after)
+{
+    return ComponentFieldBytesEqualRecursive(typeId, before, after, 0u);
 }
 
 } // namespace ECS

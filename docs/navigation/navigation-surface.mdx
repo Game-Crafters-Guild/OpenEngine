@@ -89,7 +89,8 @@ A dirty tile is rebuilt only when its content changed: its hash (see [Saved tile
 
 | The notice says | Meaning |
 |---|---|
-| `Baking: 212 of 1,024 tiles` | The mesh is being built tile by tile in the background. Tiles already built are in use. |
+| `Baking: measuring the fitted bounds` | Fit Bounds is on and no terrain gives the bounds, so the bounds are the box of the static colliders and meshes. That box is being measured in the background; the bake then counts its tiles or cells. Tiles or cells the surface already holds stay in use. |
+| `Baking: 212 of 1,024 tiles` | The mesh is being built tile by tile in the background. Tiles already built are in use. When the bake has new tiles or new settings, the previous mesh, with its previous agent settings, stays in use until the bake has read the scene's colliders and meshes; then it is cleared and the agents on it stop until the new tiles land. |
 | `Baking: 65,536 cells` | The grid is being built in the background. The previous grid stays in use until the new one is ready. On a first bake there is no grid yet, so the orders of the agents on the surface wait until the bake finishes. The same holds for a bake into a new map, after a Mode change or once the old map was released. If that bake fails, the orders keep waiting until a bake succeeds. |
 | `Baked: 1,024 tiles, 1,948 polygons, 0.5 MiB, version 1036` | Done. On a mesh, the version counts the tiles put into the surface by bakes, loads, and rebakes, so it changes whenever a tile does. On a grid it counts bakes. |
 | `Baked: … version 1036. Rebaking: 12 tiles` | Tiles a terrain edit, a carving obstacle, or MarkDirty touched are waiting or being rebuilt. The old tiles are in use until then. |
@@ -103,27 +104,31 @@ A dirty tile is rebuilt only when its content changed: its hash (see [Saved tile
 | `Failed: the bounds need 4,761 tiles and a mesh surface spans at most 64 x 64 tiles (2,048 m on a side at this Cell Size): …` | A mesh surface wider than 64 tiles on a side is refused. Shrink the bounds to 2,048 m or less, or raise Cell Size. |
 | `Failed: the bounds need 5,000,000 cells: …` | The bounds are too large for a grid at this cell size. Raise Cell Size or shrink the bounds. |
 | `Failed: the grid bake failed (the log says why)` | The grid bake stopped on an error, such as running out of memory. The log names it. Bake again once it is fixed. |
+| `Failed: the static geometry did not build (the log says why)` | A mesh bake, or the measuring of fitted bounds, stopped on an error while it built the triangles of the static colliders and meshes, such as running out of memory. The log names it. Bake again once it is fixed. |
+| `Failed: Cell Size must be a positive finite number` | A grid surface's Cell Size is zero, negative, infinite, or not a number. Set a positive Cell Size and bake again. |
+| `Failed: a setting is out of range (the log says which): check …` | A mesh surface has a setting that the bake cannot use: a Cell Size that is not a positive finite number, a negative Agent Radius, or an Agent Radius, Agent Height, Step Height, or Max Slope that is not a number or too large for Cell Size. The log names the setting. Fix it and bake again. |
 
 ## From C++ and C#
 
 ### Bake again, or rebake a box
 
-After moving or adding geometry from code, ask for a whole bake, or rebake only the tiles under the box the change covers. `MarkDirty` reads X and Z only: a tile spans every height. Both calls take the surface's entity. `RequestBake` returns false when the entity has no Navigation Surface; `MarkDirty` returns false when it has none in Mesh mode, since a grid rebakes through `RequestBake` only.
+After moving or adding geometry from code, ask for a whole bake, or rebake only the tiles under the box the change covers. `MarkDirty` takes the box as two `WorldPosition` corners, in any order: three doubles each, in meters, so the box stays exact far from the world origin. It reads X and Z only: a tile spans every height. Both calls take the surface's entity. `RequestBake` returns false when the entity has no Navigation Surface; `MarkDirty` returns false when it has none in Mesh mode, since a grid rebakes through `RequestBake` only.
 
 :::::tabs
 ::::tab[C++]
 
 ```cpp title="PathfindingECS/NavigationScriptApi.h"
 bool RequestBake(ECS::World& world, ECS::EntityHandle surface);
-bool MarkDirty(ECS::World& world, ECS::EntityHandle surface, Mathematics::Vector3 min, Mathematics::Vector3 max);
+bool MarkDirty(ECS::World& world, ECS::EntityHandle surface, Mathematics::WorldPosition min,
+               Mathematics::WorldPosition max);
 ```
 
 ::::
 ::::tab[C#]
 
 ```csharp title="GameEngine.Scripting.Bindings"
-public bool RequestBake();                      // surface.Navigation.RequestBake()
-public bool MarkDirty(Vector3 min, Vector3 max); // surface.Navigation.MarkDirty(min, max)
+public bool RequestBake();                                   // surface.Navigation.RequestBake()
+public bool MarkDirty(WorldPosition min, WorldPosition max); // surface.Navigation.MarkDirty(min, max)
 ```
 
 ::::
@@ -132,19 +137,28 @@ public bool MarkDirty(Vector3 min, Vector3 max); // surface.Navigation.MarkDirty
 ```cpp title="Rebake the ground under a wall a player built"
 #include "PathfindingECS/NavigationScriptApi.h"
 
+// wallMin and wallMax are Mathematics::WorldPosition: the wall's corners where it stands.
 GameEngine::Navigation::MarkDirty(world, surfaceEntity, wallMin, wallMax);
 ```
+
+```csharp title="The same from a script"
+// wallPosition is the wall's WorldPosition. A WorldPosition plus a Vector3 offset stays exact.
+surface.Navigation.MarkDirty(wallPosition + new Vector3(-2f, 0f, -0.5f),
+                             wallPosition + new Vector3(2f, 0f, 0.5f));
+```
+
+For a corner that you hold as a `Vector3`, write `WorldPosition.FromVector3(corner)`: there is no implicit conversion.
 
 The tiles join the surface's queue on the next frame, also while the surface is still baking or loading its saved tiles, and rebake as [Rebaking what changed](#rebaking-what-changed) describes. Terrain edits and carving obstacles need no call.
 
 ### Size a bake before it runs
 
-To show your own progress or refuse a bake that would be too large, read the box a surface covers and what a bake of it makes: mesh tiles in Mesh mode, grid cells in Grid mode. The count is the one the bake uses, so it matches the notice's "Baking: N of M" total.
+To show your own progress or refuse a bake that would be too large, read the box a surface covers and what a bake of it makes: mesh tiles in Mesh mode, grid cells in Grid mode. The count is the one the bake uses, so it matches the notice's "Baking: N of M" total. The box comes back as two `WorldPosition` corners. They are exact wherever the surface is when the surface has explicit bounds, and when a Mesh surface fits its bounds to its sources. Two fits are not exact yet far from the world origin: a box fitted to a terrain takes its corner from the terrain's footprint, which is a 32-bit value, and a Grid surface fits its bounds to its sources as 32-bit world values.
 
 ```cpp title="Size a bake before it runs"
 #include "PathfindingECS/Navigation.h"
 
-GameEngine::Mathematics::Vector3 min, max;
+GameEngine::Mathematics::WorldPosition min, max;
 if (GameEngine::Navigation::SurfaceBounds(world, surfaceEntity, min, max))
 {
     const auto* surface = world.GetComponent<GameEngine::Components::NavigationSurface>(surfaceEntity);
@@ -171,8 +185,8 @@ if (!surface || surface->BakePhase != Components::NavigationBakePhase::Baked)
     return;
 
 Pathfinding::PathRequest request;
-request.StartX = from.x; request.StartY = from.y; request.StartZ = from.z;
-request.EndX = to.x;     request.EndY = to.y;     request.EndZ = to.z;
+request.Start = from; // Mathematics::WorldPosition, exact far from the world origin
+request.End = to;
 request.AgentRadius = surface->AgentRadius;
 request.AgentHeight = surface->AgentHeight;
 
@@ -190,6 +204,30 @@ if (path.IsValid())
 ```
 
 `Partial` ends at the reachable point nearest the destination. `Failed` means the start or the destination has no walkable ground near it, or nothing connects them. The map handle stays the same across bakes in one Mode; changing Mode bakes into a new map with a new handle, so read it again after the bake. A [Navigation Agent](navigation-agent.mdx) needs no handle: it names its surface entity, and follows the surface across bakes and Mode changes.
+
+### Read or change a grid's cells
+
+A Grid surface's map is a `GridMap`. Its cell functions take and give positions as offsets from the grid's origin, `GridSettings::Origin`, the grid's minimum corner. A cell's height is in meters above the origin's height: `GetCellLocalHeight` gives it and `SetCellLocalHeight` takes it. For the world height, add the origin's height in double precision, or take the world position of the cell's center:
+
+```cpp title="Read the ground height of a grid cell"
+#include "PathfindingECS/NavigationSurfaceRuntime.h"
+#include "Pathfinding/GridMap.h"
+
+using namespace GameEngine;
+
+Pathfinding::GridMap* grid = PathfindingECS::ResolveNavigationSurfaceGrid(world, *surface);
+if (!grid)
+    return;
+const Pathfinding::GridSettings& settings = grid->GetSettings();
+const float32 localHeight = grid->GetCellLocalHeight(cellX, cellZ);      // meters above settings.Origin.Y
+const Mathematics::WorldPosition center = settings.ToWorld(grid->CellCenter(cellX, cellZ));
+// center.Y equals settings.Origin.Y + localHeight
+
+// To set a cell to a world height (groundY, a float64 in meters), give its offset from the origin.
+grid->SetCellLocalHeight(cellX, cellZ, static_cast<float32>(groundY - settings.Origin.Y));
+```
+
+Change cells on the main thread, and not while path solves run. The next bake of the surface resets the grid and builds its cells again from the scene, so a change made here lasts until that bake.
 
 ### From the debug port
 

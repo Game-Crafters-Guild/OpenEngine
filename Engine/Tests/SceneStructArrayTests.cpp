@@ -16,12 +16,14 @@
 #include "Scene/SceneIO.h"
 #include "Scene/SceneSchemaRegistry.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <set>
 #include <string>
 
 using namespace GameEngine;
@@ -204,6 +206,41 @@ TEST_F(SceneStructArray, ReflectionNamesTheElementStructOfAStructArrayOnly)
     EXPECT_EQ(fields[1].ElementStruct, ECS::GetComponentTypeId<SceneStructArrayProbeEntry>());
     for (const ECS::FieldInfo& field : ECS::GetReflectedFields<SceneStructArrayProbeEntry>())
         EXPECT_EQ(field.ElementStruct, 0u) << field.Name;
+}
+
+// The struct of every array field of a reflected type: the element structs reflection names.
+std::set<ECS::ComponentTypeId> ArrayElementStructs()
+{
+    std::set<ECS::ComponentTypeId> elements;
+    for (const ECS::ComponentTypeId owner : ECS::ComponentFactory::DefaultByteTypes())
+        for (const ECS::FieldInfo& field : ECS::ComponentFieldRegistry::Get(owner))
+            if (field.ElementStruct != 0)
+                elements.insert(field.ElementStruct);
+    return elements;
+}
+
+// An element struct lives only in its owner, and the ECS has no handler for it. Add Component does not
+// offer it, the factory adds it to no entity, and Create says so. Reflection names no struct that a field
+// holds by value or that a hand-registered owner holds: those four are named here.
+TEST_F(SceneStructArray, TheFactoryOffersAndAddsNoElementStruct)
+{
+    std::set<ECS::ComponentTypeId> elements = ArrayElementStructs();
+    for (const char* name : {"SkyScalarCubicBezier", "SkyScalarDayKeys", "SkyVec3DayKeys", "TerrainSurfaceRule"})
+    {
+        const ECS::ComponentTypeId type = ECS::ComponentFieldRegistry::FindByName(name);
+        ASSERT_NE(type, 0u) << name << " is not reflected";
+        elements.insert(type);
+    }
+    const std::vector<ECS::ComponentTypeId> addable = ECS::ComponentFactory::RegisteredTypes();
+    for (const ECS::ComponentTypeId type : elements)
+    {
+        const std::string_view name = ECS::ComponentFieldRegistry::GetCanonicalName(type);
+        EXPECT_EQ(std::find(addable.begin(), addable.end(), type), addable.end()) << name << " is offered in Add Component";
+        ECS::World world;
+        const ECS::EntityHandle entity = world.CreateEntity();
+        EXPECT_FALSE(ECS::ComponentFactory::Create(world, entity, type)) << name;
+        EXPECT_FALSE(world.HasComponent(entity, type)) << name;
+    }
 }
 
 TEST_F(SceneStructArray, FilledElementsRoundTripSlotExactAndDefaultElementsWriteNoLine)

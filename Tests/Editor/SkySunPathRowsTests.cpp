@@ -282,6 +282,24 @@ TEST_F(SkySunPathRowsTests, EscapeInTheMiddleOfAnAltitudeEditLeavesTheSkyAsItWas
     EXPECT_EQ(Undo.GetUndoCount(), 0u) << "an edit taken back changed nothing";
 }
 
+TEST_F(SkySunPathRowsTests, EscapeInAnAltitudeEditOnTwoSkiesKeepsEachSkysAxisAndAddsNoStep)
+{
+    const ECS::EntityHandle second = World.CreateEntity();
+    World.AddComponentImmediate(second, CustomSky(60.0f, -40.0f));
+    BuildCustom(75.0f, -50.0f, {second});
+    auto* altitude = Field<FloatField>(kAxisAltitude);
+    ASSERT_NE(altitude, nullptr);
+
+    Type(*altitude, "7");
+    ASSERT_EQ(Stored(second).CustomAxisAltitude, 7.0f) << "typing previews into both skies";
+    PressEscape(*altitude);
+
+    EXPECT_EQ(Stored().CustomAxisAltitude, 75.0f);
+    EXPECT_EQ(Stored(second).CustomAxisAltitude, 60.0f);
+    EXPECT_EQ(altitude->GetValue(), 75.0f);
+    EXPECT_EQ(Undo.GetUndoCount(), 0u);
+}
+
 // With two skies selected the edit moves both axes, and each keeps its own height: the one the
 // inspector shows and the one beside it.
 TEST_F(SkySunPathRowsTests, AnAltitudeEditOnTwoSkiesKeepsEachSkysHeight)

@@ -212,9 +212,9 @@ bool OceanFlowSim::Initialize(IDevice* device)
     return true;
 }
 
-bool OceanFlowSim::BeginFrame(float cameraX, float cameraZ)
+bool OceanFlowSim::BeginFrame(const OceanSnapEye& eye)
 {
-    if (m_Flow.SnapToCamera(cameraX, cameraZ))
+    if (m_Flow.SnapToCamera(eye))
         m_DispatchDirty = true;
     return m_DispatchDirty;
 }

@@ -62,6 +62,9 @@ public:
     /**
      * @brief Write a log message to this sink
      * @param message Complete log message information
+     * @note The logger holds its sink write lock during this call. A sink may call Log::AddSink, Log::GetSinkCount,
+     *       Log::SetLogLevel and Log::Flush (it returns at once), and log: its Critical record is written at once,
+     *       before the records it queued. It must not call Log::ClearSinks or Log::Shutdown: each waits for the write.
      */
     virtual void Write(const LogMessage& message) = 0;
     

@@ -71,7 +71,7 @@ std::string_view FirstTagOf(const MarkupECS::MarkupService& service, const ECS::
 MarkupNameFacts NameFactsOf(const ECS::World& world, ECS::EntityHandle markup)
 {
     const MarkupECS::MarkupService* service = MarkupECS::MarkupService::TryGet();
-    MarkupNameFacts facts{.EntityId = markup.id, .Title = TitleOf(world, markup)};
+    MarkupNameFacts facts{.Entity = markup, .Title = TitleOf(world, markup)};
     if (!service)
         return facts;
     facts.Tag = FirstTagOf(*service, world, markup);

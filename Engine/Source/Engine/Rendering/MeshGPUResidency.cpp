@@ -21,23 +21,6 @@ uint32_t RoundUpToPowerOfTwo(uint32_t value)
 
 } // namespace
 
-MeshGPUResidency::WriterScope::WriterScope(const MeshGPUResidency& owner)
-    : m_Owner(owner)
-{
-#if !defined(NDEBUG)
-    const bool wasActive = m_Owner.m_WriterActive.exchange(true, std::memory_order_acq_rel);
-    assert(!wasActive && "MeshGPUResidency writer operations must not overlap");
-    (void)wasActive;
-#endif
-}
-
-MeshGPUResidency::WriterScope::~WriterScope()
-{
-#if !defined(NDEBUG)
-    m_Owner.m_WriterActive.store(false, std::memory_order_release);
-#endif
-}
-
 MeshGPUResidency::MeshGPUResidency(uint32_t pendingWindow)
     : m_Window(RoundUpToPowerOfTwo(pendingWindow))
     , m_Mask(static_cast<uint64_t>(m_Window) - 1u)
@@ -49,7 +32,7 @@ MeshGPUResidency::MeshGPUResidency(uint32_t pendingWindow)
 
 uint64_t MeshGPUResidency::BeginUpload()
 {
-    WriterScope writerScope(*this);
+    GE_SERIAL_USE_SCOPE(m_Writing);
 
     const uint64_t base = m_BaseSeq.load(std::memory_order_relaxed);
     if (m_NextSeq - base >= m_Window)
@@ -75,7 +58,7 @@ void MeshGPUResidency::EndUpload(uint64_t uploadSeq)
     if (uploadSeq == 0u)
         return;
 
-    WriterScope writerScope(*this);
+    GE_SERIAL_USE_SCOPE(m_Writing);
 
     const uint64_t base = m_BaseSeq.load(std::memory_order_relaxed);
     if (uploadSeq < base || uploadSeq >= m_NextSeq)
@@ -103,7 +86,7 @@ void MeshGPUResidency::CancelRecordsFor(uint64_t uploadSeq)
     if (uploadSeq == 0u)
         return;
 
-    WriterScope writerScope(*this);
+    GE_SERIAL_USE_SCOPE(m_Writing);
 
     const uint64_t base = m_BaseSeq.load(std::memory_order_relaxed);
     if (uploadSeq < base || uploadSeq >= m_NextSeq)
@@ -137,7 +120,7 @@ bool MeshGPUResidency::IsResident(uint64_t uploadSeq) const
 
 void MeshGPUResidency::ResetAfterDeviceRebuild()
 {
-    WriterScope writerScope(*this);
+    GE_SERIAL_USE_SCOPE(m_Writing);
 
     for (uint32_t i = 0; i < m_Window; ++i)
         m_Pending[i].store(0u, std::memory_order_relaxed);

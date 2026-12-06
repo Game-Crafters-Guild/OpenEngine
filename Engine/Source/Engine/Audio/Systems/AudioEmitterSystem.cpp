@@ -8,9 +8,9 @@
 #include "ECS/Entity.h"
 #include "ECS/SwapGenerationGuard.h"
 #include "ECS/World.h"
+#include "Types/FlatMap.h"
 
 #include <cmath>
-#include <unordered_map>
 
 namespace GameEngine { namespace Engine::Audio {
 using namespace ::GameEngine::Audio;
@@ -24,15 +24,23 @@ namespace
 struct RuntimeEmitter
 {
     GUID guid{};
-    Audio::AudioClipHandle clip = Audio::INVALID_AUDIO_CLIP_HANDLE;
-    Audio::AudioEmitterHandle voice = Audio::INVALID_AUDIO_EMITTER_HANDLE;
+    Audio::AudioClipHandle clip{};
+    Audio::AudioEmitterHandle voice{};
     bool started = false; // played once for playOnStart semantics
     uint16_t busUsedAtStart = 2; // bus we used when starting the voice; if emitter.bus changes, we restart to re-route
     Audio::AudioFalloff falloffApplied{}; // the component's falloff as last handed to the voice
     // The component's volume and pitch as last handed to the voice.
     float32 volumeHanded = 1.0f;
     float32 pitchHanded = 1.0f;
+    // Set by a teardown loop and read by the one EraseIf pass that follows that loop.
+    bool erasePending = false;
 };
+
+// The EraseIf predicate of the teardown loops. It only reads the record.
+bool IsErasePending(ECS::EntityHandle /*handle*/, const RuntimeEmitter& rt)
+{
+    return rt.erasePending;
+}
 
 // Equal, with NaN equal to NaN: a component value the voice refuses (a non-finite one, with
 // its warning) is handed once, not on every frame.
@@ -48,7 +56,7 @@ void StopEmitterVoice(Audio::AudioSystem& audio, RuntimeEmitter& rt)
     if (rt.voice.IsValid())
     {
         audio.Stop(rt.voice);
-        rt.voice = Audio::INVALID_AUDIO_EMITTER_HANDLE;
+        rt.voice = Audio::AudioEmitterHandle{};
     }
     rt.started = false;
 }
@@ -79,11 +87,29 @@ Audio::AudioFalloff MakeFalloff(const AudioEmitter& emitter)
     return falloff;
 }
 
+// The gap sweep for one record: stops the voice of an emitter that is off, and stops the voice of a
+// record whose entity is not valid or has no AudioEmitter. Returns true when the record must go.
+bool SweepEmitterAfterGap(ECS::World& world, Audio::AudioSystem& audio, ECS::EntityHandle handle, RuntimeEmitter& rt)
+{
+    if (!world.IsValid(handle) || !world.HasComponent<AudioEmitter>(handle))
+    {
+        if (rt.voice.IsValid())
+            audio.Stop(rt.voice);
+        return true;
+    }
+    const ECS::Entity entity(&world, handle);
+    if (!entity.IsEnabledInHierarchy() || !entity.IsEnabled<AudioEmitter>())
+        StopEmitterVoice(audio, rt);
+    return false;
+}
+
 } // namespace
 
 struct AudioEmitterSystem::Impl
 {
-    std::unordered_map<ECS::EntityHandle, RuntimeEmitter, ECS::EntityHandleHash> emitters;
+    // Sorted by handle: an insert or an erase moves the records, so no reference to one is kept
+    // past the call that got it.
+    FlatMap<ECS::EntityHandle, RuntimeEmitter> emitters;
 
     // Last-consumed WorldReset generation (lifecycle events, §6 Q4): Clear()
     // fires no per-entity Removed events, so scene unload is detected here.
@@ -134,7 +160,7 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
             if (rt.voice.IsValid())
                 m_Audio->Stop(rt.voice);
         }
-        m_Impl->emitters.clear();
+        m_Impl->emitters.Clear();
     }
 
     // Cadence-gap heal (ECS/SwapGenerationGuard.h): a missed window means at
@@ -153,20 +179,14 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     if (m_Impl->swapGuard.ConsumeAndCheckMissed(world.GetWorldId(),
                                                 world.GetLifecycleSwapGeneration()))
     {
-        for (auto it = m_Impl->emitters.begin(); it != m_Impl->emitters.end();)
+        bool anyErasePending = false;
+        for (auto& [handle, rt] : m_Impl->emitters)
         {
-            if (!world.IsValid(it->first) || !world.HasComponent<AudioEmitter>(it->first))
-            {
-                if (it->second.voice.IsValid())
-                    m_Audio->Stop(it->second.voice);
-                it = m_Impl->emitters.erase(it);
-                continue;
-            }
-            const ECS::Entity entity(&world, it->first);
-            if (!entity.IsEnabledInHierarchy() || !entity.IsEnabled<AudioEmitter>())
-                StopEmitterVoice(*m_Audio, it->second);
-            ++it;
+            rt.erasePending = SweepEmitterAfterGap(world, *m_Audio, handle, rt);
+            anyErasePending = anyErasePending || rt.erasePending;
         }
+        if (anyErasePending)
+            m_Impl->emitters.EraseIf(IsErasePending);
     }
 
     // Setup lane: seed runtime records for newly-added emitters
@@ -177,15 +197,15 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     // exists primarily for the teardown lane below.
     for (ECS::EntityHandle e : world.GetAdded<AudioEmitter>())
     {
-        m_Impl->emitters.try_emplace(e);
+        m_Impl->emitters.GetOrInsert(e);
     }
 
     // Teardown lane for an emitter switched off (its own tag or its entity):
     // the query below no longer visits it, so its voice is stopped here.
     for (ECS::EntityHandle e : world.GetDisabled<AudioEmitter>())
     {
-        if (auto it = m_Impl->emitters.find(e); it != m_Impl->emitters.end())
-            StopEmitterVoice(*m_Audio, it->second);
+        if (RuntimeEmitter* rt = m_Impl->emitters.Find(e))
+            StopEmitterVoice(*m_Audio, *rt);
     }
 
     auto q = world.Query<ECS::Read<AudioEmitter>, ECS::Optional<WorldTransform>,
@@ -193,12 +213,11 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     q.Each([&](ECS::EntityHandle e, const AudioEmitter& emitter, const WorldTransform* wt,
                const Components::Transform* local)
            {
-               // A pose the hierarchy has not resolved yet (Version 0 beside a
-               // Transform) would start the voice at the origin; the emitter
-               // starts on the frame its pose resolves.
-               if (wt && local && wt->Version == 0u)
+               // A WorldTransform that holds no pose yet would start the voice at the
+               // origin; the emitter starts on the frame its pose resolves.
+               if (wt && !wt->HoldsPose(local != nullptr))
                    return;
-               auto& rt = m_Impl->emitters[e];
+               auto& rt = m_Impl->emitters.GetOrInsert(e);
 
                const GUID guid = emitter.clipGuid.ToGuid(); // null GUID when unset
                const bool guidChanged = (guid != rt.guid);
@@ -208,11 +227,11 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                    if (rt.voice.IsValid())
                    {
                        m_Audio->Stop(rt.voice);
-                       rt.voice = Audio::INVALID_AUDIO_EMITTER_HANDLE;
+                       rt.voice = Audio::AudioEmitterHandle{};
                    }
                    rt.guid = guid;
                    rt.started = false;
-                   rt.clip = guid.IsNull() ? Audio::INVALID_AUDIO_CLIP_HANDLE : m_Audio->ResolveClip(guid);
+                   rt.clip = guid.IsNull() ? Audio::AudioClipHandle{} : m_Audio->ResolveClip(guid);
                }
 
                // No clip => stop voice and bail.
@@ -221,7 +240,7 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                    if (rt.voice.IsValid())
                    {
                        m_Audio->Stop(rt.voice);
-                       rt.voice = Audio::INVALID_AUDIO_EMITTER_HANDLE;
+                       rt.voice = Audio::AudioEmitterHandle{};
                    }
                    return;
                }
@@ -229,14 +248,14 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                // If voice handle expired (one-shots), clear but do not restart unless not started yet.
                if (rt.voice.IsValid() && !m_Audio->IsAlive(rt.voice))
                {
-                   rt.voice = Audio::INVALID_AUDIO_EMITTER_HANDLE;
+                   rt.voice = Audio::AudioEmitterHandle{};
                }
 
                // If user changed bus/channel in the inspector, stop current voice so we restart on the new bus.
                if (rt.voice.IsValid() && emitter.bus != rt.busUsedAtStart)
                {
                    m_Audio->Stop(rt.voice);
-                   rt.voice = Audio::INVALID_AUDIO_EMITTER_HANDLE;
+                   rt.voice = Audio::AudioEmitterHandle{};
                    rt.started = false;
                }
 
@@ -256,10 +275,8 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                {
                    if (spatialize)
                    {
-                       const Mathematics::Vector3 pos = wt->GetPosition() - Mathematics::WorldPosition{};
-                       Mathematics::Vector3 v{0, 0, 0};
-
-                       rt.voice = m_Audio->Play3D(rt.clip, static_cast<Audio::AudioWorldId>(emitter.worldId), pos, v, opts);
+                       rt.voice = m_Audio->Play3D(rt.clip, static_cast<Audio::AudioWorldId>(emitter.worldId),
+                                                  wt->GetPosition(), Mathematics::Vector3{}, opts);
                    }
                    else
                    {
@@ -301,10 +318,8 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                // Keep 3D state updated.
                if (rt.voice.IsValid() && spatialize)
                {
-                   const Mathematics::Vector3 pos = wt->GetPosition() - Mathematics::WorldPosition{};
-                   Mathematics::Vector3 v{0, 0, 0};
-
-                   m_Audio->SetEmitter3D(rt.voice, static_cast<Audio::AudioWorldId>(emitter.worldId), pos, v);
+                   m_Audio->SetEmitter3D(rt.voice, static_cast<Audio::AudioWorldId>(emitter.worldId),
+                                         wt->GetPosition(), Mathematics::Vector3{});
                }
            });
 
@@ -314,10 +329,13 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     // editor undo's preserve-handle destroy) one frame after the fact; the
     // handle is an ID only — the entity may already be dead — which is all
     // the side map needs. Scene unload is the reset-generation branch above.
+    // The loop stops and marks; one EraseIf pass then erases the marked records, so a frame that
+    // removes N emitters moves each record once.
+    bool anyErasePending = false;
     for (ECS::EntityHandle e : world.GetRemoved<AudioEmitter>())
     {
-        auto it = m_Impl->emitters.find(e);
-        if (it == m_Impl->emitters.end())
+        RuntimeEmitter* rt = m_Impl->emitters.Find(e);
+        if (!rt)
             continue;
 
         // Removed-then-re-added within one event window (component swap,
@@ -326,12 +344,16 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
         if (world.HasComponent<AudioEmitter>(e))
             continue;
 
-        if (it->second.voice.IsValid())
+        if (rt->voice.IsValid())
         {
-            m_Audio->Stop(it->second.voice);
+            m_Audio->Stop(rt->voice);
+            rt->voice = Audio::AudioEmitterHandle{};
         }
-        m_Impl->emitters.erase(it);
+        rt->erasePending = true;
+        anyErasePending = true;
     }
+    if (anyErasePending)
+        m_Impl->emitters.EraseIf(IsErasePending);
 }
 
 } } // namespace GameEngine::Engine::Audio

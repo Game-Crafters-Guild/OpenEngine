@@ -152,6 +152,8 @@ Namespace: `GameEngine.ECS` (assembly `GameEngine.ECS.ABI.dll`)
 ### Get the world
 
 ```csharp title="Get the primary world"
+using System.Numerics;
+using GameEngine;
 using GameEngine.ECS;
 
 WorldHandle world = Ecs.PrimaryWorld;
@@ -160,14 +162,26 @@ WorldHandle world = Ecs.PrimaryWorld;
 ### Built-in helpers
 
 ```csharp title="Entity, name and transform helpers"
-uint e = world.CreateEmptyEntity("My Entity");
+using GameEngine.Scripting;
+
+Entity e = world.CreateEmptyEntity("My Entity");
 world.SetName(e, "Renamed");
 string name = world.GetName(e);
 
-// Transform as a 4x4 float matrix (column-major)
-float[] m = world.GetTransformMatrix(e);
-world.SetTransformMatrix(e, m);
+// The transform is a component: read it, change it, write it back.
+Transform transform = ComponentType<Transform>.Get(in world, e);
+transform.Position = new WorldPosition { X = 300000.25, Y = 12.0, Z = -2.5 };
+ComponentType<Transform>.Set(in world, e, in transform);
+
+// As a System.Numerics.Matrix4x4 and back: the translation is M41 to M43, in floats.
+System.Numerics.Matrix4x4 m = transform.ToMatrix4x4(); transform.FromMatrix4x4(m);
 ```
+
+`Transform.Position` is a `WorldPosition` of three doubles, relative to the parent. A read and a
+write keep every bit, also far from the world origin. The matrix form rounds the position to floats.
+Build a rotation and scale with `Transform.FromTRS`.
+
+Inside a C# system, `ComponentType<Transform>.Set` applies when the system tick ends, after every system has run (see [Structural change fencing](./csharp-ecs-systems-architecture.mdx#structural-change-fencing)). To change the transform in place during the tick, take it as `ref Transform` in the system's `Execute`.
 
 ### Custom ECS components from C#
 
@@ -176,6 +190,7 @@ This is a **byte blob** component internally, but it participates in archetypes 
 
 ```csharp title="A custom component from C#"
 using System.Runtime.InteropServices;
+using GameEngine;
 using GameEngine.ECS;
 
 [StructLayout(LayoutKind.Sequential)]
@@ -187,10 +202,10 @@ public struct PlayerStats
 
 public static class Gameplay
 {
-    public static void SetStats(WorldHandle world, uint entity, PlayerStats stats)
+    public static void SetStats(WorldHandle world, Entity entity, PlayerStats stats)
         => ComponentType<PlayerStats>.Set(in world, entity, in stats);
 
-    public static PlayerStats GetStats(WorldHandle world, uint entity)
+    public static PlayerStats GetStats(WorldHandle world, Entity entity)
         => ComponentType<PlayerStats>.Get(in world, entity);
 }
 ```
@@ -221,6 +236,7 @@ Place your gameplay scripts under the project `Assets/` folder (e.g. `Assets/MyG
   - C# `[PlayModeEnter]` invoked
 - Tick:
   - C# `[PlayModeTick]` invoked (only while playing; paused does not tick)
+  - C# systems (`GameSystem`, `IEntitySystem`) run later in the frame, in the system pass after the engine's systems, with the gameplay delta, as in the Player. They do not run while the editor's Pause is on. Under the game's pause they run with a delta of 0.
 - Exit:
   - C# `[PlayModeExit]` invoked
   - audio stopped (`StopAllVoices`)

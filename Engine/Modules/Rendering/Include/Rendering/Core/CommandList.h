@@ -2,6 +2,7 @@
 
 #include "Device.h"
 #include "Rendering/Core/ReverseZ.h"
+#include "Types/Color.h"
 #include <cstdint>
 
 namespace GameEngine
@@ -29,20 +30,20 @@ struct RenderPassDesc
     // Per-attachment clear control
     bool clearColor[8] = {true, false, false, false, false, false, false, false};
     bool clearDepth = true;
-    bool clearStencil = false; // ✅ FIXED: Added missing stencil clear support
+    bool clearStencil = false;
 
-    // Clear values
-    float clearColorValue[8][4] = {
-        {0.0f, 0.0f, 1.0f, 1.0f}, // RT0 default: blue
-        {0.0f, 0.0f, 0.0f, 0.0f}, // RT1-7 default: black
-        {0.0f, 0.0f, 0.0f, 0.0f},
-        {0.0f, 0.0f, 0.0f, 0.0f},
-        {0.0f, 0.0f, 0.0f, 0.0f},
-        {0.0f, 0.0f, 0.0f, 0.0f},
-        {0.0f, 0.0f, 0.0f, 0.0f},
-        {0.0f, 0.0f, 0.0f, 0.0f}};
+    // Clear values. RT0 clears to opaque blue, RT1-7 to transparent black.
+    ColorLinear clearColorValue[8] = {
+        ColorLinear(0.0f, 0.0f, 1.0f, 1.0f),
+        ColorLinear(0.0f, 0.0f, 0.0f, 0.0f),
+        ColorLinear(0.0f, 0.0f, 0.0f, 0.0f),
+        ColorLinear(0.0f, 0.0f, 0.0f, 0.0f),
+        ColorLinear(0.0f, 0.0f, 0.0f, 0.0f),
+        ColorLinear(0.0f, 0.0f, 0.0f, 0.0f),
+        ColorLinear(0.0f, 0.0f, 0.0f, 0.0f),
+        ColorLinear(0.0f, 0.0f, 0.0f, 0.0f)};
     float clearDepthValue = ReverseZ::kClearFar;
-    uint32_t clearStencilValue = 0; // ✅ FIXED: Added stencil clear value
+    uint32_t clearStencilValue = 0;
 
     // Resolve mode selection (engine-level; backends map to native resolve flags)
     enum class ResolveMode : uint8_t
@@ -112,6 +113,10 @@ struct RenderPassDesc
     // execute the secondaries. Use this when secondary command buffers will be
     // recorded in parallel and executed here.
     bool useSecondaryCommandBuffers = false;
+
+    // False: the pass records no DrawIndexedIndirectCount. The render graph sets it from the pass's indirect reads;
+    // Metal then skips the indirect-count translation and asserts in debug builds on such a draw.
+    bool mayDrawIndirectCount = true;
 };
 
 // Lightweight capability helpers for resolve modes.
@@ -277,7 +282,7 @@ constexpr uint32_t kQueueFamilyIgnored = 0xFFFFFFFFu;
  * @brief Command list interface for recording GPU commands
  *
  * Provides unified interface for recording rendering commands
- * that can be executed on Vulkan or DirectX 12.
+ * that can be executed on every backend.
  */
 class CommandList
 {
@@ -292,9 +297,9 @@ class CommandList
     virtual void SetPipeline(PipelineHandle pipeline) = 0;
     virtual void SetVertexBuffer(BufferHandle buffer, uint32_t slot = 0) = 0;
     virtual void SetIndexBuffer(BufferHandle buffer, IndexType indexType = IndexType::Uint16) = 0;
-    // Note: Push constant payloads larger than 128 bytes are not supported; use a UBO for larger data.
-    // In debug builds, over‑limit calls to SetConstants/SetPushConstants will assert and log an error.
-    // Future versions may narrow per‑pipeline ranges via reflection; 128 bytes is the conservative default.
+    // A push-constant write must fit the push-constant block of the bound pipeline; put larger data in a uniform
+    // buffer. Vulkan refuses a write that does not fit: it asserts where asserts are compiled in and logs one error
+    // line for each pipeline. Metal and WebGPU refuse only a write that ends past 128 bytes.
 
     // Legacy form (offset=0)
     virtual void SetConstants(uint32_t slot, size_t size, const void* data) = 0;
@@ -408,6 +413,10 @@ class CommandList
     virtual void CopyBuffer(BufferHandle src, BufferHandle dst, size_t size,
                             size_t srcOffset = 0, size_t dstOffset = 0) = 0;
     virtual void CopyTexture(TextureHandle src, TextureHandle dst) = 0;
+    // Copy mip 0 of one array layer of `src` to one array layer of `dst` (same format and size; depth too).
+    // src and dst are two textures. The pass declares each layer as a copy access, and the graph puts a barrier
+    // on each layer.
+    virtual void CopyTextureLayer(TextureHandle src, uint32_t srcLayer, TextureHandle dst, uint32_t dstLayer) = 0;
 
     // GPU-side buffer fill: writes `value` (a u32) across [offset, offset+size)
     // of `dst` in the GPU timeline, sequenced with subsequent commands. Use
@@ -425,9 +434,8 @@ class CommandList
     // For 2D and 2D-array images: `layer` is the array layer; `depth` must be 1.
     // For 3D images: `layer` is the Z offset in texels; `depth` is the Z extent
     // to copy. `dstSlicePitchBytes` is bytes between Z slices in the destination
-    // buffer (0 = tightly packed slices of height × row pitch). The same Vulkan
-    // accepts gapped / D3D12 requires tight asymmetry applies as for the upload
-    // helper below.
+    // buffer (0 = tightly packed slices of height × row pitch). The same backend
+    // rules apply as for the upload helper below.
     //
     // The copy transitions the subresource to a transfer source and leaves it there. It
     // transitions from the layout this command list's layout record holds: the state the
@@ -443,8 +451,9 @@ class CommandList
                                                 size_t DstOffsetBytes = 0, size_t dstRowPitchBytes = 0,
                                                 uint32_t depth = 1, size_t dstSlicePitchBytes = 0) = 0;
 
-    // Utility: clear a color image subresource (mip/layer) directly via transfer
-    virtual void ClearColorImageSubresource(TextureHandle texture, uint32_t mip, uint32_t layer, const float rgba[4]) = 0;
+    // Utility: clear a color image subresource (mip/layer) directly via transfer.
+    // The channels reach the target unchanged: no clamp and no sRGB step.
+    virtual void ClearColorImageSubresource(TextureHandle texture, uint32_t mip, uint32_t layer, const ColorLinear& color) = 0;
 
     // Copy a buffer region into a color image. Handles layout transition to copy dest internally.
     //
@@ -457,16 +466,12 @@ class CommandList
     //
     // Backend asymmetry:
     //   - Vulkan and Metal accept a gapped slice pitch and any row pitch.
-    //   - D3D12 requires Z slices to be tightly packed in the source buffer (PLACED_FOOTPRINT
-    //     has no slice-pitch field) AND requires srcRowPitchBytes to be a multiple of
-    //     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT (256). The same applies to srcOffsetBytes
-    //     (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, 512). Violations are refused, not recorded.
     //   - WebGPU requires a multi-row copy's row pitch to be a multiple of
     //     COPY_BYTES_PER_ROW_ALIGNMENT (256). The backend meets that itself: an unaligned
     //     pitch is restrided into scratch on the GPU, costing one buffer copy per row of
     //     the upload. Only a pitch that is not 4-byte addressable (the granularity of a
     //     buffer copy) is refused.
-    // A caller that wants the D3D12 constraints handled for it too can use
+    // A caller that wants the WebGPU row alignment handled for it too can use
     // UploadTexturesBatched, which repacks and aligns from caps.textureCopyRowPitchAlignment.
     //
     // No backend records a copy it has already rejected: an invalid copy poisons the whole
@@ -546,12 +551,12 @@ class CommandList
     // another queue's submission. Backends without image layouts keep no record.
     virtual void RecordStateAfterBarriers(const std::vector<ResourceBarrier>& barriers) { (void)barriers; }
 
-    // Debug and profiling
+    // Debug and profiling. The render graph calls BeginEvent and EndEvent once around each pass.
+    // A backend can end its open encoders in these calls: do not call them between a bind and
+    // the draw or dispatch that uses it.
     virtual void BeginEvent(const char* name) = 0;
     virtual void EndEvent() = 0;
     virtual void SetMarker(const char* name) = 0;
-
-    virtual void ClearRenderTarget(TextureHandle target, float r, float g, float b, float a) = 0;
 
     // Query helpers
     virtual void GetTextureSize(TextureHandle texture, uint32_t& outWidth, uint32_t& outHeight) = 0;

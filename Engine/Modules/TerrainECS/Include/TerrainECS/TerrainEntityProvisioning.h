@@ -46,11 +46,9 @@ TerrainProvisioningResult ProvisionTerrainEntity(ECS::World& world, ECS::EntityH
                                                  const Components::Terrain& config,
                                                  const Components::TerrainPlanetRelief& relief);
 
-/// Places the default rows again on every rules effect still marked ProvisionedDefaults, from the
-/// joined height range of the scene's planar terrains (TerrainService::GetHeightRangeMeters). That
-/// range is known only after a terrain's bake or its tiles' arrival, so a heightmap assigned after
-/// creation moves the snow row to its summits. Writes only an effect whose rows change and returns
-/// how many it wrote. The TerrainExtractionSystem calls it each tick.
+/// Places the default rows again on every rules effect still marked ProvisionedDefaults, from the joined height
+/// range of the scene's planar terrains (TerrainService::GetHeightRangeMeters). Writes only an effect whose rows
+/// change and returns how many it wrote. The TerrainExtractionSystem calls it each tick.
 uint32 PlaceProvisionedSurfaceRules(ECS::World& world);
 
 /// Spawns "Terrain Noise": an ordinary Global volume with a TerrainNoiseEffect in Generated mode at the

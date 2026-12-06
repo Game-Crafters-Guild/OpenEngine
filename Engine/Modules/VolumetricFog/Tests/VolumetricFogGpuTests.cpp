@@ -3,7 +3,6 @@
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
-#include "Rendering/Core/ViewParamsLayout.h"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +12,7 @@
 #include <iterator>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace GameEngine::Rendering;
@@ -100,17 +100,18 @@ protected:
         compare = device->CreateSampler(SamplerDesc::ShadowComparePCF("FogTest.Compare"));
         ASSERT_TRUE(linear.IsValid());
         ASSERT_TRUE(compare.IsValid());
-        for (size_t base : {0u, 4u, 28u})
+        for (size_t base : {0u, 4u, 23u})
             for (size_t column = 0; column < 4; ++column)
                 params[base + column][column] = 1.0f;
-        params[8] = params[32] = {0, 0, 1, 0};
+        params[8] = params[27] = {0, 0, 1, 0};
         params[9] = {0, 0, -1, 0};
         params[12] = {1, 1, 1, 0.1f};
         params[14] = {0, 100, 0, 1};
-        params[23][2] = 1; // orthographic: identity maps [0,1] depth to world Z
-        params[24] = {1, 1, 0.92f, 0};
-        params[25] = {kSize, kSize, kSize, 0};
-        params[26] = {0, 1, kSize, kSize};
+        params[18][2] = 1; // orthographic: identity maps [0,1] depth to world Z
+        params[19] = {1, 1, 0.92f, 0};
+        params[20] = {kSize, kSize, kSize, 0};
+        params[21] = {0, 1, kSize, kSize};
+        params[29] = {0, 1, 0, 0}; // the irradiance cube's up: +Y, as on a flat planet
         std::array<uint32_t, 256> zeros{};
         zero = Buffer(zeros.data(), sizeof(zeros));
         neutral = VolumeTexture(std::vector<Vec4>(kVoxelCount, {0, 0, 0, 0}));
@@ -231,8 +232,8 @@ protected:
 
     struct Inputs
     {
-        TextureHandle current{}, history{}, emission{}, spotMap{}, pointMap{}, sunMap{};
-        BufferHandle volumes{}, lights{}, spotData{}, pointData{}, lightIndices{}, lightClusters{}, sunData{}, viewParams{};
+        TextureHandle current{}, history{}, emission{}, spotMap{}, pointMap{}, sunMap{}, densityNoise{};
+        BufferHandle volumes{}, lights{}, spotData{}, pointData{}, lightIndices{}, lightClusters{}, sunData{};
         size_t lightBytes = sizeof(Lights);
         size_t pointBytes = sizeof(PointSlot);
     };
@@ -245,11 +246,11 @@ protected:
         std::vector<uint8_t> spv{std::istreambuf_iterator<char>(file), {}};
         if (spv.empty()) throw std::runtime_error("Missing production fog shader: " + path);
         DescriptorSetLayoutDesc layout{};
-        for (uint32_t binding = 0; binding <= 21; ++binding)
+        for (uint32_t binding = 0; binding <= 20; ++binding)
         {
             auto type = DescriptorType::CombinedImageSampler;
             if (binding == 0 || binding == 15) type = DescriptorType::StorageImage;
-            if (binding == 2 || binding == 4 || binding == 9 || binding == 10 || binding == 17 || binding == 21)
+            if (binding == 2 || binding == 4 || binding == 9 || binding == 10 || binding == 17)
                 type = DescriptorType::UniformBuffer;
             if (binding == 6 || binding == 7 || binding == 8 || binding == 12 || binding == 19)
                 type = DescriptorType::StorageBuffer;
@@ -274,7 +275,7 @@ protected:
         sampled(3, inputs.history, neutral, linear);
         sampled(5, inputs.sunMap, litPoint, compare);
         sampled(11, {}, neutral, linear);
-        sampled(13, {}, neutral, linear);
+        sampled(13, inputs.densityNoise, neutral, linear);
         sampled(14, {}, cube, linear);
         sampled(16, inputs.emission, neutral, linear);
         sampled(18, inputs.spotMap, litSpot, compare);
@@ -284,9 +285,6 @@ protected:
                                     inputs.sunData.IsValid() ? 28 * sizeof(Vec4) : 1024);
         for (uint32_t binding : {9u, 10u})
             device->UpdateBufferBinding(set, binding, zero, 0, 1024);
-        // The view parameters: inputs.viewParams places the render origin, zeros put it at the world origin.
-        device->UpdateBufferBinding(set, 21, inputs.viewParams.IsValid() ? inputs.viewParams : zero, 0,
-                                    sizeof(ViewParamsUBO));
         device->UpdateBufferBinding(set, 17, inputs.spotData.IsValid() ? inputs.spotData : zero, 0, sizeof(SpotShadow));
         device->UpdateStorageBufferBinding(set, 6, inputs.lightIndices.IsValid() ? inputs.lightIndices : zero, 0,
                                            inputs.lightIndices.IsValid() ? 0 : 1024);
@@ -382,6 +380,16 @@ protected:
         return lights;
     }
 
+    // The red channel the lighting pass writes at the center froxel, with the cube's up `up` and the fog's
+    // base height `baseHeight` (heightParams.x, with a falloff of 1).
+    float LitCenter(const Inputs& inputs, const Vec4& up, float baseHeight)
+    {
+        params[29] = up;
+        params[14] = {baseHeight, 1, 0, 1};
+        const size_t center = kSize / 2 + kSize / 2 * kSize + kSize / 2 * kSize * kSize;
+        return Read(Dispatch("light", inputs).color)[center][0];
+    }
+
     uint32_t width = kSize, height = kSize, depth = kSize;
     std::unique_ptr<IDevice> device;
     std::vector<TextureHandle> textures;
@@ -390,7 +398,7 @@ protected:
     SamplerHandle linear{}, compare{};
     TextureHandle neutral{}, litSpot{}, litPoint{}, cube{};
     BufferHandle zero{};
-    std::array<Vec4, 33> params{};
+    std::array<Vec4, 30> params{};
 };
 
 TEST_F(VolumetricFogGpu, ClearingFogDoesNotRetainHistoryOpacity)
@@ -439,7 +447,7 @@ TEST_F(VolumetricFogGpu, LocalEmissionReachesLightingAndReplaceOverridesAdditive
 {
     // The renderer allocates the emission grid, and sets this flag, only when a
     // local volume can change emission — which is exactly the case under test.
-    params[27][3] = 1;
+    params[22][3] = 1;
     Volumes volumes{};
     volumes.volumes[0].emission = {0.5f, 0, 0, 0};
     volumes.volumes[1].emission = {0, 0.75f, 0, 0};
@@ -469,7 +477,7 @@ TEST_F(VolumetricFogGpu, LocalEmissionReachesLightingAndReplaceOverridesAdditive
     // With no volume able to change emission the renderer leaves the grid at one
     // texel and clears the flag, and the lighting pass must fall back to the
     // view's own emission — the value every texel of that grid would have held.
-    params[27][3] = 0;
+    params[22][3] = 0;
     params[13] = {0.25f, 0.125f, 0, 0};
     for (auto pixel : Read(Dispatch("light", inputs).color))
     {
@@ -497,44 +505,6 @@ TEST_F(VolumetricFogGpu, SecondSpotLightUsesItsShadowAndHonorsCasterFlag)
     lights.lights[1].meta[1] = 0;
     inputs.lights = Buffer(&lights, sizeof(lights));
     EXPECT_NEAR(Read(Dispatch("light", inputs).color)[center][1], lit[center][1], 0.001f);
-}
-
-// The light buffer and the spot shadow matrix hold positions relative to the view's render origin. With the
-// origin at sector (1, 0, 2), the light and its matrix given relative to it light the fog as the same light
-// and matrix at the world origin, lit and shadowed.
-TEST_F(VolumetricFogGpu, ARelativeLightAndSpotShadowLightTheFogAsAtTheWorldOrigin)
-{
-    Inputs inputs{};
-    inputs.current = VolumeTexture(std::vector<Vec4>(kVoxelCount, {1, 1, 1, 0.2f}));
-    auto lights = LocalLight(2);
-    inputs.lights = Buffer(&lights, sizeof(lights));
-    SpotShadow shadow{};
-    Identity(shadow.vp);
-    inputs.spotData = Buffer(&shadow, sizeof(shadow));
-    const auto atOrigin = Read(Dispatch("light", inputs).color);
-
-    constexpr float kSectorSize = 1024.0f;
-    const Vec4 origin{1.0f * kSectorSize, 0.0f, 2.0f * kSectorSize, 0.0f};
-    ViewParamsUBO viewParams{};
-    viewParams.ge_renderOrigin[0] = 1.0f;
-    viewParams.ge_renderOrigin[2] = 2.0f;
-    viewParams.ge_renderOrigin[3] = kSectorSize;
-    inputs.viewParams = Buffer(&viewParams, sizeof(viewParams));
-    for (size_t axis = 0; axis < 3; ++axis)
-        lights.lights[1].posRange[axis] -= origin[axis];
-    inputs.lights = Buffer(&lights, sizeof(lights));
-    // vp * translate(origin): the same projection for positions relative to the origin.
-    shadow.vp[12] = origin[0];
-    shadow.vp[14] = origin[2];
-    inputs.spotData = Buffer(&shadow, sizeof(shadow));
-    const auto relative = Read(Dispatch("light", inputs).color);
-    const size_t center = 4 + 4 * kSize + 4 * kSize * kSize;
-    ASSERT_GT(atOrigin[center][1], 0.01f);
-    for (size_t i = 0; i < atOrigin.size(); ++i)
-        EXPECT_NEAR(relative[i][1], atOrigin[i][1], 0.001f) << "voxel " << i;
-
-    inputs.spotMap = DepthTexture(1, 1);
-    EXPECT_NEAR(Read(Dispatch("light", inputs).color)[center][1], 0.0f, 0.0001f) << "the shadow still occludes";
 }
 
 TEST_F(VolumetricFogGpu, PointShadowUsesAssignedAtlasSlotAndRejectsMissingSlots)
@@ -616,7 +586,7 @@ TEST_F(VolumetricFogGpu, ConservativeBoundsMatchFullScanForPerspectiveAndOrthogr
     }
     for (float orthographic : {0.0f, 1.0f})
     {
-        params[23][2] = orthographic;
+        params[18][2] = orthographic;
         Inputs inputs{};
         inputs.current = VolumeTexture(std::vector<Vec4>(kVoxelCount, {1, 1, 1, 0.2f}));
         SetLights(inputs, lights);
@@ -639,9 +609,9 @@ TEST_F(VolumetricFogGpu, PartialBricksAndJitteredDepthMatchFullScan)
 {
     width = 17;
     height = depth = 9;
-    params[25] = {float(width), float(height), float(depth), 0};
-    params[24] = {12, 2, 0.92f, 1};
-    params[26][0] = 31;
+    params[20] = {float(width), float(height), float(depth), 0};
+    params[19] = {12, 2, 0.92f, 1};
+    params[21][0] = 31;
     std::vector<PackedLight> lights(80, LocalLight(1).lights[1]);
     for (size_t i = 0; i < lights.size(); ++i)
     {
@@ -651,7 +621,7 @@ TEST_F(VolumetricFogGpu, PartialBricksAndJitteredDepthMatchFullScan)
     }
     for (float orthographic : {0.0f, 1.0f})
     {
-        params[23][2] = orthographic;
+        params[18][2] = orthographic;
         Inputs inputs{};
         inputs.current = VolumeTexture(std::vector<Vec4>(width * height * depth, {1, 1, 1, 0.2f}));
         SetLights(inputs, lights);
@@ -695,7 +665,7 @@ TEST_F(VolumetricFogGpu, MovingSunShadowHasPartialCoverageWithinDepthCells)
     inputs.sunMap = DepthTexture(12, 0.5f);
     for (float distribution : {1.0f, 1.6f, 2.0f})
     {
-        params[24][1] = distribution;
+        params[19][1] = distribution;
         const float nearDistance = std::pow(4.0f / kSize, distribution);
         const float farDistance = std::pow(5.0f / kSize, distribution);
         for (int quarter = 0; quarter <= 4; ++quarter)
@@ -738,42 +708,6 @@ TEST_F(VolumetricFogGpu, ZeroSunSkipsItsTapsAndADimSunKeepsThem)
     EXPECT_NEAR(Read(Dispatch("light", inputs).color)[center][0], unshadowed, unshadowed * 0.02f);
 }
 
-// The sun's cascade matrices hold positions relative to the view's render origin. With the origin at sector
-// (1, 0, 2), a cascade given relative to it shadows the fog as the same cascade at the world origin.
-TEST_F(VolumetricFogGpu, ARelativeSunCascadeShadowsTheFogAsAtTheWorldOrigin)
-{
-    Inputs inputs{};
-    inputs.current = VolumeTexture(std::vector<Vec4>(kVoxelCount, {1, 1, 1, 0.2f}));
-    params[10] = {1, 1, 1, 0};
-    std::array<Vec4, 28> shadow{};
-    for (size_t column = 0; column < 4; ++column)
-        shadow[column][column] = 1;
-    shadow[16] = {10, 10, 10, 10};
-    shadow[17] = {0, 0, 1, 10};
-    inputs.sunData = Buffer(shadow.data(), sizeof(shadow));
-    inputs.sunMap = DepthTexture(12, 0.5f);
-    params[3][2] = 4.0f / kSize - 0.5f;
-    const auto atOrigin = Read(Dispatch("light", inputs).color);
-    const size_t center = 4 + 4 * kSize + 4 * kSize * kSize;
-    const float brightest = std::max_element(atOrigin.begin(), atOrigin.end(),
-                                             [](const Vec4& a, const Vec4& b) { return a[0] < b[0]; })->at(0);
-    ASSERT_GT(brightest, 0.01f) << "the sun lights some of the fog";
-    ASSERT_LT(atOrigin[center][0], brightest * 0.02f) << "the cascade shadows the center of the fog";
-
-    constexpr float kSectorSize = 1024.0f;
-    ViewParamsUBO viewParams{};
-    viewParams.ge_renderOrigin[0] = 1.0f;
-    viewParams.ge_renderOrigin[2] = 2.0f;
-    viewParams.ge_renderOrigin[3] = kSectorSize;
-    inputs.viewParams = Buffer(&viewParams, sizeof(viewParams));
-    // vp * translate(origin): the same projection for positions relative to the origin.
-    shadow[3] = {1.0f * kSectorSize, 0.0f, 2.0f * kSectorSize, 1.0f};
-    inputs.sunData = Buffer(shadow.data(), sizeof(shadow));
-    const auto relative = Read(Dispatch("light", inputs).color);
-    for (size_t i = 0; i < atOrigin.size(); ++i)
-        EXPECT_NEAR(relative[i][0], atOrigin[i][0], brightest * 0.001f) << "voxel " << i;
-}
-
 TEST_F(VolumetricFogGpu, MovingLocalShadowsHavePartialCoverageWithinDepthCells)
 {
     Inputs inputs{};
@@ -807,4 +741,72 @@ TEST_F(VolumetricFogGpu, MovingLocalShadowsHavePartialCoverageWithinDepthCells)
                 << "light type " << type << ", camera step " << quarter;
         }
     }
+}
+
+// The density noise repeats every unit of noise space. A view one sector east of the origin reads the same points at
+// its own relative positions, and the origin's phase moves its noise back onto the lattice: the media pass gives both
+// views the same density.
+TEST_F(VolumetricFogGpu, MediaNoiseIsTheSameAtOnePointFromTwoSectors)
+{
+    constexpr float kSectorSize = 1024.0f;
+    constexpr float kNoiseScale = 7.3f;
+    std::vector<Vec4> noise(kVoxelCount);
+    for (size_t i = 0; i < noise.size(); ++i)
+    {
+        const float texels = float(i % kSize + (i / kSize) % kSize + i / (kSize * kSize));
+        noise[i] = {0.1f + 0.8f * texels / (3.0f * (kSize - 1)), 0, 0, 0};
+    }
+    Inputs inputs{};
+    inputs.densityNoise = VolumeTexture(noise);
+    params[15] = {1, kNoiseScale, 1, 1};
+    params[16] = {1, 1, 1, 0.3f}; // keeps the noise coordinates of the near view inside (0, 1)
+    params[17] = {1, 0, 0, 0};
+    const auto nearOrigin = Read(Dispatch("media", inputs).color);
+    params[3] = {-kSectorSize, 0, 0, 1};
+    const double cells = double(kSectorSize) / double(kNoiseScale);
+    params[28] = {float(cells - std::floor(cells)), 0, 0, 0};
+    const auto nextSector = Read(Dispatch("media", inputs).color);
+
+    float lowest = nearOrigin[0][3], highest = nearOrigin[0][3], largestDifference = 0.0f;
+    for (size_t i = 0; i < nearOrigin.size(); ++i)
+    {
+        lowest = std::min(lowest, nearOrigin[i][3]);
+        highest = std::max(highest, nearOrigin[i][3]);
+        largestDifference = std::max(largestDifference, std::abs(nearOrigin[i][3] - nextSector[i][3]));
+    }
+    ASSERT_GT(highest - lowest, 0.01f) << "the noise does not vary over the froxels: the instrument is void";
+    RecordProperty("largestDensityDifference", std::to_string(largestDifference));
+    EXPECT_LT(largestDifference, 1e-3f) << "the density noise moves with the view's sector";
+}
+
+// The irradiance cube is on world axes. The fog's indirect light reads its sky along the bake eye's up
+// (uIblUp) and its ground along the opposite direction: +Y and -Y on a flat planet.
+TEST_F(VolumetricFogGpu, IndirectLightReadsTheIrradianceCubeAlongTheBakeEyesUp)
+{
+    // Face f (+X, -X, +Y, -Y, +Z, -Z) holds (f + 1) / 8 in every channel.
+    std::array<Vec4, 6 * 4> faces{};
+    for (size_t texel = 0; texel < faces.size(); ++texel)
+    {
+        const float value = float(texel / 4 + 1) / 8.0f;
+        faces[texel] = {value, value, value, 1};
+    }
+    auto upload = Buffer(faces.data(), sizeof(faces));
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    cl->Begin();
+    for (uint32_t layer = 0; layer < 6; ++layer)
+        cl->CopyBufferToTextureSubresource(upload, cube, 0, layer, 2, 2, layer * 4 * sizeof(Vec4));
+    cl->Barrier(ResourceBarrier::CreateTextureBarrier(cube, ResourceState::CopyDest, ResourceState::ShaderResource));
+    Submit(cl.get());
+
+    Inputs inputs{};
+    inputs.current = VolumeTexture(std::vector<Vec4>(kVoxelCount, {1, 1, 1, 0.2f}));
+    params[11] = {1, 1, 1, 1};
+    params[18][3] = 1; // the IBL cube is live
+    constexpr float kBelow = -1.0e6f; // every froxel at the top of the fog: the sky's irradiance
+    constexpr float kAbove = 1.0e6f;  // every froxel at the bottom: the ground's
+    EXPECT_NEAR(LitCenter(inputs, {0, 1, 0, 0}, kBelow), 3.0f / 8.0f, 1e-3f) << "a flat planet's sky is the +Y face";
+    EXPECT_NEAR(LitCenter(inputs, {0, 1, 0, 0}, kAbove), 4.0f / 8.0f, 1e-3f) << "a flat planet's ground is the -Y face";
+    EXPECT_NEAR(LitCenter(inputs, {1, 0, 0, 0}, kBelow), 1.0f / 8.0f, 1e-3f) << "an up along +X reads the sky on +X";
+    EXPECT_NEAR(LitCenter(inputs, {1, 0, 0, 0}, kAbove), 2.0f / 8.0f, 1e-3f) << "and the ground on -X";
+    EXPECT_NEAR(LitCenter(inputs, {0, 0, -1, 0}, kBelow), 6.0f / 8.0f, 1e-3f) << "an up along -Z reads the sky on -Z";
 }

@@ -14,6 +14,7 @@
 #include "Editor/Entities/EntityDisplayName.h"
 #include "EditorChangeNotifications.h"
 #include "Terrain/Heightfield.h"
+#include "Terrain/TerrainTypes.h"
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainService.h"
 #include "TerrainECS/TerrainSizingPlan.h"
@@ -24,6 +25,7 @@
 #include "Inspectors/InspectorComponent/InspectorComponentSection.h"
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Terrain/TerrainEntityProvisioning.h"
+#include "Terrain/TerrainHeightmapCandidates.h"
 #include "Terrain/TerrainModifier/GeneratedNoiseNoticeHost.h"
 #include "Terrain/TerrainModifier/TerrainModifierInspectors.h"
 #include "UI/AssetField.h"
@@ -35,6 +37,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <format>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -90,8 +93,9 @@ void AddBaseSourceRow(UIElement* content, const InspectorContext& ctx, Component
 
 void AddHeightmapRow(UIElement* content, const InspectorContext& ctx, const GUID& heightmap)
 {
+    // The accepted types are set below, with the rest of what the picker lists.
     AssetField* field = InspectorUI::AddAssetFieldRow(
-        content, "Heightmap", heightmap, {AssetType::TerrainHeightmap, AssetType::Texture},
+        content, "Heightmap", heightmap, {},
         &EngineCore::GetInstance().GetAssetManager().GetRegistry(),
         [w = ctx.World, e = ctx.Entity, n = ctx.ChangeNotifications, undo = ctx.Undo,
          requestRefresh = ctx.RequestInspectorRefresh](const GUID& guid)
@@ -109,8 +113,11 @@ void AddHeightmapRow(UIElement* content, const InspectorContext& ctx, const GUID
         ctx.Thumbnails,
         "The heightmap the terrain's base is read from. A raw .r16 or .r32 file needs its Samples X (or "
         "Samples Z) set in its own inspector unless it is square.");
-    if (field)
-        field->SetId("terrain-heightmap");
+    if (!field)
+        return;
+    field->SetId("terrain-heightmap");
+    EngineCore& engine = EngineCore::GetInstance();
+    TerrainHeightmapCandidates::ApplyTo(*field, engine.GetAssetManager().GetRegistry(), engine.GetJobSystem());
 }
 
 // One option for each registered name, the value and the label both the name. A stored name that no
@@ -329,34 +336,46 @@ void AddShapeNotice(UIElement* content, const InspectorContext& ctx, const GUID&
 }
 
 // Samples Per Meter above the heightmap's own density adds samples the heightmap has no data for, at
-// the memory price of real ones. Match Heightmap sets the terrain to the heightmap's density along X.
+// the memory price of real ones. Match Heightmap sets the terrain to the heightmap's density along X,
+// clamped to Terrain::kMinSamplesPerMeter.
 void AddDensityNotice(UIElement* content, const InspectorContext& ctx, const Terrain::HeightfieldData& decoded,
                       const Components::Terrain& terrain)
 {
     if (decoded.GetWidth() < 2 || terrain.SizeX <= 0.0f)
         return;
     const float32 heightmapDensity = static_cast<float32>(decoded.GetWidth() - 1) / terrain.SizeX;
-    if (terrain.SamplesPerMeter <= heightmapDensity * (1.0f + static_cast<float32>(kShapeTolerance)))
+    const float32 targetDensity = Terrain::ClampSamplesPerMeter(heightmapDensity);
+    if (terrain.SamplesPerMeter <= targetDensity * (1.0f + static_cast<float32>(kShapeTolerance)))
         return;
 
     const uint64 asSet =
         TerrainECS::DeriveTerrainSizingPlan(terrain.SizeX, terrain.SizeZ, terrain.SamplesPerMeter).PredictedVramBytes;
     const uint64 matched =
-        TerrainECS::DeriveTerrainSizingPlan(terrain.SizeX, terrain.SizeZ, heightmapDensity).PredictedVramBytes;
-    char numbers[96];
-    std::snprintf(numbers, sizeof(numbers), "%.1fx finer than the heightmap (%.3g per meter along X)",
-                  terrain.SamplesPerMeter / heightmapDensity, heightmapDensity);
-    auto notice = std::make_unique<EditorUI::InspectorNotice>(
-        std::string("Samples Per Meter is ") + numbers + ": " + FormatMebibytes(asSet) +
-            " of terrain maps where the heightmap's own density needs " + FormatMebibytes(matched) + ".",
-        EditorUI::InspectorNotice::Kind::Information);
-    notice->SetAction("Match Heightmap", "Sets Samples Per Meter to the heightmap's density.",
+        TerrainECS::DeriveTerrainSizingPlan(terrain.SizeX, terrain.SizeZ, targetDensity).PredictedVramBytes;
+    const bool clampedToMinimum = heightmapDensity < Terrain::kMinSamplesPerMeter;
+    // The ratio reads "250.0x"; the heightmap's density keeps 3 significant digits, "0.004".
+    constexpr int kRatioDecimals = 1;
+    constexpr int kDensityDigits = 3;
+    const std::string minimumText = FormatFloat(Terrain::kMinSamplesPerMeter);
+    const std::string clampSuffix =
+        clampedToMinimum ? std::format("; Match Heightmap sets the {} minimum", minimumText) : std::string{};
+    const std::string message = std::format(
+        "Samples Per Meter is {}x finer than the heightmap ({} per meter along X{}): {} of terrain maps "
+        "where the heightmap's own density needs {}.",
+        FormatFixedPlaces(terrain.SamplesPerMeter / heightmapDensity, kRatioDecimals),
+        FormatFloat(heightmapDensity, kDensityDigits), clampSuffix, FormatMebibytes(asSet),
+        FormatMebibytes(matched));
+    auto notice = std::make_unique<EditorUI::InspectorNotice>(message, EditorUI::InspectorNotice::Kind::Information);
+    const std::string actionTooltip = clampedToMinimum
+        ? std::format("Sets Samples Per Meter to the {} minimum.", minimumText)
+        : "Sets Samples Per Meter to the heightmap's density.";
+    notice->SetAction("Match Heightmap", actionTooltip,
                       [w = ctx.World, e = ctx.Entity, n = ctx.ChangeNotifications, undo = ctx.Undo,
-                       requestRefresh = ctx.RequestInspectorRefresh, heightmapDensity]
+                       requestRefresh = ctx.RequestInspectorRefresh, targetDensity]
                       {
                           CommitComponentWithUndo<Components::Terrain>(
                               w, e, n, undo, "Match Terrain To Heightmap",
-                              [heightmapDensity](Components::Terrain& u) { u.SamplesPerMeter = heightmapDensity; });
+                              [targetDensity](Components::Terrain& updated) { updated.SamplesPerMeter = targetDensity; });
                           if (requestRefresh)
                               requestRefresh();
                       });
@@ -439,7 +458,7 @@ SkippedReliefVolume FindSkippedReliefVolume(ECS::World& world)
             if (volume.Shape != Components::TerrainVolumeShape::Global ||
                 noise.Mode != Components::TerrainNoiseMode::Generated)
                 return;
-            if (skipped.Entity.IsValid() && skipped.Entity.index < entity.index)
+            if (skipped.Entity.IsValid() && skipped.Entity.Index < entity.Index)
                 return;
             skipped = {entity, SkippedReliefReason(world, entity, noise)};
         });
@@ -460,7 +479,8 @@ void AddSelectVolumeAction(EditorUI::InspectorNotice& notice, const ReliefLineCo
 void AddReliefSourceLine(UIElement& host, const ReliefLineContext& relief)
 {
     ECS::World& world = *relief.World;
-    const ECS::EntityHandle source = TerrainECS::FindGeneratedNoiseVolume(world);
+    const ECS::EntityHandle source =
+        TerrainECS::FindGeneratedNoiseVolume(world, TerrainECS::GeneratedNoiseCandidates::SwitchedOn);
     if (source.IsValid())
     {
         const auto* noise = world.GetComponent<Components::TerrainNoiseEffect>(source);
