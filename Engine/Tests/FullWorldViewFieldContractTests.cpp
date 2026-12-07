@@ -136,10 +136,8 @@ TEST(FullWorldViewFieldContract, NoShaderSourceNamesARemovedViewField)
         EXPECT_FALSE(std::regex_search(source, kFullWorldViewField))
             << file.string() << " names a removed view field";
         if (!IsStandaloneCameraBlock(file))
-        {
             EXPECT_FALSE(std::regex_search(source, cameraFieldRead))
                 << file.string() << " reads a removed camera block field";
-        }
     }
 }
 

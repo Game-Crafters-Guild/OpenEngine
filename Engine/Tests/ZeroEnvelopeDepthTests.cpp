@@ -742,10 +742,8 @@ class ZeroEnvelopeDepth : public ::testing::TestWithParam<GraphicsAPI>
             << counts.Dropped << " of " << counts.Covered
             << " pixels the prepass wrote failed the colour pass's depth test (holes)";
         if (masked)
-        {
             EXPECT_TRUE(counts.CountedOnEqual)
                 << "the counted Mask frame could draw with the nearer-or-equal pipeline: the Equal one was not built";
-        }
         device->Shutdown();
     }
 };

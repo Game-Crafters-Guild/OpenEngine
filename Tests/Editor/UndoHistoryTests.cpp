@@ -241,9 +241,7 @@ TEST(UndoHistory, ReplayingDoesNotRecordNewCommands)
     const std::function<void(EditChangeKind)> observe = [&history](EditChangeKind kind)
     {
         if (kind == EditChangeKind::UndoRedo)
-        {
             EXPECT_FALSE(static_cast<bool>(history.BeginInteractiveEdit("Recursive", {})));
-        }
     };
     IntegerState state{&value};
     state.Observe = &observe;
@@ -470,9 +468,7 @@ TEST(UndoHistory, ObserversSeeOnlyTheCompletedTraversal)
     const std::function<void(EditChangeKind)> observe = [&first, &second](EditChangeKind kind)
     {
         if (kind == EditChangeKind::UndoRedo)
-        {
             EXPECT_EQ(first, second);
-        }
     };
     IntegerState state{&first};
     state.Observe = &observe;

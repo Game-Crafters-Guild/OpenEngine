@@ -620,6 +620,9 @@ if(WIN32)
 	include(cmake/TestProcessFaultReport.cmake)
 endif()
 
+# GCC: no -Wdangling-else in test executables, where a gtest assertion is often the body of an if without braces.
+include(cmake/TestWarnings.cmake)
+
 # ge_windows_export_all_symbols: the export step of the shared libraries that export every symbol.
 include(cmake/WindowsExportAllSymbols.cmake)
 

@@ -292,9 +292,7 @@ bool CreateBatchFromWorldPath(World& world, EntityHandle)
     EntityRemap remap;
     const CloneResult result = world.CreateBatchFromWorld(source, plan, remap);
     if (result != CloneResult::Created)
-    {
         EXPECT_EQ(result, CloneResult::NoRoom) << "a clone past the limit gave another cause";
-    }
     return result == CloneResult::Created;
 }
 

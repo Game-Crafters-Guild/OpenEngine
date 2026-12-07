@@ -654,9 +654,7 @@ TEST_P(AssetDecodeInputReadCacheTest, ASourceThatChangedAfterALoadCooksAgain)
     ASSERT_EQ(CookedArtifacts().size(), 1u);
     const size_t records = m_Manager->GetRegistry().GetSnapshotRecordCount("project");
     if (GetParam() == ProjectCache::Player)
-    {
         EXPECT_EQ(records, 1u) << "the Player session kept no record of the source";
-    }
 
     for (const uint32 size : {32u, 16u})
     {
@@ -670,10 +668,8 @@ TEST_P(AssetDecodeInputReadCacheTest, ASourceThatChangedAfterALoadCooksAgain)
     }
     EXPECT_EQ(m_Manager->GetRegistry().GetSnapshotRecordCount("project"), records);
     if (GetParam() == ProjectCache::Player)
-    {
         EXPECT_TRUE(m_Manager->GetRegistry().ProjectSourcePinned()->RefreshedFingerprintRows.empty())
             << "a source without a cache queued a row that nothing writes";
-    }
 }
 
 INSTANTIATE_TEST_SUITE_P(ProjectCaches, AssetDecodeInputReadCacheTest,

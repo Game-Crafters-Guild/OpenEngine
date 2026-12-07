@@ -607,14 +607,10 @@ TEST_F(NavigationAgentStepTest, AnAgentThatASimulationSystemMovesByItsTransformS
         RunFrame(144.0f);
         const auto* state = agent.Get<Components::NavigationAgentState>();
         if (clock.GetTick() > 40)
-        {
             EXPECT_GT(state->StepPosition.Z, 10.0) << "step " << clock.GetTick() << " put the walker back";
-        }
         if (clock.GetTick() > 41)
-        {
             EXPECT_GT(agent.Get<Components::WorldTransform>()->Position.Z, 10.0)
                 << "step " << clock.GetTick() << " drew the walker at its old place";
-        }
     }
 }
 

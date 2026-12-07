@@ -470,9 +470,7 @@ struct IblBakeFrames
           Frame(f.Device, &Persistent, &Transient, &Ring)
     {
         if (!Ibl.IsInitialized())
-        {
             EXPECT_TRUE(Ibl.Initialize(f.Device));
-        }
         Readback = &f.Rs->EnsureFeature<IrradianceReadbackFeature>();
         Instance.SetBlueprint(f.Blueprint());
     }
@@ -1108,14 +1106,10 @@ TEST(RenderPipelineDeclareTests, EveryAtmospherePlanetComputesTheSkyIrradianceTa
         EXPECT_FALSE(HasKeyword(run.FirstWorldKeywords, MaterialKeyword::SkyLightSphere)) << planet;
         EXPECT_FALSE(HasKeyword(run.FirstWorldKeywords, MaterialKeyword::SkyLightFlatHeight)) << planet;
         if (!spherical)
-        {
             EXPECT_FALSE(HasKeyword(run.LastWorldKeywords, MaterialKeyword::SkyLightSphere)) << planet;
-        }
         EXPECT_EQ(HasKeyword(run.LastWorldKeywords, MaterialKeyword::SkyLightFlatHeight), !spherical) << planet;
         if (!spherical)
-        {
             EXPECT_EQ(run.LastScale.SeaLevelY, 0.0f) << "the flat planet's sea level";
-        }
         f.Down();
     }
 }

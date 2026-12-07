@@ -272,10 +272,8 @@ void FarRepresentationGpu::MeasureCrown(const FarFormFile& file, MeshGPUHandle c
         ASSERT_TRUE(mesh.Rendered) << "the mesh crown did not draw within the frame limit, sun "
                                    << kCrownSuns[sun].Name;
         if (shadows.ChecksCardCast)
-        {
             ASSERT_TRUE(CascadeHoldsCasterAt(far, LitQuadSphereCenter()))
                 << "no cascade holds the far row's card at the crown's center, sun " << kCrownSuns[sun].Name;
-        }
         if (shadows.Casts)
             RecordProperty(label + "Cascade0Texel" + kCrownSuns[sun].Name,
                            std::format("resolution {}, mesh {:.1f} mm, far {:.1f} mm", mesh.ShadowResolution,
@@ -1317,14 +1315,10 @@ void FarRepresentationGpu::MeasureCanopyStates(const FarFormFile& file, MeshGPUH
             ASSERT_TRUE(frames.Rendered) << name << " did not draw within the frame limit";
             ASSERT_EQ(frames.ShadowResolution, setting.Resolution) << name << ": the cascades kept another resolution";
             if (setting.TexelOverScreenPixel)
-            {
                 ASSERT_GE(frames.Cascade0Texel, kCrownScreenPixel)
                     << name << ": cascade 0's texel is under one screen pixel at the crown";
-            }
             if (kind != CanopyState::MeshUnderMesh)
-            {
                 ASSERT_TRUE(CascadeHoldsCasterAt(frames, center)) << name << ": no cascade holds a caster at the crown";
-            }
             uint32 statePixels = 0;
             states.Shadowed[state][sun] = CrownLuminance(frames, statePixels);
             ASSERT_GT(statePixels, 0u) << name << " shows no crown pixel";

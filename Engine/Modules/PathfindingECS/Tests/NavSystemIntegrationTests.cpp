@@ -2789,9 +2789,7 @@ void NavCorridorTest::RunWalkersThatMustNotRestInsideEachOther(NavigationPathfin
                                     << " rest inside each other " << most << " steps in a row, to step " << mostEnd
                                     << "; closest at rest " << closestAtRest << " m";
     if (mustArrive)
-    {
         EXPECT_EQ(arrived, count) << arrived << " of " << count << " arrived in 30 s";
-    }
     for (ECS::Entity& agent : agents)
         agent.Destroy();
     gridEntity.Destroy();

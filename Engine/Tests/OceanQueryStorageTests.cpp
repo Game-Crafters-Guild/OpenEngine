@@ -835,9 +835,7 @@ TEST(OceanQueryStorageTests, ABodyWhoseGPUResultIsLateBehindOtherRequestsReadsGP
             body.Step(frame);
             provider.Update();
             if (frame == kQueueFrame)
-            {
                 EXPECT_EQ(OceanGPUQueryTestAccess::WaitingCount(query), 2u) << "requests of the queue frame";
-            }
             render.Render(frame);
         }
         EXPECT_GE(body.GPUReads() + kStepsWithoutGPUResult, body.Steps())
@@ -866,9 +864,7 @@ TEST(OceanQueryStorageTests, ABodyQueuesNoGPURequestBehindRequestsThatWaitFromAF
         body.Step(frame);
         provider.Update();
         if (frame == kStepFrame)
-        {
             EXPECT_EQ(OceanGPUQueryTestAccess::WaitingCount(query), kOtherBodies - 1u) << "requests after the step";
-        }
         render.Render(frame);
     }
 }

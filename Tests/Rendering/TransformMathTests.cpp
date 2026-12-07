@@ -1461,9 +1461,7 @@ TEST(TransformMathTests, Hierarchy_LatePassReadsNoRowWhenARootMovedOnlyBeforeThe
     late.Update(world, 0.0f);
 
     if (ECS::ChangeFilter::Enabled())
-    {
         EXPECT_EQ(hierarchy.GetLastLateReadCount(), 0u) << "the flat pass's stamps opened the late pass";
-    }
     EXPECT_DOUBLE_EQ(chain.grandchild.Get<WorldTransform>()->Position.Y, 8.0);
 }
 

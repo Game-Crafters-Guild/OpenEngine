@@ -331,9 +331,7 @@ void ExpectTheLateScopeWasCorrectAndLeftNoState(const LateScopeResult& result)
     EXPECT_TRUE(result.Correct.load());
     // After the sentinel: the heap frame, the array and the vector's storage.
     if (result.ServedFromTheHeap.load())
-    {
         EXPECT_EQ(result.HeapAllocations.load(), 3u);
-    }
     EXPECT_FALSE(FindScratchOf(result.ThreadId.load()).has_value()) << "the thread's scratch state outlived the thread";
 }
 } // namespace

@@ -2482,9 +2482,7 @@ static void ExpectUnregisterDuringStartupScanStands(bool derivedIdentity, bool d
     ASSERT_FALSE(guid.IsNull());
     std::error_code ec;
     if (deleteFile)
-    {
         ASSERT_TRUE(fs::remove(assetPath, ec)) << ec.message();
-    }
     ASSERT_TRUE(reg.TryUnregisterAssetByPath(assetPath));
 
     project.ReleaseAndWait();
@@ -2498,9 +2496,7 @@ static void ExpectUnregisterDuringStartupScanStands(bool derivedIdentity, bool d
     EXPECT_EQ(std::any_of(missing.begin(), missing.end(), [&](const auto& mi) { return mi.guid == guid; }), deleteFile)
         << "the missing-asset list does not follow the disk";
     if (!derivedIdentity)
-    {
         EXPECT_TRUE(StoreRecordIsMissing(reg, guid)) << "the asset database lost the tombstone";
-    }
     if (!deleteFile)
     {
         auto rescan = reg.ScanDirectoryAsync(assetPath.parent_path(), true);
@@ -2576,9 +2572,7 @@ static void ExpectUnregisterBeforeTheCommitsStoreWritesStands(bool derivedIdenti
     EXPECT_TRUE(std::any_of(missing.begin(), missing.end(), [&](const auto& mi) { return mi.guid == guid; }))
         << "the cache lost the tombstone";
     if (!derivedIdentity)
-    {
         EXPECT_TRUE(StoreRecordIsMissing(reg, guid)) << "the asset database lost the tombstone";
-    }
 }
 
 // A rename between a scan commit's first path check and its store writes leaves the asset live at its new

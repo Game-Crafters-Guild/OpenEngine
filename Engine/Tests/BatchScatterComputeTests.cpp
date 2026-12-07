@@ -2302,10 +2302,8 @@ TEST_P(BatchScatterComputeTest, LevelPolicyRecordsStayByteIdentical)
                 row.lodThreshold[level], ((row.lodFlags >> level) & 1u) != 0u,
                 tight ? lod.sseThresholdToCoverageTight : lod.sseThresholdToCoverage, row.lodSseScaleCeil, prevEff);
             if (prevEff > 0.0f)
-            {
                 EXPECT_GT(std::abs(biased * row.lodCoverageScale / prevEff - 1.0), 1e-3)
                     << "instance " << instanceId << " level " << level;
-            }
         }
     }
 
@@ -5062,10 +5060,8 @@ void ExpectSliceLevelInputsClearOfSwitchPoints(const SliceLevelCase& slice, cons
     const double biased = slice.lod.projection.Coverage(instance.boundingRadius, distance) *
                           std::exp2(instance.lodBias + slice.lod.lodBiasGlobal);
     if (slice.lod.smallCullCoverage > 0.0f)
-    {
         EXPECT_GT(std::abs(biased / slice.lod.smallCullCoverage - 1.0), 1e-3)
             << "slice " << int(slice.cascade) << " instance " << instanceIndex;
-    }
     const bool tight = (mesh.lodFlags & kGPUMeshLodTightClassBit) != 0u;
     float prevEff = Rendering::kLodEffNone;
     for (uint32_t level = 0u; level < mesh.lodCount; ++level)
@@ -5075,10 +5071,8 @@ void ExpectSliceLevelInputsClearOfSwitchPoints(const SliceLevelCase& slice, cons
             tight ? slice.lod.sseThresholdToCoverageTight : slice.lod.sseThresholdToCoverage, mesh.lodSseScaleCeil,
             prevEff);
         if (prevEff > 0.0f)
-        {
             EXPECT_GT(std::abs(biased * mesh.lodCoverageScale / prevEff - 1.0), 1e-3)
                 << "slice " << int(slice.cascade) << " instance " << instanceIndex << " level " << level;
-        }
     }
 }
 

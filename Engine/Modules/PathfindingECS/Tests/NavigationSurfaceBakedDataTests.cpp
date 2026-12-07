@@ -215,9 +215,7 @@ TEST_F(NavigationSurfaceBakedDataTest, AReopenedSceneLoadsItsTilesWithoutABake)
     EXPECT_LT(startLine, lines.size()) << "expected start log to say the tiles load from saved data";
     EXPECT_LT(finishLine, lines.size()) << "expected completion log";
     if (startLine < lines.size() && finishLine < lines.size())
-    {
         EXPECT_LT(startLine, finishLine);
-    }
     EXPECT_EQ(TileCount(*reopened, surface), TileCount(*baked, bakedSurface));
     std::vector<uint8> resaved;
     ASSERT_TRUE(Navigation::WriteBakedSurface(*reopened, surface.GetHandle(), resaved));

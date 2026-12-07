@@ -888,10 +888,8 @@ TEST(PageCacheResidency, AFullCacheEvictsOnlyAsManyPagesAsNearerWantsUnderUpload
                     << "the 1 m page lost its slot on step " << step;
                 // Under a 1-assign budget, the second want still evicts on step 1 while the first slot waits.
                 if (maxAssigns == 1u && step == 1u)
-                {
                     EXPECT_EQ(cache.SlotOf(wants[1].Page()), PageStreaming::kNoResidentSlot)
                         << "the second want stalled behind the first want's quarantined slot";
-                }
             }
             EXPECT_EQ(cache.Counts().ReleasedTotal - releasedBefore, 2u);
             EXPECT_EQ(cache.Counts().PlacedTotal - placedBefore, 2u);

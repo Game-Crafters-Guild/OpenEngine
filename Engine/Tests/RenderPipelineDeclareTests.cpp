@@ -1593,9 +1593,7 @@ TEST(RenderPipelineDeclareTests, ASkippedStageThreadsItsInputThroughWithoutAlloc
             frame.Execute();
             device->WaitForIdle();
             if (frameIndex >= 1 && Memory::Testing::kEngineAllocationsCounted)
-            {
                 EXPECT_EQ(requests, 0u) << "frame " << frameIndex << ": a warm Declare";
-            }
         }
         rs.Shutdown();
         if (!Memory::Testing::kEngineAllocationsCounted)
@@ -5970,9 +5968,7 @@ struct ShadowReceiverReduceProbeNode final : IRenderPipelineNode
     {
         auto& feature = d.Services.EnsureFeature<ShadowMapRenderFeature>();
         if (!feature.IsInitialized())
-        {
             ASSERT_TRUE(feature.Initialize(d.Services.GetDevice(), CascadedShadowConfig{}));
-        }
         const Memory::AllocationCountScope reduce(Memory::CountWindow::ThisThread);
         s_Reduce->DeclareForView(d, feature, s_Camera, 0.1f, 100.0f, false, Mathematics::Vector3{0.0f, -1.0f, 0.0f},
                                  100.0f);
@@ -11476,9 +11472,7 @@ TEST(RenderPipelineDeclareTests, FinalColorIsARenderTargetInEveryAntiAliasingMod
                 stageDeclared |= c.StagePass != nullptr && name.ends_with(std::string(".") + c.StagePass);
             }
             if (c.StagePass != nullptr)
-            {
                 ASSERT_TRUE(stageDeclared) << "the mode's stage must declare, or the checks below prove nothing";
-            }
             EXPECT_FALSE(copyDeclared) << "FinalCopy must elide: no mode adds a copy pass";
 
             const RenderGraph::RGTexture finalColor = instance.GetOutputRG(f.View, "FinalColor");
@@ -11962,10 +11956,8 @@ TEST(RenderPipelineDeclareTests, ShippedPostChainExtentsMatchTheOutputBasis)
         if (basis == "resolve")
             chain.push_back(name);
         if (basis == "output")
-        {
             EXPECT_EQ(name, crossing.at("output").get<std::string>())
                 << "only the crossing's own output declares \"output\"; the chain after it declares \"resolve\"";
-        }
     }
     ASSERT_FALSE(chain.empty());
 
@@ -14878,10 +14870,8 @@ TEST(RenderPipelineDeclareTests, GrassPlacementGateAsksForNoMemoryOnAWarmVisit)
             const RenderGraph::RGTexture color = DeclareGrassViewFrame(fixture, instance, frame, view, frameIndex);
             lastSlot = fixture.Device->GetFrameIndex();
             if (frameIndex + 1u == frameCount)
-            {
                 ASSERT_EQ(RGQuery::FindDeclared(frame.Graph(), RGQuery::Family{"Place"}), RenderGraph::kInvalidId)
                     << "control: the last frame repeats a settled visit, so its placement is elided";
-            }
             ExecuteGrassViewFrame(fixture, frame, color);
         }
 
@@ -16483,9 +16473,7 @@ void ExpectTheOcclusionPyramidBuildIsValid(uint32_t width, uint32_t height, uint
         EXPECT_EQ(first.PyramidBuilt, oneSampleDepth);
         EXPECT_EQ(first.DepthResolvedSamples, oneSampleDepth ? 1u : 0u);
         if (oneSampleDepth)
-        {
             EXPECT_EQ(first.PyramidWidth, width);
-        }
         device->WaitForIdle();
         frames.Rs.Shutdown();
     }
@@ -18691,10 +18679,8 @@ TEST(RenderPipelineDeclareTests, APausedMsaaViewFromBootWarmsTheAlphaGrassPipeli
         {
             EXPECT_NE(liveCmds[drawIndex].Material, nullptr) << "draw " << drawIndex;
             if (liveCmds[drawIndex].Material != nullptr)
-            {
                 EXPECT_EQ(liveCmds[drawIndex].Material->GetName(), "Terrain/GrassA2C")
                     << "draw " << drawIndex << ": the live frame must draw with the warmed MSAA A2C material";
-            }
             const Rendering::GraphicsPipelineDesc* desc =
                 f.Device->LookupGraphicsPipeline(liveCmds[drawIndex].InternedPipeline);
             EXPECT_TRUE(desc && desc->ColorBlend.alphaToCoverageEnable)
@@ -28227,9 +28213,7 @@ InBandBakeOutput BakeInBandScene(HeightBakeHarness& harness, const InBandScene& 
     std::vector<TerrainECS::SurfaceRuleConditionGpu> gpuConditions;
     EXPECT_TRUE(TerrainECS::PackSurfaceRulesForGpuSplat({area}, gpuRules, gpuConditions));
     if (!gpuRules.empty())
-    {
         EXPECT_EQ(gpuRules.front().HasOwnFrame, useOwnFrame ? 1u : 0u);
-    }
 
     auto push = HeightBakeHarness::FullTilePush(static_cast<float>(scene.Origin.X), static_cast<float>(scene.Origin.Z),
                                                 scene.TileSize, 50.0f, static_cast<uint32>(rows.size()));
@@ -30736,9 +30720,7 @@ TEST(RenderPipelineDeclareTests, FogReadsTheIrradianceCubeAlongTheSkyBakeEyesUp)
     SetHeightedFog(f);
     auto& ibl = f.Rs->EnsureFeature<ImageBasedLightingFeature>();
     if (!ibl.IsInitialized())
-    {
         ASSERT_TRUE(ibl.Initialize(f.Device));
-    }
     RenderPipelineInstance instance(*f.Rs, f.Registry);
     instance.SetBlueprint(f.MakeBlueprint());
     FramePools pools(f.Device);

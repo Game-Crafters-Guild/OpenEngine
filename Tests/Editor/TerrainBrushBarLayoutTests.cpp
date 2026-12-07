@@ -399,9 +399,7 @@ TEST(TerrainBrushBarLayout, AtEachPaneWidthTheBarFitsItsColumnWithWholeGroupsOrI
         EXPECT_GE(plate->GetLayoutY(), paneTop - kTolerancePx) << "pane " << width;
         ExpectInside(*plate, *plate, width);
         if (width >= kNarrowestBarPane)
-        {
             EXPECT_FALSE(state) << "pane " << width << ": a pane this wide shows the state, not the bar";
-        }
         if (state)
             continue;
         // The bar's forms show in the host's column, which keeps the gizmo's reach on both sides.
@@ -422,9 +420,7 @@ TEST(TerrainBrushBarLayout, AtEachPaneWidthTheBarFitsItsColumnWithWholeGroupsOrI
         EXPECT_LE(rows.size(), static_cast<size_t>(TerrainBrushBar::kMaxLines)) << "pane " << width;
 
         if (width == kPaneWidths.front())
-        {
             EXPECT_FALSE(Hidden(*intoCaption)) << "the default pane drops the word Into";
-        }
     }
     EXPECT_FALSE(Hidden(*pane.Bar)) << "the dock's narrowest pane hides the plate";
 }
@@ -527,9 +523,7 @@ TEST(TerrainBrushBarLayout, ThePlateKeepsClearOfThePanesOtherControlsAtEachHeigh
                                                   std::to_string(static_cast<int>(corner)) + (rulers ? ", rulers" : "") +
                                                   (fps ? ", FPS" : "");
                         if (width >= 260.0f)
-                        {
                             EXPECT_FALSE(Hidden(*pane.Bar)) << where << ": the plate hides";
-                        }
                         if (Hidden(*pane.Bar))
                             continue;
                         const Rect box = BoxOf(*plate);
@@ -612,10 +606,8 @@ void ExpectNarrowingNeverShowsMoreParts(BarInPane& pane, float widest)
             << "pane " << width << ": the plate moved up as the pane narrowed: " << Where(pane);
         previousTop = top;
         if (!pane.StateText().empty())
-        {
             EXPECT_LE(plate->GetLayoutWidth(), state->GetLayoutWidth() + kStateChromePx + 1.0f)
                 << "pane " << width << ": the plate is wider than its state line";
-        }
     }
 }
 } // namespace
@@ -700,9 +692,7 @@ TEST(TerrainBrushBarLayout, AWrappedBarIsAsWideAsItsWidestLine)
         int lines = 0;
         const float widest = WidestLine(*plate, lines);
         if (width == kWiderPane)
-        {
             EXPECT_EQ(lines, 1) << "the widened pane keeps the bar on the lines of the narrower one";
-        }
         if (lines < 2)
             continue;
         EXPECT_LE(plate->GetLayoutWidth(), widest + kPlateChromePx + 1.0f)
@@ -1305,9 +1295,7 @@ void ExpectThePickShowsNoUnjudgedForm(BarInPane& pane, const std::string& settle
         const std::string at = when + ", frame " + std::to_string(frame) + " after the pick";
         ExpectWholeForm(pane, at);
         if (frame >= kFirstFrameShown)
-        {
             EXPECT_EQ(Where(pane), settled) << at;
-        }
     }
 }
 } // namespace

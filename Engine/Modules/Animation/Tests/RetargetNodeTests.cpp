@@ -1176,10 +1176,8 @@ TEST(RetargetNodeTests, KnownAnswer_ThumbBaseAtTheHand_HandRecordsFingersWithout
             EXPECT_EQ(row.HandTurnSource, HandTurn::Fingers) << "across " << across;
             for (const HumanoidBoneMapping& ref : noThumbs.BoneMap())
                 if (ref.Canonical == row.Canonical)
-                {
                     EXPECT_NEAR(std::abs(glm::dot(row.RetargetPoseRotation.GetGLM(), ref.RetargetPoseRotation.GetGLM())), 1.0f, 1e-6f)
                         << "across " << across;
-                }
         }
     }
 }

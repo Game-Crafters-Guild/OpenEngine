@@ -582,9 +582,7 @@ TEST(AiScriptTaskTests, OneBatchCallsExitsThenEntersThenTicksByTaskThenEntity)
     {
         const Invocation& invocation = g_Invocations[index];
         if (index > 0 && g_Invocations[index - 1].Tick == invocation.Tick)
-        {
             EXPECT_LT(BatchOrderOf(g_Invocations[index - 1]), BatchOrderOf(invocation)) << "invocation " << index;
-        }
         if (index == 0 || g_Invocations[index - 1].Tick != invocation.Tick)
             kindsOfTick.clear();
         kindsOfTick += invocation.Kind;

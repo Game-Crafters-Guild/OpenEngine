@@ -749,13 +749,9 @@ TEST(OceanCombineParamsBlock, ReflectedBlockMatchesTheUploadedStruct)
     {
         EXPECT_EQ(member.Offset, cursor) << member.Name;
         if (member.Name == "uCascadeOriginScale")
-        {
             EXPECT_EQ(member.Offset, offsetof(OceanCombineParamsGPU, Cascade));
-        }
         if (member.Name == "uPatternOffsetX")
-        {
             EXPECT_EQ(member.Offset, offsetof(OceanCombineParamsGPU, PatternOffsetX));
-        }
         cursor += member.Size;
     }
     EXPECT_EQ(cursor, sizeof(OceanCombineParamsGPU));

@@ -428,14 +428,10 @@ TEST(TextureAlphaCoverage, ASparseLeafCardHoldsTheNearestSampledShareAtTheSmalle
                   << " kept=" << kept << '\n';
         EXPECT_LE(std::abs(kept - share), std::abs(plain - share) + 1e-12);
         if (share * corrected[level].Width * corrected[level].Height >= kRoomyLevelTexels)
-        {
             EXPECT_NEAR(kept, share, kShareTolerance * share);
-        }
         if (kept > plain)
-        {
             EXPECT_LT(SampledAlphaCoverage(OneCodeLower(corrected[level]), kCutoff), kept)
                 << "a smaller scale reaches the same coverage";
-        }
     }
 }
 

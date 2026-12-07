@@ -1452,9 +1452,7 @@ TEST(TerrainStreamedBake, AnUpdateThatCanStartNoRemakeScansNoWaitingTile)
         if (counts.TilesScanned > 0)
             ++scanningUpdates;
         if (counts.JobsStarted == 0)
-        {
             EXPECT_EQ(counts.TilesScanned, 0u) << "update " << update << " scanned the waiting tiles and started no job";
-        }
     }
     EXPECT_TRUE(BothTilesTookTheirNormal(scene));
     EXPECT_EQ(scanningUpdates, 1u) << "the scan that starts both jobs";

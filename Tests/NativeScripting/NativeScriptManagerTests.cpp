@@ -1392,11 +1392,9 @@ TEST(NativeScriptManager, AProjectWithScriptSourcesAndNoBuiltModuleIsToldSo)
         const std::string told = GameEngine::TestLog::FirstLineContaining(lines, "has native script sources and no built module");
         EXPECT_EQ(!told.empty(), hasSources) << GameEngine::PathToUtf8(root);
         if (hasSources)
-        {
             EXPECT_NE(told.find("Open the project in a " + std::string(ns::EngineBuildConfiguration()) + " editor"),
                       std::string::npos)
                 << "the line does not say how to build the scripts: " << told;
-        }
         EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "(no native scripts)"), hasSources ? 0u : 1u)
             << GameEngine::PathToUtf8(root);
     }

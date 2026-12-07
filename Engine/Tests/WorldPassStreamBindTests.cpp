@@ -569,9 +569,7 @@ void ExpectAllStreamBinds(const FrameRecordLog& log, const MeshGPUEntryBindings&
     EXPECT_EQ(log.CountBinding(VertexBinding::Tangent, bindings.tangentVB), expectedBindCount);
     EXPECT_EQ(log.CountSlot(VertexBinding::Color), expectColorBound ? expectedBindCount : 0u);
     if (expectColorBound)
-    {
         EXPECT_EQ(log.CountBinding(VertexBinding::Color, bindings.colorVB), expectedBindCount);
-    }
     EXPECT_EQ(log.CountBinding(VertexBinding::UV1, bindings.uv1VB), expectedBindCount);
     EXPECT_EQ(log.CountBinding(VertexBinding::Joints, bindings.jointsVB), expectedBindCount);
     EXPECT_EQ(log.CountBinding(VertexBinding::Weights, bindings.weightsVB), expectedBindCount);
@@ -593,9 +591,7 @@ void ExpectDepthStreamBinds(const FrameRecordLog& log, const MeshGPUEntryBinding
     EXPECT_EQ(log.CountSlot(VertexBinding::Tangent), 0u);
     EXPECT_EQ(log.CountSlot(VertexBinding::Color), expectColorBound ? expectedBindCount : 0u);
     if (expectColorBound)
-    {
         EXPECT_EQ(log.CountBinding(VertexBinding::Color, bindings.colorVB), expectedBindCount);
-    }
     EXPECT_EQ(log.CountSlot(VertexBinding::UV1), 0u);
     EXPECT_EQ(log.CountSlot(VertexBinding::Joints), expectSkinned8Bound ? expectedBindCount : 0u);
     EXPECT_EQ(log.CountSlot(VertexBinding::Weights), expectSkinned8Bound ? expectedBindCount : 0u);

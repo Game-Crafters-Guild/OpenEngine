@@ -503,9 +503,7 @@ void AssertValueGlyphsFitBox(const MonitorsPanelFixture& fixture,
         << context << ": value right edge is not aligned to its container content edge";
 
     if (!expectedText.empty())
-    {
         EXPECT_EQ(valueLabel.GetText(), expectedText) << context;
-    }
 
     EXPECT_FALSE(valueLabel.WasLastRunEllipsized())
         << context << ": value \"" << valueLabel.GetText() << "\" must not be ellipsized";

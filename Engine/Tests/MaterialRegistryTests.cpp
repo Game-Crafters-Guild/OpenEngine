@@ -82,11 +82,9 @@ TEST(MaterialPrewarmVariantsTest, DepthHeadsCarryInstancedUnderAWorldPassWithout
     ASSERT_GT(std::count_if(keys.begin(), keys.end(), isDepthHead), 0);
     for (const auto& key : keys)
         if (isDepthHead(key))
-        {
             EXPECT_TRUE(HasKeyword(key.materialKeywords, MaterialKeyword::Instanced))
                 << "depth key 0x" << std::hex << static_cast<uint64_t>(key.materialKeywords)
                 << " draws without the instance fetch";
-        }
 }
 
 // A spherical planet's views draw the planet light (SkyLightSphere) or the plain light, so its world pass warms

@@ -46,9 +46,7 @@ TEST(BC4ExactEndpoints, TheExtremesOfEveryBlockDecodeExactly)
             const bool extreme = values[i] == *std::min_element(values.begin(), values.end()) ||
                                  values[i] == *std::max_element(values.begin(), values.end());
             if (extreme)
-            {
                 ASSERT_EQ(decoded[i], values[i]) << "trial " << trial << ", value " << i;
-            }
         }
     }
     Values constant{};
