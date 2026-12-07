@@ -16,6 +16,7 @@
 #include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Scripting/ScriptManager.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -228,8 +229,10 @@ TEST(AssetRootSeparation, EditorMountIsNonPersistentWhenRootsDiffer_NoProjectDbP
 
         AssetDatabase::AssetRecord rec{};
         ASSERT_TRUE(store.TryGetAsset(editorGuid, rec));
-        EXPECT_EQ(rec.path, "ui/theme.css");
-        EXPECT_EQ(store.LookupGuidByPath("ui/theme.css").value_or(GUID::Null()), editorGuid);
+        // The store keeps the key in the letter case of the platform's default volume.
+        const std::string themeKey = FoldPathCaseForCompare("UI/theme.css").generic_string();
+        EXPECT_EQ(rec.path, themeKey);
+        EXPECT_EQ(store.LookupGuidByPath(themeKey).value_or(GUID::Null()), editorGuid);
         auto it = rec.kv.find("testKey");
         ASSERT_TRUE(it != rec.kv.end());
         EXPECT_EQ(it->second, "testValue");
@@ -2037,7 +2040,7 @@ TEST(AssetRootSeparation, RegisterAssetMetadata_RoutesNonProjectPathToOwningSour
         ASSERT_TRUE(store.LoadFromFile(editorDb, &err)) << err;
         AssetDatabase::AssetRecord rec{};
         ASSERT_TRUE(store.TryGetAsset(md.Guid, rec));
-        EXPECT_EQ(rec.path, "ui/panel.css");
+        EXPECT_EQ(rec.path, FoldPathCaseForCompare("UI/panel.css").generic_string());
     }
 
     // The project store contains neither record — and no absolute-path
@@ -2618,6 +2621,14 @@ TEST(AssetRootSeparation, RegisterSource_CaseOnlyVariantRootResolvesToOneSource)
     ASSERT_TRUE(reg.RegisterAsset(onDiskAsset));
     const GUID viaOnDisk = reg.GetAssetGUID(onDiskAsset);
     ASSERT_FALSE(viaOnDisk.IsNull());
+    if (kDefaultVolumeLetterCase == PathLetterCase::Kept)
+    {
+        EXPECT_TRUE(reg.GetAssetGUID(variantAsset).IsNull()) << "a case-sensitive volume has no folder 'ASSETS'";
+        EXPECT_FALSE(reg.RegisterAsset(variantAsset));
+        reg.Shutdown();
+        fs::remove_all(root, ec);
+        return;
+    }
     EXPECT_EQ(reg.GetAssetGUID(variantAsset), viaOnDisk)
         << "a case-only spelling of the same file must resolve to one asset";
 
