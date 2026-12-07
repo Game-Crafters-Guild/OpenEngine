@@ -1123,6 +1123,7 @@ protected:
     fs::path m_Root;
     std::unique_ptr<HeadlessTestApplication> m_Application;
     std::unique_ptr<RuntimeHost> m_Host;
+    QuittingScript m_Script;
 };
 } // namespace
 
@@ -1139,8 +1140,7 @@ TEST_F(HeadlessRuntimeHost, RunsTheScheduleAndAScriptOnAFixedStepWithNoWindowOrD
     Engine::Renderer::RenderingLoop* loop = EngineCore::GetInstance().GetRenderingLoop();
     ASSERT_NE(loop, nullptr) << "the engine's schedule runs without render services";
     FrameCountingSystem* system = loop->GetSystemManager()->AddSystem<FrameCountingSystem>();
-    QuittingScript script;
-    ASSERT_TRUE(NativeScripting::RegisterUserSystem(&script));
+    ASSERT_TRUE(NativeScripting::RegisterUserSystem(&m_Script));
     ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
     ASSERT_NE(world, nullptr);
     NativeScripting::StartUserSystems(*world);
@@ -1152,8 +1152,8 @@ TEST_F(HeadlessRuntimeHost, RunsTheScheduleAndAScriptOnAFixedStepWithNoWindowOrD
 
     EXPECT_EQ(m_Application->GetFrameCount(), static_cast<uint64>(kHeadlessFrames))
         << "the script's quit ends the run after the frame it was asked in";
-    EXPECT_EQ(script.Updates, kHeadlessFrames);
-    EXPECT_EQ(script.PostSimulations, kHeadlessFrames) << "the schedule's native post-simulation hook runs every frame";
+    EXPECT_EQ(m_Script.Updates, kHeadlessFrames);
+    EXPECT_EQ(m_Script.PostSimulations, kHeadlessFrames) << "the schedule's native post-simulation hook runs every frame";
     EXPECT_EQ(system->Updates, kHeadlessFrames) << "the engine's schedule ticks every frame";
     EXPECT_EQ(world->GetSimulationClock().GetTick(), static_cast<uint64>(kHeadlessFrames))
         << "a headless frame at the step rate runs one simulation step";
