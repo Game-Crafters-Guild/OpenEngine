@@ -1025,7 +1025,7 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 // manager streams every tiled terrain, each through its own state.
                 if (!m_StreamingManager)
                 {
-                    auto* jobSystem = &EngineCore::GetInstance().GetJobSystem();
+                    auto* jobSystem = EngineCore::GetInstance().FindJobSystem();
                     m_StreamingManager = std::make_unique<TileStreamingManager>(jobSystem, m_StreamingConfig);
                 }
 
