@@ -4807,13 +4807,17 @@ TEST(AssetDbHardening, ResolvePathTargetReturnsRegisteredGuid)
     ASSERT_FALSE(texGuid.IsNull());
 
     EXPECT_EQ(reg.ResolvePathTarget("textures/grass.png"), texGuid);
-    // Path resolution is Unicode-case-folded across platforms (see
-    // PathNormalization), so mixed case authored in source files still
-    // resolves correctly.
-    EXPECT_EQ(reg.ResolvePathTarget("Textures/Grass.PNG"), texGuid);
-    // Backslashes get normalized to forward slashes by NormalizePathForMap,
-    // so a Windows-authored path also resolves.
-    EXPECT_EQ(reg.ResolvePathTarget("textures\\grass.png"), texGuid);
+    // Where the default volume ignores letter case, the map key folds case and backslashes, so other spellings
+    // resolve too. Elsewhere the parsers give '/' paths (NormalizeAuthoredPath) and a name keeps its case.
+    if (kDefaultVolumeLetterCase == PathLetterCase::Ignored)
+    {
+        EXPECT_EQ(reg.ResolvePathTarget("Textures/Grass.PNG"), texGuid);
+        EXPECT_EQ(reg.ResolvePathTarget("textures\\grass.png"), texGuid);
+    }
+    else
+    {
+        EXPECT_TRUE(reg.ResolvePathTarget("Textures/Grass.PNG").IsNull());
+    }
     EXPECT_TRUE(reg.ResolvePathTarget("textures/does-not-exist.png").IsNull());
     EXPECT_TRUE(reg.ResolvePathTarget("").IsNull());
 
