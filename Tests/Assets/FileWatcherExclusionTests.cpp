@@ -757,7 +757,7 @@ class FileWatcherLostEventsTest : public ::testing::Test
     bool WalkThatStopsAtItsFirstVisit(int& visits)
     {
         return m_Watcher.ForEachWatchedFile(
-            [this, &visits](const std::filesystem::path&, std::filesystem::file_time_type) {
+            [this, &visits](FileWatcher::PathTextView, std::filesystem::file_time_type) {
                 ++visits;
                 m_Watcher.RequestStop();
             });
@@ -1226,8 +1226,9 @@ class FileWatcherNoticeTest : public ::testing::Test
     {
         std::vector<std::string> visited;
         m_Watcher.ForEachWatchedFileUnder(folder, /*wholeSubtree=*/false,
-                                          [&visited](const std::filesystem::path& path, std::filesystem::file_time_type)
+                                          [&visited](FileWatcher::PathTextView text, std::filesystem::file_time_type)
                                           {
+                                              const std::filesystem::path path(text);
                                               if (visited.empty())
                                                   RemoveOtherFiles(path);
                                               visited.push_back(path.filename().string());
