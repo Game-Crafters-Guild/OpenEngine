@@ -22,6 +22,12 @@ struct StringHash {
     {
         return ankerl::unordered_dense::hash<std::string_view>{}(text);
     }
+
+    /// Wide keys, as the native text of a std::filesystem::path on Windows.
+    uint64_t operator()(std::wstring_view text) const noexcept
+    {
+        return ankerl::unordered_dense::hash<std::wstring_view>{}(text);
+    }
 };
 
 } // namespace GameEngine

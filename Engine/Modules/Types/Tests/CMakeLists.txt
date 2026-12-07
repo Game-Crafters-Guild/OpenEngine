@@ -34,6 +34,7 @@ add_executable(TypesTests
     ParseStrictDecimalTests.cpp
     PathUtilsTests.cpp
     StampedIdSetTests.cpp
+    StringHashTests.cpp
     StringUtilsTests.cpp
 )
 
