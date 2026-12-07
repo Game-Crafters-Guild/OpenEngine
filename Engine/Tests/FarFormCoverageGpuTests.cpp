@@ -718,8 +718,8 @@ TEST_F(FarRepresentationGpu, ABlockOfFarTreesFromAboveIsAsClosedAsItsMeshes)
     PrepareBenchForestTree(tree);
     if (HasFatalFailure())
         return;
-    constexpr int kBlockLow = -4;
-    constexpr int kBlockHigh = 5;
+    static constexpr int kBlockLow = -4;
+    static constexpr int kBlockHigh = 5;
     constexpr int kInnerLow = -2;
     constexpr int kInnerHigh = 3;
     const Vector<FarFrameRoot> roots =

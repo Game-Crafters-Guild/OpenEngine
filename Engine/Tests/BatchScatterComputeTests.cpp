@@ -632,7 +632,10 @@ class BatchScatterComputeTest : public ::testing::TestWithParam<ScatterVariant>
         auto statsVec = ReadBuffer<uint32_t>(stats, statsRowBytes / sizeof(uint32_t));
         r.stats       = {statsVec[0], statsVec[1], statsVec[2], statsVec[3]};
         if (UseStats())
-            std::memcpy(&r.levels, statsVec.data() + 4, sizeof(r.levels));
+        {
+            r.levels.sizeCulled = statsVec[4];
+            std::copy_n(statsVec.begin() + 5, r.levels.instancesPerLevel.size(), r.levels.instancesPerLevel.begin());
+        }
         r.lodFade     = ReadBuffer<LodFadeState>(m_LodFade, lodFadeCount);
         r.prevLod     = ReadBuffer<uint32_t>(m_PrevLod, prevLodCount);
         r.renderedPrevious =

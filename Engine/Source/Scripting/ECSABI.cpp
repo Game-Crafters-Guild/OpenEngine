@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -1380,8 +1381,7 @@ GE_API GE_Result GE_CDECL GE_ECSABI_SpawnPrefab(GE_Handle world, const uint8_t* 
             return GameEngine::ScriptingAbi::RefuseScriptWrite(
                 std::string(kFunction) + ": `at` is not a pose: a value of its position or its basis is NaN or "
                                          "infinite. Give it a position, a rotation and a scale within the float range");
-        GameEngine::Components::Transform transform;
-        std::memcpy(&transform, at, sizeof(transform));
+        auto transform = std::bit_cast<GameEngine::Components::Transform>(*at);
         transform.Padding = 0u;
         const GameEngine::ECS::EntityHandle root = GameEngine::Scene::SpawnPrefab(
             *w, GameEngine::ScriptingAbi::GuidFromAbiBytes(prefabGuid), transform, parentHandle);

@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -188,11 +189,10 @@ bool WriteFloatComponents(const nlohmann::json& value, const ECS::FieldInfo& fie
     TElement composite{};
     if (!ECS::ReadFieldElement(field, std::span<const std::byte>(bytes), element, composite))
         return false;
-    std::array<float, kComponents> components{};
-    std::memcpy(components.data(), &composite, sizeof(TElement));
+    auto components = std::bit_cast<std::array<float, kComponents>>(composite);
     for (std::size_t i = 0; i < value.size(); ++i)
         components[i] = value[i].get<float>();
-    std::memcpy(&composite, components.data(), sizeof(TElement));
+    composite = std::bit_cast<TElement>(components);
     return ECS::WriteFieldElement(field, bytes, element, composite);
 }
 

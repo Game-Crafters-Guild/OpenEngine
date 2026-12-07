@@ -402,8 +402,8 @@ struct CBTFrameParams
     // Cull views 1 to CullViewInfo[0] (CBTFrameSlot siblings). Each matrix takes a point relative to this
     // frame's render origin (RenderOriginSector), as ViewProjRel does. Each eye is the view's world eye, fp32,
     // for that view's horizon cull, which subtracts PlanetCenter. The kernels read no entry past CullViewInfo[0].
-    Mathematics::Matrix4x4 CullViewProjRel[kCBTMaxExtraCullViews]{};
-    Mathematics::Vector4 CullViewEye[kCBTMaxExtraCullViews]{};
+    Mathematics::Matrix4x4 CullViewProjRel[kCBTMaxExtraCullViews]; // no {}: GCC 16 crashes on CBTFrameParams{}
+    Mathematics::Vector4 CullViewEye[kCBTMaxExtraCullViews];         // no {}: GCC 16 crashes on CBTFrameParams{}
     uint32_t CullViewInfo[4] = {}; // x = extra cull views (0 to kCBTMaxExtraCullViews); yzw = 0
     // The planet's center in world meters (CBTFrameSlot siblings, set by SetPlanetCenter): PlanetCenter.xyz is the
     // center rounded to fp32, PlanetCenterResidual.xyz the rest, w = 0. The wide arm adds both in df64; the narrow
