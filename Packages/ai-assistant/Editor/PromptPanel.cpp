@@ -1086,7 +1086,7 @@ void PromptPanel::UpdateStatus()
         return;
     }
     const auto queued = std::count_if(messages.begin(), messages.end(),
-                                      [](const ConversationMessage& m) { return m.Status == MessageStatus::Queued; });
+                                      [](const ConversationMessage& message) { return message.Status == MessageStatus::Queued; });
     const ConversationMessage* running = nullptr;
     for (const ConversationMessage& message : messages)
         if (message.Status == MessageStatus::InProgress)
