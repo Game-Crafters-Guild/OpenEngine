@@ -10,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <system_error>
 
 namespace GameEngine
 {
@@ -43,6 +44,13 @@ namespace GameEngine::FileSystem
 /// Facts of the regular file at `path`, by one call (POSIX stat; on Windows, the file information of one
 /// attributes-only handle); nullopt when no regular file is there. SharedFileReader::Facts gives equal facts.
 std::optional<FileFacts> ReadFileFacts(const std::filesystem::path& path);
+
+#ifndef _WIN32
+/// Write time of the regular file at `path` as std::filesystem::last_write_time gives it, by one stat call that
+/// follows a link, with no allocation. nullopt without `error` when something other than a regular file is there;
+/// nullopt with `error` when stat fails.
+std::optional<std::filesystem::file_time_type> ReadRegularFileWriteTime(const char* path, std::error_code& error);
+#endif
 } // namespace GameEngine::FileSystem
 
 template <>

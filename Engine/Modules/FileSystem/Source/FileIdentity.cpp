@@ -5,6 +5,7 @@
 #include "SharedFileReadInternal.h"
 
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 
@@ -51,6 +52,20 @@ FileIdentity IdentityOf(const struct stat& status)
     identity.Index = static_cast<uint64>(status.st_ino);
     identity.Valid = true;
     return identity;
+}
+
+// The write time as std::filesystem::last_write_time gives it: its clock can have another epoch than the system clock.
+std::filesystem::file_time_type WriteTimeOf(const struct stat& status)
+{
+#ifdef __APPLE__
+    const timespec& written = status.st_mtimespec;
+#else
+    const timespec& written = status.st_mtim;
+#endif
+    const std::chrono::sys_time<std::chrono::nanoseconds> writtenAt{std::chrono::seconds(written.tv_sec) +
+                                                                    std::chrono::nanoseconds(written.tv_nsec)};
+    return std::chrono::time_point_cast<std::filesystem::file_time_type::duration>(
+        std::chrono::file_clock::from_sys(writtenAt));
 }
 #endif
 
@@ -121,19 +136,9 @@ std::optional<FileSystem::FileFacts> FileFactsOf(const struct stat& status)
 {
     if (!S_ISREG(status.st_mode))
         return std::nullopt;
-#ifdef __APPLE__
-    const timespec& written = status.st_mtimespec;
-#else
-    const timespec& written = status.st_mtim;
-#endif
-    // The ticks of std::filesystem::last_write_time: its clock can have another epoch than the system clock.
-    const std::chrono::sys_time<std::chrono::nanoseconds> writtenAt{std::chrono::seconds(written.tv_sec) +
-                                                                    std::chrono::nanoseconds(written.tv_nsec)};
-    const auto writeTime = std::chrono::time_point_cast<std::filesystem::file_time_type::duration>(
-        std::chrono::file_clock::from_sys(writtenAt));
     FileSystem::FileFacts facts;
     facts.Size = static_cast<int64_t>(status.st_size);
-    facts.WriteTime = static_cast<int64_t>(writeTime.time_since_epoch().count());
+    facts.WriteTime = static_cast<int64_t>(WriteTimeOf(status).time_since_epoch().count());
     facts.Id = IdentityOf(status).ToString();
     return facts;
 }
@@ -169,5 +174,22 @@ std::optional<FileFacts> ReadFileFacts(const std::filesystem::path& path)
     return FileFactsOf(status);
 #endif
 }
+
+#ifndef _WIN32
+std::optional<std::filesystem::file_time_type> ReadRegularFileWriteTime(const char* path, std::error_code& error)
+{
+    assert(!NoFileIoScope::IsOn() && "ReadRegularFileWriteTime reads a file's facts inside a NoFileIoScope mark");
+    error.clear();
+    struct stat status{};
+    if (::stat(path, &status) != 0)
+    {
+        error.assign(errno, std::generic_category());
+        return std::nullopt;
+    }
+    if (!S_ISREG(status.st_mode))
+        return std::nullopt;
+    return WriteTimeOf(status);
+}
+#endif
 
 } // namespace GameEngine::FileSystem

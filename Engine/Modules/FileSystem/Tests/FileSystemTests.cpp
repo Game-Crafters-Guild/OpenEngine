@@ -621,6 +621,34 @@ TEST(FileSystem, PublishFileReplacesALinkToAFileTheUserCannotWrite)
 #endif
 #endif
 
+#ifndef _WIN32
+// The write time of a file and of a link to it equals std::filesystem::last_write_time. A folder and a link to
+// nothing give no time: the folder without an error, the missing target with ENOENT.
+TEST(FileSystem, ReadRegularFileWriteTimeGivesTheLastWriteTimeOfAFileAndOfALinkToIt)
+{
+    const auto root = MakeTempDir();
+    const auto file = root / "terrain.png";
+    const auto link = root / "linked.png";
+    const auto dangling = root / "dangling.png";
+    { std::ofstream(file, std::ios::binary) << "png"; }
+    std::filesystem::create_symlink(file, link);
+    std::filesystem::create_symlink(root / "missing.png", dangling);
+    const std::filesystem::file_time_type expected = std::filesystem::last_write_time(file);
+
+    std::error_code error;
+    EXPECT_EQ(GameEngine::FileSystem::ReadRegularFileWriteTime(file.c_str(), error), expected);
+    EXPECT_FALSE(error);
+    EXPECT_EQ(GameEngine::FileSystem::ReadRegularFileWriteTime(link.c_str(), error), expected);
+    EXPECT_FALSE(error);
+    EXPECT_FALSE(GameEngine::FileSystem::ReadRegularFileWriteTime(root.c_str(), error).has_value());
+    EXPECT_FALSE(error);
+    EXPECT_FALSE(GameEngine::FileSystem::ReadRegularFileWriteTime(dangling.c_str(), error).has_value());
+    EXPECT_EQ(error, std::errc::no_such_file_or_directory);
+
+    std::filesystem::remove_all(root);
+}
+#endif
+
 TEST(FileSystem, RemovesOnlyTheTemporaryFilesOfWritersNoLongerRunning)
 {
     const auto dir = MakeTempDir();
