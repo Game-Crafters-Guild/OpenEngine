@@ -577,7 +577,9 @@ TEST_P(FragmentStoreCost, EachFormKeepsTheNearestLayerAndOnlyStoreRunsWritesTheM
         // With early tests a fragment runs only after it passes the depth test. Layer 0 is nearest and drawn first at
         // every pixel, so it is the only layer shaded and every mark holds its layer + 1, exactly 1.
         if (form == FragmentStoreForm::StoreNeverRunsEarlyTests)
+        {
             EXPECT_EQ(std::count_if(marks.begin(), marks.end(), [](uint32 mark) { return mark != 1u; }), 0) << name;
+        }
     }
 }
 

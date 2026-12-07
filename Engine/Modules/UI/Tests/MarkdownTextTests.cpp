@@ -1214,8 +1214,10 @@ TEST(MarkdownTextTests, TheWrappedRowsOfABlockMeet)
             for (const UI::UIPrimitive& a : fills)
                 for (const UI::UIPrimitive& b : fills)
                     if (a.Y < b.Y + b.H && b.Y < a.Y + a.H)
+                    {
                         EXPECT_TRUE(a.Y == b.Y && a.H == b.H) << "two fills of one row: y " << a.Y << " h " << a.H
                                                               << " and y " << b.Y << " h " << b.H << "; scale " << scale;
+                    }
             std::sort(fills.begin(), fills.end(),
                       [](const UI::UIPrimitive& a, const UI::UIPrimitive& b) { return a.Y < b.Y; });
             // Rows top to bottom: a fill that starts at or below a row's lowest bottom starts the next.
@@ -1294,13 +1296,17 @@ TEST(MarkdownTextTests, TheFillsOfAParagraphMeetAtEveryGridOffset)
                         if (upper.Y < lower.Y && upper.X < lower.X + lower.W && lower.X < upper.X + upper.W)
                             above = std::max(above, upper.Y + upper.H);
                     if (above > lower.Y - 3.0f)
+                    {
                         EXPECT_EQ(lower.Y, above) << "scale " << scale << ", offset " << step << "/64 device px";
+                    }
                 }
                 for (const UI::UIPrimitive& before : fills)
                     for (const UI::UIPrimitive& after : fills)
                         if (after.Y == before.Y && after.X > before.X && after.X < before.X + before.W + 3.0f)
+                        {
                             EXPECT_EQ(after.X, before.X + before.W)
                                 << "scale " << scale << ", offset " << step << "/64 device px";
+                        }
             }
         }
     }

@@ -363,7 +363,9 @@ TEST_F(FarPlacementResultsTest, TheBuildRanksAdmitTheCombinationThatRanksLastByI
     for (const auto& [root, result] : m_Results->All())
     {
         if (result.Identity == lastIdentity)
+        {
             EXPECT_TRUE(result.Admitted) << "the ranks admit the combination that the build places most";
+        }
         EXPECT_FALSE(result.RankProvisional);
         refused += result.Admitted ? 0u : 1u;
     }

@@ -71,10 +71,11 @@ AssetDecodeGate::Work DecodeWork(const AssetIOService::ReadRequest& request)
     return request.Metadata.Type == AssetType::Texture ? AssetDecodeGate::Work::Texture
                                                        : AssetDecodeGate::Work::Other;
 }
+} // namespace
 
 // The gate slot of a claimed request. Its destruction releases the slot, so a decode that runs, is cancelled
 // or is refused at submit gives it back exactly once. Never destroyed under Admission::Mutex: a release admits
-// the next requests under it.
+// the next requests under it. Not in the anonymous namespace: AssetIOService::AssetLoadChain holds one.
 struct SlotToken
 {
     std::shared_ptr<AssetDecodeGate> Gate;
@@ -91,6 +92,9 @@ struct SlotToken
             Gate->Release(Work);
     }
 };
+
+namespace
+{
 
 // Callback invocations are fenced: a throwing completion callback must not
 // escape into a chain step or the job system.

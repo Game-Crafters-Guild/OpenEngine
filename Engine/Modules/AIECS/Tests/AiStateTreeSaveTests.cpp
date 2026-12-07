@@ -462,7 +462,9 @@ TEST_P(AiStateTreeSaveCooldownChangeTests, ACooldownStateChangedAfterTheSaveEnds
     for (size_t cell = savedCells.size() - GetParam().ClearedCells; cell < savedCells.size(); ++cell)
     {
         if (savedCells[cell] != 0)
+        {
             EXPECT_NE(loadedCells[cell], savedCells[cell]) << "cell " << cell << " of the last two";
+        }
     }
     EXPECT_EQ(TestLog::CountLinesContaining(lines, "cooldown states changed"), 1u);
     EXPECT_EQ(TestLog::CountLinesContaining(lines, loadedAgent.ToString()), 1u);

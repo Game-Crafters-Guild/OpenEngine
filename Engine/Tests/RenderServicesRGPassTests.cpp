@@ -3940,8 +3940,10 @@ TEST(RenderServicesRGPassTests, AForwardCommandPassAndItsColorResolveTakeTheirKe
             EXPECT_EQ(longName.PassName, kLongName + tag) << "frame " << frameIndex;
             EXPECT_EQ(longName.ColorResolveName, kLongName + tag + ".ColorResolve") << "frame " << frameIndex;
             if (frameIndex == 1 && Memory::Testing::kEngineAllocationsCounted)
+            {
                 EXPECT_EQ(longName.Allocations, shortName.Allocations)
                     << "a warm declare builds the forward pass's names again";
+            }
         }
         f.Device->WaitForIdle();
     }

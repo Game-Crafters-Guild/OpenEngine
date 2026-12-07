@@ -476,8 +476,10 @@ void ExpectDropdownRingOnItsPlate(IsolatedUIFixture& fx)
     const GameEngine::UIElement* header = FindWithClass(*dropdown, "dropdown-header");
     ASSERT_NE(header, nullptr);
     if (const auto rootRing = FindRing(fx, "target"))
+    {
         EXPECT_FALSE(PaintsOverRing(fx, *dropdown, RectOf(*rootRing)))
             << "the header's plate paints over the ring on the dropdown's root";
+    }
     const auto ring = FindRingOf(fx, *header);
     ASSERT_TRUE(ring.has_value()) << "keyboard focus must draw a ring on the dropdown's header";
     const PhysicalRect ringRect = RectOf(*ring);

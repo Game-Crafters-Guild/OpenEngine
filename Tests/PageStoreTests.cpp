@@ -1693,7 +1693,9 @@ void ExpectThreeDistantRectsRefilterToTheFullBuild(const std::filesystem::path& 
     PageStoreWriter unencoded;
     ASSERT_EQ(writer.Create(dir / "patched.gepage", MakePageStoreLayout(layout.Header)), "");
     if (bc5)
+    {
         ASSERT_EQ(unencoded.Create(dir / "patched-samples.gepage", MakePageStoreLayout(samplesHeader)), "");
+    }
     JobSystem::WorkStealingThreadPool pool(4);
     std::optional<PageStorePatcher> patcher;
     if (bc5)
@@ -1715,7 +1717,9 @@ void ExpectThreeDistantRectsRefilterToTheFullBuild(const std::filesystem::path& 
     EXPECT_EQ(patcher->PagesWritten() - settled, changedCount);
     ASSERT_EQ(writer.Finish(), "");
     if (bc5)
+    {
         ASSERT_EQ(unencoded.Finish(), "");
+    }
 
     PageStoreReader actual;
     ASSERT_EQ(actual.Open(dir / "patched.gepage", kind), "");
@@ -1877,7 +1881,9 @@ TEST_F(PageStoreTest, APatchAbandonedAfterItOnlyAppendedPutsTheStoreBackByteForB
             for (uint32 pz = 0; pz < levels[level].PagesZ; ++pz)
                 for (uint32 px = 0; px < levels[level].PagesX; ++px)
                     if (const PageAddress page{0, level, px, pz}; !(page == absent))
+                    {
                         ASSERT_TRUE(patcher.WritePage(page, SurfacePage(expected, page)));
+                    }
         ASSERT_EQ(writer.Finish(), "");
     }
     const std::vector<uint8> before = FileBytes(file);
@@ -3802,7 +3808,9 @@ TEST(GeneratedHeightPageProviderTest, EveryCoarseLevelOfAHeightmapKeepsAtMostThe
             const float64 tentPeak = 1.0 / (std::max(1.0, spacing) * std::max(1.0, spacing));
             EXPECT_LE(kept, kPeakFactor * tentPeak * kSpikeMeters) << "spike at " << at;
             if (row.Blends)
+            {
                 EXPECT_GE(kept, tentPeak * kSpikeMeters) << "spike at " << at;
+            }
         }
     }
 }

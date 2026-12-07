@@ -145,7 +145,7 @@ public:
         auto* worldTransform = world.GetComponentForWrite<Components::WorldTransform>(m_Root);
         if (!transform || !worldTransform)
             return;
-        const glm::quat& turn =
+        const glm::quat turn =
             Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3{0.0f, 1.0f, 0.0f}, kTurn).GetGLM();
         transform->Rotate(turn.x, turn.y, turn.z, turn.w);
         worldTransform->Basis = transform->Basis;
@@ -607,10 +607,14 @@ TEST_F(NavigationAgentStepTest, AnAgentThatASimulationSystemMovesByItsTransformS
         RunFrame(144.0f);
         const auto* state = agent.Get<Components::NavigationAgentState>();
         if (clock.GetTick() > 40)
+        {
             EXPECT_GT(state->StepPosition.Z, 10.0) << "step " << clock.GetTick() << " put the walker back";
+        }
         if (clock.GetTick() > 41)
+        {
             EXPECT_GT(agent.Get<Components::WorldTransform>()->Position.Z, 10.0)
                 << "step " << clock.GetTick() << " drew the walker at its old place";
+        }
     }
 }
 

@@ -513,7 +513,9 @@ void CBTNearFieldMerge::RunSlopedNearFieldTail(const Vector3& forward, bool apex
 
     ASSERT_GT(nearField, 100u) << "no near-field population on the slope: the branch under test is idle";
     if (apexBehindPose)
+    {
         ASSERT_GT(apexBehind, 0u) << "no facet crosses the eye plane with its apex behind it";
+    }
     EXPECT_EQ(ValidationErrors(inst), 0u) << "the slope must stay conforming";
     EXPECT_EQ(t.MergeServedMax, 0) << "a still tail merges near-field pairs whose parent the target splits again";
     EXPECT_EQ(t.LiveMax - t.LiveMin, 0u) << "the live count moves across a still 40-frame tail";

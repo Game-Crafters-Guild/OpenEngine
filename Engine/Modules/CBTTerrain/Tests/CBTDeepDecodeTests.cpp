@@ -236,7 +236,9 @@ TEST(CBTDeepDecode, ThePlanetCenterPairHoldsTheExactCenter)
         EXPECT_LT(Dist3(high + low, center), 1.0e-8) << "the pair is off the center (" << center.X << ", " << center.Y
                                                       << ", " << center.Z << ")";
         if (high != center)
+        {
             EXPECT_NE(low.Length(), 0.0f) << "no residual where fp32 cannot hold the center";
+        }
     }
 }
 

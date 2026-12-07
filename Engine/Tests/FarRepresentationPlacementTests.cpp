@@ -365,10 +365,12 @@ TEST_F(FarPlacementTest, APlacementWithAPartStillPendingFormsNone)
     const ECS::EntityHandle second = Place();
     for (const FarPlacementParts& placement : Engine::Renderer::GatherFarPlacements(m_World, EveryModel).Placements)
         if (placement.Root == second)
+        {
             EXPECT_EQ(Engine::Renderer::FormFarCombination(m_World, placement, m_Services.GetMeshGPURegistry(), {}, m_Scratch)
                           .State,
                       FarPlacementState::PartsPending)
                 << "a model that is not loaded";
+        }
 }
 
 // A root that names a model that none of its parts draws: the model may never load, so the placement reads

@@ -34,7 +34,7 @@ void TurnAgent(const Components::WorldTransform* parentWorld, Mathematics::Radia
                Components::WorldTransform& worldTransform)
 {
     const Mathematics::Quaternion facing = Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3{0.0f, 1.0f, 0.0f}, yaw);
-    const glm::quat& turn = (parentWorld ? WorldRotation(*parentWorld).Conjugated() * facing : facing).GetGLM();
+    const glm::quat turn = (parentWorld ? WorldRotation(*parentWorld).Conjugated() * facing : facing).GetGLM();
     transform.Rotate(turn.x, turn.y, turn.z, turn.w);
     if (!parentWorld)
     {

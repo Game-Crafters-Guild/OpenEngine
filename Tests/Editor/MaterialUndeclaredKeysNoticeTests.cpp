@@ -351,13 +351,19 @@ TEST(MaterialUndeclaredKeysNoticeLayout, ALongListKeepsToThreeRowsAndMarksTheRes
         EXPECT_GE(namesShown, 1u) << testCase.Name << ": the line shows no name: " << text;
         // Past three rows only to show the one name, however long it is.
         if (namesShown > 1)
+        {
             EXPECT_LE(Rows(*line), Editor::UnusedValuesNotice::kMaxLines) << testCase.Name << ": " << text;
+        }
         EXPECT_TRUE(Contains(*notice, *line)) << testCase.Name << ": the line leaves its notice";
         if (testCase.MustCut)
+        {
             EXPECT_TRUE(text.ends_with(" more.")) << testCase.Name << ": " << text;
+        }
         if (text.ends_with(" more."))
+        {
             EXPECT_FALSE(WordsWithClass(*line, "unused-values-more").empty())
                 << testCase.Name << ": 'N more' does not show that it holds more";
+        }
     }
 }
 
@@ -450,9 +456,13 @@ TEST(MaterialUndeclaredKeysNoticeLayout, TheLineAndBothButtonsFitAtTheDefaultAnd
             << width << " px: too few names show: " << LineText(*line);
         // Buttons on rows of their own fill the plate, so no label runs over a border.
         if (copy->GetLayoutY() >= Bottom(*remove) - kLayoutTolerance)
+        {
             for (Button* button : {remove, copy})
+            {
                 EXPECT_NEAR(button->GetLayoutWidth(), line->GetLayoutWidth(), 1.0f)
                     << width << " px: " << button->GetText() << " is stacked but not at the plate's width";
+            }
+        }
         for (Button* button : {remove, copy})
         {
             Label* label = LabelOf(*button);

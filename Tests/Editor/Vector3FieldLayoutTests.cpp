@@ -152,7 +152,9 @@ void ExpectEveryBoxShowsItsText(InspectorLayoutFixture& fixture, Vector3Field& f
         EXPECT_LE(textWidth, ContentWidth(*box) + RestLead(*box) - Clearance(*box) + kMeasureEpsilonPx)
             << axis << " shows \"" << text << "\" (" << textWidth << " px) in " << ContentWidth(*box) << " px";
         if (wholeValues)
+        {
             EXPECT_FALSE(EndsInEllipsis(text)) << axis << " cuts its value: " << text;
+        }
     }
 }
 
@@ -522,7 +524,9 @@ TEST(Vector3FieldLayout, StackedTheBoxesShowTheirValuesAcrossTheRow)
         ExpectInspectorRowAt(width, /*wholeValues=*/false);
     }
     if (noCut > kNarrowestSearchedPx)
+    {
         EXPECT_FALSE(RowHoldsAt(noCut - 1, NoBoxShowsACut)) << "one pixel under the found width no box shows a cut";
+    }
 }
 
 // A whole value keeps the fit's clearance of 2 px inside the mask that the renderer snaps to whole pixels, at box

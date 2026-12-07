@@ -634,7 +634,9 @@ TEST(ForestBenchPoses, TheRetreatTakesEveryRowUnderItsSizeInsideTheFarClip)
         const float endPx = ReferenceSizePx(object, spheres[static_cast<std::size_t>(object.Kind)], to.Eye);
         EXPECT_LT(endPx, object.SizePx);
         if (object.SizePx == 1.5f)
+        {
             EXPECT_LT(endPx, 1.5f);
+        }
         EXPECT_LT((object.Position - to.Eye).Length(), kSceneViewFarClip);
     }
 }
@@ -661,7 +663,9 @@ TEST(ForestBenchPoses, EachCascadePoseLooksAtTheBuildingFromFartherAway)
         EXPECT_GT(Mathematics::Vector3::Dot(toAim * (1.0f / distance), view.Forward), kMinimumAimCosine);
         EXPECT_LT(std::max(std::abs(view.Eye.x), std::abs(view.Eye.z)), kBuildingSceneHalfExtent);
         if (!distances.empty())
+        {
             EXPECT_GT(distance, distances.back());
+        }
         distances.push_back(distance);
     }
 }

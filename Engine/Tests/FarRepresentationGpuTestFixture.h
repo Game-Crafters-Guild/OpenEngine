@@ -949,7 +949,7 @@ struct FarFrames
     uint32 NarrowedCascades = 0u;
     // After the last frame, when the run reads the cascades: each cascade's light view-projection and the depths of
     // every cascade layer, layer after layer.
-    Mathematics::Matrix4x4 CascadeLightVP[kMaxShadowCascades]{};
+    Mathematics::Matrix4x4 CascadeLightVP[kMaxShadowCascades];
     Vector<float> LastCascades;
     // For each kept frame: the cascades that the cascade cache evaluated and rendered, and a hash of the light
     // view-projections.

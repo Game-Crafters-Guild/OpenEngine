@@ -220,7 +220,9 @@ bool CreateBatchFromWorldPath(World& world, EntityHandle, AllocationDenial& deni
     denial.Arm();
     const CloneResult result = world.CreateBatchFromWorld(source, plan, remap);
     if (result != CloneResult::Created)
+    {
         EXPECT_EQ(result, CloneResult::NoMemory) << "a clone with no memory gave another cause";
+    }
     const bool created = result == CloneResult::Created;
     EXPECT_EQ(created, !remap.GetTargets().empty());
     return created;

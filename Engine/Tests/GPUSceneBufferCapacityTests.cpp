@@ -530,7 +530,9 @@ TEST_F(GPUSceneBufferCapacityTest, ARowFreedAfterAFramesRefusalKeepsTheEpisode)
     {
         m_Scene->AdvanceFrameSlot();
         if (frame > 0u)
+        {
             EXPECT_EQ(m_Scene->AddInstance(row), 1u) << "frame " << frame;
+        }
         EXPECT_EQ(m_Scene->AddInstance(row), GPUScene::kInvalidInstanceIndex);
         m_Scene->RemoveInstance(1u);
         m_Scene->FlushGPUBuffers();
@@ -597,7 +599,9 @@ TEST_F(GPUSceneBufferCapacityTest, RowLimitFitsTheDeviceBindingAndKeepsASmallerR
     EXPECT_LE(limit, uint64_t{GPUScene::kMaxInstanceRows});
     const size_t bindingBytes = m_Device->GetCapabilities().maxStorageBufferBindingSize;
     if (bindingBytes != 0)
+    {
         EXPECT_LE(limit * sizeof(GPUInstance), uint64_t{bindingBytes}) << "the instance table outgrows one binding";
+    }
     m_Scene->Shutdown();
 
     constexpr uint32_t kSmallLimit = 70u;

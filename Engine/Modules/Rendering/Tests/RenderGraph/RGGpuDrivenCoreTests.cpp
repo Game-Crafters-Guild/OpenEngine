@@ -1260,7 +1260,9 @@ TEST(RGGpuDriven, WarmCullingEndFrameWithACascadeGroupAsksForNoMemory)
                 << "frame " << frameIndex << ": slice " << next / kRangeFields << " overlaps the slice before it";
         }
         if (frameIndex >= 2)
+        {
             EXPECT_EQ(ranges, published[frameIndex % 2]) << "frame " << frameIndex << ": the ranges of its shape";
+        }
     }
     if (!GameEngine::Memory::Testing::kEngineAllocationsCounted)
         GTEST_SKIP() << GameEngine::Memory::Testing::kEngineAllocationsNotCounted;

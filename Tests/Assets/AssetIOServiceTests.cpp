@@ -556,7 +556,9 @@ TEST_F(AssetIOServiceTest, StopTakesBackEveryChainWithEveryWorkerHeld)
     {
         EXPECT_EQ(capture.FailureCount->load(), 1);
         if (capture.Failure.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
+        {
             EXPECT_NE(capture.Failure.get().find("AssetIOService stopped"), String::npos);
+        }
     }
 }
 

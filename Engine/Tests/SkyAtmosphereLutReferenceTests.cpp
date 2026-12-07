@@ -1635,7 +1635,9 @@ TEST_F(SkyAtmosphereLutReferenceTest, AFaceAtHeightTakesItsHeightsSkyOnItsUpSide
             previous = blended;
         }
         if (heightMeters < thickness)
+        {
             EXPECT_GT(own, 0.0f) << heightMeters << " m";
+        }
         EXPECT_LT(own, (heightMeters < thickness ? 0.9f : 1.0e-3f) * groundUp) << heightMeters << " m reads " << own;
     }
     const float lowMu = std::sin(static_cast<float>(15.0 * kPi / 180.0));

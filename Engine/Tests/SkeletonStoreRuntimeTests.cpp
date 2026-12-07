@@ -156,7 +156,9 @@ TEST_F(SkeletonStoreRuntimeTest, ReleaseRuntime_DefersPaletteFreeAndSlotReuse)
     // An in-flight reader holding stateA keeps its palette intact until reclaim.
     EXPECT_EQ(stateA->CompactSkinMatrices.size(), 4u * 16u);
     if (!stateA->CompactSkinMatrices.empty())
+    {
         EXPECT_FLOAT_EQ(stateA->CompactSkinMatrices[0], 42.0f);
+    }
 
     // Before reclaim, a new runtime does not reuse the retired slot.
     const uint32_t runtimeB = store.CreateRuntime(m_SkelId);

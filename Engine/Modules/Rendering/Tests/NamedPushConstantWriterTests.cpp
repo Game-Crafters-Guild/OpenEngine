@@ -213,7 +213,12 @@ TEST(NamedPushConstantWriter, MembersSetOutOfTheReflectedOrderAreEachFound)
     EXPECT_TRUE(w.Has("member4"));
     EXPECT_FALSE(w.Add("member8", 8.0f));
     for (int i = 7; i >= 0; --i)
-        if (i != 5) EXPECT_TRUE(w.Add("member" + std::to_string(i), static_cast<float>(i)));
+    {
+        if (i != 5)
+        {
+            EXPECT_TRUE(w.Add("member" + std::to_string(i), static_cast<float>(i)));
+        }
+    }
     EXPECT_EQ(w.GetOffsetAndSize("member7"), (std::pair<uint32_t, uint32_t>{ 28u, 4u }));
     for (uint32_t i = 0; i < 8; ++i)
         EXPECT_FLOAT_EQ(ReadF32(w.GetBuffer(), i * 4), i == 5 ? 50.0f : static_cast<float>(i));

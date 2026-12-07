@@ -576,8 +576,10 @@ TEST_F(FarRepresentationGpu, FarFormsBehindEachOtherCloseAsIndependentLayers)
             const double open = OpenShare(frames, window);
             RecordProperty(std::format("Layers{}{}", layers, mode), std::format("open {:.4f}", open));
             if (!taa)
+            {
                 EXPECT_EQ(MismatchedPixels(frames, window), 0u)
                     << "an open pixel holds depth, or a pixel with depth shows the background, " << layers << " layers";
+            }
             if (layers == 1u)
             {
                 single = open;
@@ -663,7 +665,9 @@ TEST_F(FarRepresentationGpu, DISABLED_TwoOverlappingFarLayersAreIndependentAtEac
         const double mean = std::accumulate(shares.begin(), shares.end(), 0.0) / static_cast<double>(shares.size());
         RecordProperty(label, std::format("spread {:.4f}, mean {:.4f}", spread, mean));
         if (!pair.SameGridBits)
+        {
             EXPECT_LE(spread, kTwoLayerSpreadBound) << label << ": the both-open share is uneven over the window";
+        }
         EXPECT_NEAR(mean, product, kTwoLayerMeanBound) << label << ": the both-open share is not the layers' product";
     }
 }
@@ -698,7 +702,9 @@ TEST_F(FarRepresentationGpu, RowsOfFarTreesAtEyeHeightCloseAsTheirMeshes)
                                        farShares.Trunk, meshShares.Trunk, farShares.TrunkPixels, farShares.Canopy,
                                        meshShares.Canopy, farShares.CanopyPixels, farShares.Mismatched));
             if (!taa)
+            {
                 EXPECT_EQ(farShares.Mismatched, 0u) << "a far pixel's depth and color disagree, " << rows << " rows";
+            }
             const double trunkMargin = std::max(rows == 1u ? kOneRowTrunkMargin : kStackTrunkMargin,
                                                 NoiseMargin(meshShares.Trunk, meshShares.TrunkPixels));
             const double canopyMargin = std::max(kCanopyMargin, NoiseMargin(meshShares.Canopy, meshShares.CanopyPixels));
@@ -718,8 +724,8 @@ TEST_F(FarRepresentationGpu, ABlockOfFarTreesFromAboveIsAsClosedAsItsMeshes)
     PrepareBenchForestTree(tree);
     if (HasFatalFailure())
         return;
-    constexpr int kBlockLow = -4;
-    constexpr int kBlockHigh = 5;
+    static constexpr int kBlockLow = -4;
+    static constexpr int kBlockHigh = 5;
     constexpr int kInnerLow = -2;
     constexpr int kInnerHigh = 3;
     const Vector<FarFrameRoot> roots =

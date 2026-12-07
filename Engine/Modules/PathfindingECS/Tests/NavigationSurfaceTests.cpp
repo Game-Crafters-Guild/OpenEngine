@@ -1507,7 +1507,9 @@ TEST_F(NavigationSurfaceTest, BakeLogsStartBeforeFinish)
     EXPECT_LT(meshStart, lines.size()) << "missing mesh bake start log";
     EXPECT_LT(meshFinish, lines.size()) << "missing mesh bake completion log";
     if (meshStart < lines.size() && meshFinish < lines.size())
+    {
         EXPECT_LT(meshStart, meshFinish);
+    }
 
     const std::string gridPrefix =
         "[PathfindingECS] Navigation surface on entity " + gridSurface.GetHandle().ToString() + ": ";
@@ -1516,5 +1518,7 @@ TEST_F(NavigationSurfaceTest, BakeLogsStartBeforeFinish)
     EXPECT_LT(gridStart, lines.size()) << "missing grid bake start log";
     EXPECT_LT(gridFinish, lines.size()) << "missing grid bake completion log";
     if (gridStart < lines.size() && gridFinish < lines.size())
+    {
         EXPECT_LT(gridStart, gridFinish);
+    }
 }

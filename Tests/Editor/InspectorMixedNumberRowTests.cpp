@@ -237,7 +237,9 @@ class InspectorNumberRowTest : public ::testing::TestWithParam<NumberRow>
     {
         ASSERT_NO_FATAL_FAILURE(Render(DifferingValues()));
         if (!GetParam().IsSlider)
+        {
             ASSERT_EQ(shownAtStart, kMixedDash) << "the row is not mixed";
+        }
     }
 
     // Focus as the user gives it: the field selects its whole text, so a typed character replaces it.
@@ -814,14 +816,18 @@ TEST_P(InspectorNumberRowLabelResetTest, DoubleClickOverMultipleEntitiesResetsEv
 {
     ASSERT_NO_FATAL_FAILURE(Render({EditedValues(), SecondEditedValues()}));
     if (!GetParam().IsSlider)
+    {
         ASSERT_EQ(m_Editor->GetValue(), kMixedDash) << "the row is not mixed";
+    }
 
     DoubleClickLabel(*m_Label);
 
     ExpectResetValueMatches(StoredRowValue(0), DefaultRowValue(), GetParam().Label, 0);
     ExpectResetValueMatches(StoredRowValue(1), DefaultRowValue(), GetParam().Label, 1);
     if (!GetParam().IsSlider)
+    {
         EXPECT_NE(m_Editor->GetValue(), kMixedDash);
+    }
     EXPECT_EQ(m_Undo.GetUndoCount(), 1u);
 
     m_Undo.Undo();

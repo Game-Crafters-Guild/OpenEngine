@@ -1665,12 +1665,16 @@ TEST_P(TerrainPageFeatureGpu, APublishAfterALatchKeepsTheNewUploadOfASlotTheLatc
         const std::vector<HeightPageUpload>& uploads = TerrainHeightPagesTestAccess::PublishedUploads(feature);
         EXPECT_EQ(uploads.size(), 1u) << "the upload went to the index of an upload that the latch took";
         if (!uploads.empty())
+        {
             EXPECT_EQ(uploads[0].Bytes.front(), 2u);
+        }
         const std::vector<SurfacePageUpload>& surfaceUploads =
             TerrainHeightPagesTestAccess::PublishedSurfaceUploads(feature);
         EXPECT_EQ(surfaceUploads.size(), 1u) << "the surface upload went to the index of an upload that the latch took";
         if (!surfaceUploads.empty())
+        {
             EXPECT_EQ(surfaceUploads[0].Bytes.front(), 2u);
+        }
     }
 }
 
