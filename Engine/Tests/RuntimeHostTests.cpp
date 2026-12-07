@@ -1123,7 +1123,6 @@ protected:
     fs::path m_Root;
     std::unique_ptr<HeadlessTestApplication> m_Application;
     std::unique_ptr<RuntimeHost> m_Host;
-    /// A member, not a local: TearDown calls OnDestroy on every registered user system.
     QuittingScript m_Script;
 };
 } // namespace
