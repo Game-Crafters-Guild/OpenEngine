@@ -57,6 +57,8 @@ public:
 
 private:
     void OnLayoutBound() override;
+    /// m_SetupWatch, made on first use: a host without the engine's job system can still build the panel.
+    AgentSetupWatch& SetupWatch();
 
     void SubmitPrompt();
     void StopTurns();

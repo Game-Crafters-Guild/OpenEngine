@@ -222,13 +222,19 @@ PromptPanel::PromptPanel()
     : AssetBoundDockPanel("AI Assistant", "ai-assistant", "Editor/UI/panels/PromptPanel.uxml",
                           "Editor/UI/panels/PromptPanel.css")
     , m_Controller(std::make_unique<AgentConversationController>(LookUpProvider))
-    , m_SetupWatch(std::make_unique<AgentSetupWatch>(EngineCore::GetInstance().GetJobSystem(),
-                                                     CliSessionProvider::SearchRoots::FromProcess()))
     , m_SetupNotice(std::make_unique<AgentSetupNotice>(
           [] { Editor::EditorSettingsRegistry::Get().ShowCategory(AiAssistantSettings::kCategoryId); },
-          [this] { m_SetupWatch->CheckNow(); }))
+          [this] { SetupWatch().CheckNow(); }))
 {
     AddClass("prompt-panel-root");
+}
+
+AgentSetupWatch& PromptPanel::SetupWatch()
+{
+    if (!m_SetupWatch)
+        m_SetupWatch = std::make_unique<AgentSetupWatch>(EngineCore::GetInstance().GetJobSystem(),
+                                                         CliSessionProvider::SearchRoots::FromProcess());
+    return *m_SetupWatch;
 }
 
 PromptPanel::~PromptPanel()
@@ -587,7 +593,7 @@ void PromptPanel::UpdateConversation()
 
     TakePrefill();
     // The watch's result can arrive before the layout binds; OnLayoutBound's UpdateStatus shows it then.
-    if (m_SetupWatch->Update(AiAssistantSettings::Provider()))
+    if (SetupWatch().Update(AiAssistantSettings::Provider()))
         UpdateStatus();
     m_Controller->Update();
     SyncModeControl();
@@ -605,7 +611,7 @@ void PromptPanel::FollowProvider(const std::string& providerId)
 {
     m_Controller->SetProvider(providerId);
     // The watch looks again for the new connection at once: the notice and the status line leave the old state.
-    if (m_SetupWatch->Update(providerId))
+    if (SetupWatch().Update(providerId))
         UpdateStatus();
     const ProviderCapabilities capabilities = CapabilitiesOf(providerId);
     m_ProviderActs = capabilities.CanActWithTools;
@@ -1040,7 +1046,7 @@ void PromptPanel::SyncRows()
 
 void PromptPanel::UpdateStatus()
 {
-    m_SetupNotice->Show(m_SetupWatch->GetState(), m_SetupWatch->Problem(), m_SetupWatch->LoginProblem());
+    m_SetupNotice->Show(SetupWatch().GetState(), SetupWatch().Problem(), SetupWatch().LoginProblem());
     const auto messages = m_Controller->GetConversation().Messages();
     // Only a local session runs a check before its first turn; a message API answers at once.
     const std::shared_ptr<CliSessionProvider> session =
@@ -1048,7 +1054,7 @@ void PromptPanel::UpdateStatus()
     const bool setupChecked = !session || session->SetupChecked();
     if (messages.empty())
     {
-        switch (m_SetupWatch->GetState())
+        switch (SetupWatch().GetState())
         {
         case AgentSetupWatch::State::Checking:
             SetStatus(kCheckingSetupStatus);
@@ -1080,7 +1086,7 @@ void PromptPanel::UpdateStatus()
         return;
     }
     const auto queued = std::count_if(messages.begin(), messages.end(),
-                                      [](const ConversationMessage& m) { return m.Status == MessageStatus::Queued; });
+                                      [](const ConversationMessage& message) { return message.Status == MessageStatus::Queued; });
     const ConversationMessage* running = nullptr;
     for (const ConversationMessage& message : messages)
         if (message.Status == MessageStatus::InProgress)

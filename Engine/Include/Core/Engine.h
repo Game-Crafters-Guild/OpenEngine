@@ -290,10 +290,18 @@ class EngineCore
      *
      * Precondition: the pool exists only between Initialize and Shutdown.
      * Callers that can run without an initialized engine (standalone test
-     * hosts) must check IsInitialized() before calling — dereferencing the
-     * returned reference from an uninitialized engine is undefined behavior.
+     * hosts) use FindJobSystem() instead — dereferencing the returned
+     * reference from an uninitialized engine is undefined behavior.
      */
     JobSystem::WorkStealingThreadPool& GetJobSystem() { return *m_JobSystem; }
+
+    /**
+     * @brief The job system while the engine is initialized, else null.
+     *
+     * For code that also runs without an initialized engine (standalone test
+     * hosts); it runs its work on the calling thread when this is null.
+     */
+    JobSystem::WorkStealingThreadPool* FindJobSystem() { return IsInitialized() ? m_JobSystem.get() : nullptr; }
 
     /**
      * @brief The "Engine startup" channel (cap 2) on the job system's blocking

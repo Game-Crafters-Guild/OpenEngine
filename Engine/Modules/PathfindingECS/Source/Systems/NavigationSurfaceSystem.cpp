@@ -640,8 +640,7 @@ void NavigationSurfaceSystem::Update(ECS::World& world, float32 /*deltaTime*/)
         std::swap(authoredCellsChanged, m_AsyncState->AuthoredCellsChanged);
     }
 
-    auto& engine = EngineCore::GetInstance();
-    JobSystem::WorkStealingThreadPool* pool = engine.IsInitialized() ? &engine.GetJobSystem() : nullptr;
+    JobSystem::WorkStealingThreadPool* pool = EngineCore::GetInstance().FindJobSystem();
 
     world.Query<ECS::Write<NavigationSurface>, ECS::Optional<Components::Transform>,
                 ECS::Optional<Components::WorldTransform>>()

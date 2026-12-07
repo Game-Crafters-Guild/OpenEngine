@@ -545,9 +545,7 @@ TerrainHeightFunctionInstances& TerrainService::GetHeightFunctionInstances()
 {
     if (!m_HeightFunctions)
     {
-        EngineCore& engine = EngineCore::GetInstance();
-        m_HeightFunctions =
-            std::make_unique<TerrainHeightFunctionInstances>(engine.IsInitialized() ? &engine.GetJobSystem() : nullptr);
+        m_HeightFunctions = std::make_unique<TerrainHeightFunctionInstances>(EngineCore::GetInstance().FindJobSystem());
     }
     return *m_HeightFunctions;
 }

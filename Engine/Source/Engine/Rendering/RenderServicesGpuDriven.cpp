@@ -208,7 +208,7 @@ void RenderServices::BuildWorldBatchKeys()
     if (m_Profile.IsCompat() && m_GpuScene)
     {
         m_CpuDrawStream.Build(m_WorldDrawBuilder, GetMeshGPURegistry(), *m_GpuScene, m_ViewRegistry,
-                              &GameEngine::EngineCore::GetInstance().GetJobSystem());
+                              GameEngine::EngineCore::GetInstance().FindJobSystem());
     }
 
     const uint64_t frameIdx = m_GpuScene ? static_cast<uint64_t>(m_GpuScene->GetFrameIndex()) : 0ull;
@@ -1266,7 +1266,7 @@ void RenderServices::BuildWorldBatchKeysForView(Rendering::ViewId viewId)
     {
         m_CpuDrawStream.BuildForView(viewId, m_WorldDrawBuilder, GetMeshGPURegistry(), *m_GpuScene,
                                      m_ViewRegistry,
-                                     &GameEngine::EngineCore::GetInstance().GetJobSystem());
+                                     GameEngine::EngineCore::GetInstance().FindJobSystem());
     }
 
     const uint64_t frameIdx = m_GpuScene ? static_cast<uint64_t>(m_GpuScene->GetFrameIndex()) : 0ull;
