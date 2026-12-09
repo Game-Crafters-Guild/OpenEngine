@@ -5,6 +5,7 @@
 #include "Types/StringUtils.h"
 
 #include <algorithm>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -913,8 +914,7 @@ void FileWatcher::ProcessWindowsFileChanges(uint8* buffer, uint32 bufferSize)
 #endif
 
 #ifdef PLATFORM_WINDOWS
-bool FileWatcher::ForEachWatchedFile(
-    FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit)
+bool FileWatcher::ForEachWatchedFile(FunctionRef<void(PathTextView, std::filesystem::file_time_type)> visit)
 {
     // A stop is checked at every entry: a walk of a large tree takes hundreds of
     // milliseconds, and StopWatching waits for the walk.
@@ -938,7 +938,7 @@ bool FileWatcher::ForEachWatchedFile(
                 m_DirectoriesOpened.fetch_add(1, std::memory_order_relaxed);
             }
             if (entry.is_regular_file() && ShouldWatchFile(entry.path()))
-                visit(entry.path(), entry.last_write_time());
+                visit(entry.path().native(), entry.last_write_time());
         }
         return true;
     }
@@ -948,20 +948,18 @@ bool FileWatcher::ForEachWatchedFile(
         if (m_ShouldStop.load(std::memory_order_relaxed))
             return false;
         if (entry.is_regular_file() && ShouldWatchFile(entry.path()))
-            visit(entry.path(), entry.last_write_time());
+            visit(entry.path().native(), entry.last_write_time());
     }
     return true;
 }
 #else
-bool FileWatcher::ForEachWatchedFile(
-    FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit)
+bool FileWatcher::ForEachWatchedFile(FunctionRef<void(PathTextView, std::filesystem::file_time_type)> visit)
 {
     return ForEachWatchedFileUnder({}, true, visit);
 }
 
-bool FileWatcher::ForEachWatchedFileUnder(
-    const std::filesystem::path& folder, bool wholeSubtree,
-    FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit)
+bool FileWatcher::ForEachWatchedFileUnder(const std::filesystem::path& folder, bool wholeSubtree,
+                                          FunctionRef<void(PathTextView, std::filesystem::file_time_type)> visit)
 {
     // A stop is checked at every entry: a walk of a large tree takes hundreds of
     // milliseconds, and StopWatching waits for the walk.
@@ -997,31 +995,23 @@ bool FileWatcher::ForEachWatchedFileUnder(
             continue;
         }
 
-        std::error_code error;
-        if (type == DirectoryTreeWalk::EntryType::Symlink)
-        {
-            // A link to a file is watched as that file. The walk does not follow a link to a directory.
-            const std::filesystem::file_status target = std::filesystem::status(walk.CurrentPath(), error);
-            if (error && target.type() != std::filesystem::file_type::not_found)
-                throw std::filesystem::filesystem_error("status", walk.CurrentPath(), error);
-            if (!std::filesystem::is_regular_file(target))
-                continue;
-        }
-        else if (type != DirectoryTreeWalk::EntryType::RegularFile)
-        {
+        if (type != DirectoryTreeWalk::EntryType::RegularFile && type != DirectoryTreeWalk::EntryType::Symlink)
             continue;
-        }
-
         if (!IsWatchedFileName(walk.CurrentName()) ||
             IsExcludedRelativePath(walk.CurrentRelativePath(), m_ExclusionScratch))
             continue;
-        const std::filesystem::file_time_type lastWrite = std::filesystem::last_write_time(walk.CurrentPath(), error);
+
+        // A link to a file is watched as that file. The walk does not follow a link to a directory.
+        std::error_code error;
+        const std::optional<std::filesystem::file_time_type> lastWrite =
+            FileSystem::ReadRegularFileWriteTime(walk.CurrentPathText().c_str(), error);
         // A file removed after its folder was listed is gone, as a file that was not listed.
         if (error == std::errc::no_such_file_or_directory)
             continue;
         if (error)
-            throw std::filesystem::filesystem_error("last_write_time", walk.CurrentPath(), error);
-        visit(walk.CurrentPath(), lastWrite);
+            throw std::filesystem::filesystem_error("stat", std::filesystem::path(walk.CurrentPathText()), error);
+        if (lastWrite)
+            visit(walk.CurrentPathText(), *lastWrite);
     }
     return true;
 }
@@ -1029,8 +1019,8 @@ bool FileWatcher::ForEachWatchedFileUnder(
 
 void FileWatcher::SnapshotWatchedFiles()
 {
-    ForEachWatchedFile([this](const std::filesystem::path& path, std::filesystem::file_time_type lastWrite) {
-        m_PolledFiles[path] = PolledFile{lastWrite, ReadFileIdentity(path), 0};
+    ForEachWatchedFile([this](PathTextView path, std::filesystem::file_time_type lastWrite) {
+        m_PolledFiles[PathText(path)] = PolledFile{lastWrite, ReadFileIdentity(std::filesystem::path(path)), 0};
     });
 }
 
@@ -1041,11 +1031,11 @@ void FileWatcher::NotifyReportedChange(const FileChangeEvent& event)
     // later rescan still reports it. A path with no entry of its own is, in the
     // common case, a directory: the platform reports a directory renamed or
     // deleted as one event, and the files under it move or go with it.
-    if (!event.OldPath.empty() && m_PolledFiles.erase(event.OldPath) == 0)
+    if (!event.OldPath.empty() && m_PolledFiles.erase(event.OldPath.native()) == 0)
         MoveSnapshotEntriesUnder(event.OldPath, event.Path);
     if (event.Type == FileChangeType::Deleted)
     {
-        if (m_PolledFiles.erase(event.Path) == 0)
+        if (m_PolledFiles.erase(event.Path.native()) == 0)
             EraseSnapshotEntriesUnder(event.Path);
     }
     else
@@ -1057,12 +1047,12 @@ void FileWatcher::NotifyReportedChange(const FileChangeEvent& event)
             // Gone again already. Subscribers are about to hear the path exists,
             // so it keeps an entry with no timestamp, and a rescan that finds it
             // missing reports the deletion.
-            m_PolledFiles[event.Path] = PolledFile{std::filesystem::file_time_type::min(), FileIdentity{}, 0};
+            m_PolledFiles[event.Path.native()] = PolledFile{std::filesystem::file_time_type::min(), FileIdentity{}, 0};
         }
         else if (std::filesystem::is_regular_file(status))
         {
             const auto lastWrite = std::filesystem::last_write_time(event.Path, ec);
-            m_PolledFiles[event.Path] =
+            m_PolledFiles[event.Path.native()] =
                 PolledFile{ec ? std::filesystem::file_time_type::min() : lastWrite, ReadFileIdentity(event.Path), 0};
         }
         // A directory gets no entry: a scan sees files only. So the files in a
@@ -1074,17 +1064,17 @@ void FileWatcher::NotifyReportedChange(const FileChangeEvent& event)
 void FileWatcher::MoveSnapshotEntriesUnder(const std::filesystem::path& oldDirectory,
                                            const std::filesystem::path& newDirectory)
 {
-    std::vector<std::pair<std::filesystem::path, PolledFile>> moved;
+    std::vector<std::pair<PathText, PolledFile>> moved;
     for (auto it = m_PolledFiles.begin(); it != m_PolledFiles.end();)
     {
-        const std::filesystem::path relative = RelativePathUnderRoot(it->first, oldDirectory);
+        const std::filesystem::path relative = RelativePathUnderRoot(std::filesystem::path(it->first), oldDirectory);
         if (relative.empty())
         {
             ++it;
             continue;
         }
         // Renaming a directory keeps its files' timestamps and identities.
-        moved.emplace_back(newDirectory / relative, it->second);
+        moved.emplace_back((newDirectory / relative).native(), it->second);
         it = m_PolledFiles.erase(it);
     }
     for (auto& [path, polled] : moved)
@@ -1094,7 +1084,7 @@ void FileWatcher::MoveSnapshotEntriesUnder(const std::filesystem::path& oldDirec
 void FileWatcher::EraseSnapshotEntriesUnder(const std::filesystem::path& directory)
 {
     erase_if(m_PolledFiles, [&directory](const auto& entry)
-             { return !RelativePathUnderRoot(entry.first, directory).empty(); });
+             { return !RelativePathUnderRoot(std::filesystem::path(entry.first), directory).empty(); });
 }
 
 void FileWatcher::RescanAfterLostEvents()
@@ -1389,7 +1379,7 @@ void FileWatcher::ScanFolders()
     m_ScanModified.clear();
     m_ScanAppeared.clear();
     m_ScanAppearedByIdentity.clear();
-    const auto record = [this](const std::filesystem::path& path, std::filesystem::file_time_type lastWrite)
+    const auto record = [this](PathTextView path, std::filesystem::file_time_type lastWrite)
     { RecordScannedFile(path, lastWrite); };
     for (const ScanFolder& folder : m_ScanFolders)
     {
@@ -1399,11 +1389,10 @@ void FileWatcher::ScanFolders()
     ReportScanChanges(true);
 }
 
-bool FileWatcher::IsInScanFolders(const std::filesystem::path& path) const
+bool FileWatcher::IsInScanFolders(PathTextView text) const
 {
     // The walk and m_WatchDirectory / Relative spell a folder the same way, so a text compare
     // is exact. It runs once per snapshot file per scan, so it allocates nothing.
-    const std::string_view text = path.native();
     for (const ScanFolder& folder : m_ScanFolders)
     {
         std::string_view base = folder.Absolute.native();
@@ -1477,31 +1466,31 @@ void FileWatcher::PollOnce()
     m_ScanModified.clear();
     m_ScanAppeared.clear();
     m_ScanAppearedByIdentity.clear();
-    const bool walked = ForEachWatchedFile(
-        [this](const std::filesystem::path& path, std::filesystem::file_time_type lastWrite)
-        { RecordScannedFile(path, lastWrite); });
+    const bool walked = ForEachWatchedFile([this](PathTextView path, std::filesystem::file_time_type lastWrite)
+                                           { RecordScannedFile(path, lastWrite); });
     if (!walked)
         return;
     ReportScanChanges(false);
 }
 
-void FileWatcher::RecordScannedFile(const std::filesystem::path& path, std::filesystem::file_time_type lastWrite)
+void FileWatcher::RecordScannedFile(PathTextView path, std::filesystem::file_time_type lastWrite)
 {
     const auto previous = m_PolledFiles.find(path);
     if (previous == m_PolledFiles.end())
     {
-        const PolledFile scanned{lastWrite, ReadFileIdentity(path), m_ScanNumber};
+        const PolledFile scanned{lastWrite, ReadFileIdentity(std::filesystem::path(path)), m_ScanNumber};
         // The first file with an identity wins: hard links share one.
         if (scanned.Identity.Valid)
             m_ScanAppearedByIdentity.emplace(scanned.Identity, m_ScanAppeared.size());
-        m_ScanAppeared.push_back(AppearedFile{path, scanned, false});
+        m_ScanAppeared.push_back(AppearedFile{PathText(path), scanned, false});
         return;
     }
 
     previous->second.LastScan = m_ScanNumber;
     if (previous->second.LastWrite == lastWrite)
         return;
-    m_ScanModified.push_back(ModifiedFile{&*previous, PolledFile{lastWrite, ReadFileIdentity(path), m_ScanNumber}});
+    m_ScanModified.push_back(
+        ModifiedFile{&*previous, PolledFile{lastWrite, ReadFileIdentity(std::filesystem::path(path)), m_ScanNumber}});
 }
 
 void FileWatcher::ReportScanChanges(bool inScanFoldersOnly)

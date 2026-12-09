@@ -2,10 +2,12 @@
 
 #include "FileSystem/FileIdentity.h"
 #include "Types/FunctionRef.h"
+#include "Types/StringHash.h"
 #include "Types/Types.h"
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -129,6 +131,10 @@ class FileWatcher
     }
 
   private:
+    /// A path's native text, the key of the snapshot: a scan finds an entry with no std::filesystem::path.
+    using PathText = std::filesystem::path::string_type;
+    using PathTextView = std::basic_string_view<std::filesystem::path::value_type>;
+
     /**
      * @brief Platform-specific watching implementation
      */
@@ -223,8 +229,7 @@ class FileWatcher
      *        the extension and excluded-directory filters, with its last write time.
      * @return false when the watcher was asked to stop before the walk finished.
      */
-    bool ForEachWatchedFile(
-        FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit);
+    bool ForEachWatchedFile(FunctionRef<void(PathTextView, std::filesystem::file_time_type)> visit);
 
     /**
      * @brief One polling scan: diffs the tree against the previous scan and
@@ -236,7 +241,7 @@ class FileWatcher
      * @brief Compare one file that the scan found with the snapshot. Record a change
      *        for ReportScanChanges and change no snapshot entry.
      */
-    void RecordScannedFile(const std::filesystem::path& path, std::filesystem::file_time_type lastWrite);
+    void RecordScannedFile(PathTextView path, std::filesystem::file_time_type lastWrite);
 
     /**
      * @brief Report the changes of a complete scan and apply them to the snapshot.
@@ -339,15 +344,14 @@ class FileWatcher
     /**
      * @brief Whether a snapshot path is in a folder that the current scan reads.
      */
-    bool IsInScanFolders(const std::filesystem::path& path) const;
+    bool IsInScanFolders(PathTextView path) const;
 
     /**
      * @brief Visit each watched file in one folder under the root (the root when empty),
      * and in its subfolders when wholeSubtree. A folder that does not exist has no files.
      */
-    bool ForEachWatchedFileUnder(
-        const std::filesystem::path& folder, bool wholeSubtree,
-        FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit);
+    bool ForEachWatchedFileUnder(const std::filesystem::path& folder, bool wholeSubtree,
+                                 FunctionRef<void(PathTextView, std::filesystem::file_time_type)> visit);
 #endif
 
     /**
@@ -447,7 +451,7 @@ class FileWatcher
         // The number of the last scan that found the file.
         uint64 LastScan;
     };
-    using PolledFileMap = FastHashMap<std::filesystem::path, PolledFile>;
+    using PolledFileMap = FastHashMap<PathText, PolledFile, StringHash, std::equal_to<>>;
     PolledFileMap m_PolledFiles;
 
     // The state of one scan, kept from scan to scan so that a scan of a tree
@@ -460,7 +464,7 @@ class FileWatcher
     };
     struct AppearedFile
     {
-        std::filesystem::path Path;
+        PathText Path;
         PolledFile Scanned;
         bool IsRenameTarget;
     };
