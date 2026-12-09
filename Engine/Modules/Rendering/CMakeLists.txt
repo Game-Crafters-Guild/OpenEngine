@@ -2848,6 +2848,7 @@ if(GTest_FOUND)
             Tests/ShaderPackageContainerTests.cpp
             Tests/ShaderSourceCacheTests.cpp
             Tests/SpirvInstructionsTests.cpp
+            Tests/UISdfNonUniformAccessTests.cpp
             Tests/ShaderComposeErrorSurfacingTests.cpp
             Tests/ShaderComposerPackageRootsTests.cpp
             Tests/ShaderComposerKeywordDiagnosticsTests.cpp

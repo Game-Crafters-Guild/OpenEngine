@@ -36,6 +36,15 @@ const int kLogBandTextureWidth = 12;
 // truncate correct data, only bound corrupt data.
 const int kMaxCurvesPerBand = 1 << kLogBandTextureWidth;
 
+// Marks a glyph texture access non-uniform: glslang drops the caller's nonuniformEXT
+// at a parameter, and then RADV reads one lane's descriptor for the whole wave.
+// The compat profile binds a fixed texture per slot and needs no mark.
+#if defined(GE_COMPAT_PROFILE)
+#define GE_SLUG_NONUNIFORM(resource) (resource)
+#else
+#define GE_SLUG_NONUNIFORM(resource) nonuniformEXT(resource)
+#endif
+
 // Antiderivative of the exact-area ramp clamp(t + 0.5, 0, 1).
 float slugRampIntegral(float t)
 {
@@ -177,7 +186,7 @@ float slugRender(texture2D curveData, utexture2D bandData,
     float xwgt = 0.0;
 
     // Fetch data for the horizontal band from the band texture.
-    uvec2 hbandData = texelFetch(usampler2D(bandData, bandSampler), ivec2(glyphLoc.x + bandIndex.y, glyphLoc.y), 0).xy;
+    uvec2 hbandData = texelFetch(GE_SLUG_NONUNIFORM(usampler2D(bandData, bandSampler)), ivec2(glyphLoc.x + bandIndex.y, glyphLoc.y), 0).xy;
     ivec2 hbandLoc = slugCalcBandLoc(glyphLoc, hbandData.y);
 
     // Loop over all curves in the horizontal band. The count is fetched data,
@@ -188,12 +197,12 @@ float slugRender(texture2D curveData, utexture2D bandData,
     for (curveIndex = 0; curveIndex < hbandCurveCount; curveIndex++)
     {
         // Fetch the location of the current curve.
-        ivec2 curveLoc = ivec2(texelFetch(usampler2D(bandData, bandSampler), ivec2(hbandLoc.x + curveIndex, hbandLoc.y), 0).xy);
+        ivec2 curveLoc = ivec2(texelFetch(GE_SLUG_NONUNIFORM(usampler2D(bandData, bandSampler)), ivec2(hbandLoc.x + curveIndex, hbandLoc.y), 0).xy);
 
         // Fetch the three 2D control points. Subtract render coordinates to
         // make the curve relative to the sample position.
-        vec4 p12 = texelFetch(sampler2D(curveData, curveSampler), curveLoc, 0) - vec4(renderCoord, renderCoord);
-        vec2 p3 = texelFetch(sampler2D(curveData, curveSampler), ivec2(curveLoc.x + 1, curveLoc.y), 0).xy - renderCoord;
+        vec4 p12 = texelFetch(GE_SLUG_NONUNIFORM(sampler2D(curveData, curveSampler)), curveLoc, 0) - vec4(renderCoord, renderCoord);
+        vec2 p3 = texelFetch(GE_SLUG_NONUNIFORM(sampler2D(curveData, curveSampler)), ivec2(curveLoc.x + 1, curveLoc.y), 0).xy - renderCoord;
 
         // Early exit: if the largest x coordinate falls beyond the filter's
         // reach left of the current pixel, no more curves can influence the
@@ -224,16 +233,16 @@ float slugRender(texture2D curveData, utexture2D bandData,
 
     // Fetch data for the vertical band. This follows the horizontal bands,
     // so we offset by bandMax.y + 1.
-    uvec2 vbandData = texelFetch(usampler2D(bandData, bandSampler), ivec2(glyphLoc.x + bandMax.y + 1 + bandIndex.x, glyphLoc.y), 0).xy;
+    uvec2 vbandData = texelFetch(GE_SLUG_NONUNIFORM(usampler2D(bandData, bandSampler)), ivec2(glyphLoc.x + bandMax.y + 1 + bandIndex.x, glyphLoc.y), 0).xy;
     ivec2 vbandLoc = slugCalcBandLoc(glyphLoc, vbandData.y);
 
     // Loop over all curves in the vertical band, clamped as above.
     int vbandCurveCount = int(min(vbandData.x, uint(kMaxCurvesPerBand)));
     for (curveIndex = 0; curveIndex < vbandCurveCount; curveIndex++)
     {
-        ivec2 curveLoc = ivec2(texelFetch(usampler2D(bandData, bandSampler), ivec2(vbandLoc.x + curveIndex, vbandLoc.y), 0).xy);
-        vec4 p12 = texelFetch(sampler2D(curveData, curveSampler), curveLoc, 0) - vec4(renderCoord, renderCoord);
-        vec2 p3 = texelFetch(sampler2D(curveData, curveSampler), ivec2(curveLoc.x + 1, curveLoc.y), 0).xy - renderCoord;
+        ivec2 curveLoc = ivec2(texelFetch(GE_SLUG_NONUNIFORM(usampler2D(bandData, bandSampler)), ivec2(vbandLoc.x + curveIndex, vbandLoc.y), 0).xy);
+        vec4 p12 = texelFetch(GE_SLUG_NONUNIFORM(sampler2D(curveData, curveSampler)), curveLoc, 0) - vec4(renderCoord, renderCoord);
+        vec2 p3 = texelFetch(GE_SLUG_NONUNIFORM(sampler2D(curveData, curveSampler)), ivec2(curveLoc.x + 1, curveLoc.y), 0).xy - renderCoord;
 
         // Early exit: if the largest y coordinate falls beyond the filter's
         // reach below the current pixel, no more curves can influence the
@@ -343,16 +352,16 @@ float slugOutlineDistance(texture2D curveData, utexture2D bandData,
     float best = reachPx;
     for (int band = min(bandLow, bandHigh); band <= max(bandLow, bandHigh); band++)
     {
-        uvec2 hbandData = texelFetch(usampler2D(bandData, bandSampler), ivec2(glyphData.x + band, glyphData.y), 0).xy;
+        uvec2 hbandData = texelFetch(GE_SLUG_NONUNIFORM(usampler2D(bandData, bandSampler)), ivec2(glyphData.x + band, glyphData.y), 0).xy;
         ivec2 hbandLoc = slugCalcBandLoc(glyphData.xy, hbandData.y);
         // Fetched data, clamped before it becomes a trip count (kMaxCurvesPerBand).
         int curveCount = int(min(hbandData.x, uint(kMaxCurvesPerBand)));
         for (int curveIndex = 0; curveIndex < curveCount; curveIndex++)
         {
-            ivec2 curveLoc = ivec2(texelFetch(usampler2D(bandData, bandSampler), ivec2(hbandLoc.x + curveIndex, hbandLoc.y), 0).xy);
-            vec4 p12 = (texelFetch(sampler2D(curveData, curveSampler), curveLoc, 0) - vec4(renderCoord, renderCoord))
+            ivec2 curveLoc = ivec2(texelFetch(GE_SLUG_NONUNIFORM(usampler2D(bandData, bandSampler)), ivec2(hbandLoc.x + curveIndex, hbandLoc.y), 0).xy);
+            vec4 p12 = (texelFetch(GE_SLUG_NONUNIFORM(sampler2D(curveData, curveSampler)), curveLoc, 0) - vec4(renderCoord, renderCoord))
                        * pixelsPerEm.xyxy;
-            vec2 p3 = (texelFetch(sampler2D(curveData, curveSampler), ivec2(curveLoc.x + 1, curveLoc.y), 0).xy - renderCoord)
+            vec2 p3 = (texelFetch(GE_SLUG_NONUNIFORM(sampler2D(curveData, curveSampler)), ivec2(curveLoc.x + 1, curveLoc.y), 0).xy - renderCoord)
                       * pixelsPerEm;
 
             // Curves are sorted by descending max x: once one lies wholly
