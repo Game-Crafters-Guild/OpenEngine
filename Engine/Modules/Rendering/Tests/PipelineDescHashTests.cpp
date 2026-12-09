@@ -6,8 +6,13 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <new>
+#include <thread>
+#include <vector>
 
 using namespace GameEngine::Rendering;
 
@@ -755,4 +760,69 @@ TEST(PipelineCache_L1, DoesNotServeAnEntryLeftByADeadCache)
            "occupying its address. The new cache has never had anything "
            "inserted, so every lookup against it must miss. Whatever validates "
            "an L1 entry must not be a value a later cache can repeat.";
+}
+
+// =====================================================================
+// A pipeline desc built while other layouts are interned
+// =====================================================================
+
+namespace
+{
+constexpr uint32_t kRaceBindings = 8;
+// Each cache's layout storage grows seven times while it takes these, and each growth moves the first layout.
+constexpr uint32_t kRaceLayoutsPerCache = 64;
+constexpr uint32_t kRaceCaches = 20000;
+
+DescriptorSetLayoutDesc MakeRaceLayout(uint32_t firstBinding)
+{
+    DescriptorSetLayoutDesc layout;
+    for (uint32_t binding = 0; binding < kRaceBindings; ++binding)
+        layout.bindings.push_back(DescriptorBinding{firstBinding + binding, DescriptorType::StorageBuffer, 1, 0x20});
+    return layout;
+}
+
+// Fills the caches in order with distinct layouts. `current` names the cache that is filling; the count of
+// caches means that all are full.
+void FillCachesWithLayouts(std::vector<std::unique_ptr<PipelineCache>>& caches, std::atomic<uint32_t>& current)
+{
+    for (uint32_t cache = 0; cache < caches.size(); ++cache)
+    {
+        current.store(cache, std::memory_order_release);
+        for (uint32_t layout = 1; layout <= kRaceLayoutsPerCache; ++layout)
+            caches[cache]->InternDescriptorSetLayout(MakeRaceLayout(layout * kRaceBindings));
+    }
+    current.store(static_cast<uint32_t>(caches.size()), std::memory_order_release);
+}
+} // namespace
+
+// The backend builds a pipeline desc on a worker while other code interns layouts. Each layout in the desc is a
+// whole copy of the interned layout, whatever the layout storage does at the same time.
+TEST(PipelineCache_BuildDesc, ADescBuiltWhileLayoutsAreInternedHoldsWholeCopiesOfItsLayouts)
+{
+    std::vector<std::unique_ptr<PipelineCache>> caches;
+    caches.reserve(kRaceCaches);
+    ComputePipelineDesc compute;
+    for (uint32_t cache = 0; cache < kRaceCaches; ++cache)
+    {
+        caches.push_back(std::make_unique<PipelineCache>());
+        // The first layout has the same id in every cache.
+        compute.DescriptorSetLayouts = {caches.back()->InternDescriptorSetLayout(MakeRaceLayout(0))};
+    }
+    GraphicsPipelineDesc graphics = MakeMinimalGraphicsDesc();
+    graphics.DescriptorSetLayouts = compute.DescriptorSetLayouts;
+    const PipelineFormatKey formats = MakeFormatKey(43, 124, 1);
+
+    std::atomic<uint32_t> current{0};
+    std::thread filler(FillCachesWithLayouts, std::ref(caches), std::ref(current));
+    uint64_t torn = 0;
+    for (uint32_t cache = 0; cache < kRaceCaches; cache = current.load(std::memory_order_acquire))
+    {
+        const PipelineDesc computeDesc = PipelineCache::BuildPipelineDescForCompute(compute, *caches[cache]);
+        const PipelineDesc graphicsDesc = PipelineCache::BuildPipelineDescForGraphics(graphics, formats, *caches[cache]);
+        if (computeDesc.descriptorSetLayouts.at(0).bindings.size() != kRaceBindings ||
+            graphicsDesc.descriptorSetLayouts.at(0).bindings.size() != kRaceBindings)
+            ++torn;
+    }
+    filler.join();
+    EXPECT_EQ(torn, 0u) << "a desc held a layout that the layout storage moved while the desc copied it";
 }

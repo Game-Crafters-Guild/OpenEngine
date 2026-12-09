@@ -52,6 +52,19 @@ inline size_t L1IndexFor(uint64_t key) noexcept
 {
     return static_cast<size_t>(key * 0x9E3779B97F4A7C15ull >> (64 - kL1IndexBits));
 }
+
+// Copies each layout under the cache mutex: a worker builds the desc while other threads intern layouts, which
+// can move the layout storage. An unknown or freed id gives an empty layout.
+void CopyDescriptorSetLayouts(const std::vector<DescriptorSetLayoutId>& layoutIds, const PipelineCache& cache,
+                              std::vector<DescriptorSetLayoutDesc>& out)
+{
+    out.reserve(layoutIds.size());
+    for (const DescriptorSetLayoutId layoutId : layoutIds)
+    {
+        DescriptorSetLayoutDesc& layout = out.emplace_back();
+        cache.TryCopyDescriptorSetLayout(layoutId, layout);
+    }
+}
 } // anonymous namespace
 
 uint64_t PipelineCache::NextCacheEpoch() noexcept
@@ -638,14 +651,7 @@ PipelineDesc PipelineCache::BuildPipelineDescForGraphics(const GraphicsPipelineD
     if (gd.MeshShader)          out.meshShader          = *gd.MeshShader;
     if (gd.AmplificationShader) out.amplificationShader = *gd.AmplificationShader;
 
-    out.descriptorSetLayouts.reserve(gd.DescriptorSetLayouts.size());
-    for (auto layoutId : gd.DescriptorSetLayouts)
-    {
-        if (const auto* dsl = cache.LookupDescriptorSetLayout(layoutId))
-            out.descriptorSetLayouts.push_back(*dsl);
-        else
-            out.descriptorSetLayouts.emplace_back();
-    }
+    CopyDescriptorSetLayouts(gd.DescriptorSetLayouts, cache, out.descriptorSetLayouts);
 
     out.rasterizationState = gd.Rasterization;
     out.depthStencilState  = gd.DepthStencil;
@@ -694,14 +700,7 @@ PipelineDesc PipelineCache::BuildPipelineDescForCompute(const ComputePipelineDes
 
     if (cd.ComputeShader) out.computeShader = *cd.ComputeShader;
 
-    out.descriptorSetLayouts.reserve(cd.DescriptorSetLayouts.size());
-    for (auto layoutId : cd.DescriptorSetLayouts)
-    {
-        if (const auto* dsl = cache.LookupDescriptorSetLayout(layoutId))
-            out.descriptorSetLayouts.push_back(*dsl);
-        else
-            out.descriptorSetLayouts.emplace_back();
-    }
+    CopyDescriptorSetLayouts(cd.DescriptorSetLayouts, cache, out.descriptorSetLayouts);
 
     out.pushConstantSize       = cd.PushConstants.Size;
     out.pushConstantStagesMask = cd.PushConstants.StageMask;
