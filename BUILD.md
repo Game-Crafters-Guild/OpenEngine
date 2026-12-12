@@ -62,16 +62,39 @@ build\ninja-x64-local\bin\DebugFast\Apps\Editor\Editor.exe
 
 ### macOS
 
-Xcode generator; the commands below build the Debug configuration (the presets build DebugFast when `--config` is omitted). On an Intel Mac use `macos-x64-local`. The `Editor` build also places a copy of `Player.app` inside the editor's bundle as its export template.
+Install the full [Xcode](https://developer.apple.com/xcode/) app and open it once to accept the license and finish installing components. The Xcode presets require the full app even if you already have the Command Line Tools. Check the active installation in Terminal.
+
+```bash
+xcode-select -p
+xcodebuild -version
+xcrun --sdk macosx --show-sdk-path
+```
+
+If the first command prints `/Library/Developer/CommandLineTools`, select Xcode and repeat the checks. Adjust the path if you installed Xcode elsewhere.
+
+```bash
+sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+```
+
+Install [Homebrew](https://brew.sh/) and follow its shell setup instructions so `brew` is on your `PATH`. Install any missing prerequisites in the terminal you will use for the build. Skip MoltenVK if your Vulkan SDK already provides it. To [build without scripting](#building-without-net), skip the .NET SDK and add `-DENABLE_SCRIPTING=OFF` to the configure command.
+
+```bash
+brew install cmake pkgconf
+brew install molten-vk
+brew install --cask dotnet-sdk@10
+```
+
+The commands below build the Editor and its Player export template on Apple Silicon. On Intel, replace `macos-arm64-local` with `macos-x64-local` throughout. Both Xcode presets default to DebugFast.
 
 ```bash
 git clone https://github.com/Game-Crafters-Guild/OpenEngine.git
 cd OpenEngine
 cmake --preset macos-arm64-local
-cmake --build --preset macos-arm64-local --config Debug --target Editor -j 8
-cmake --build --preset macos-arm64-local --target McpServer
-open build/macos-arm64-local/bin/Debug/Apps/Editor/Editor.app
+cmake --build --preset macos-arm64-local --config DebugFast --target Editor -j 8
+open build/macos-arm64-local/bin/DebugFast/Apps/Editor/Editor.app
 ```
+
+To build the optional MCP server, install Node.js and npm before configuring, then run `cmake --build --preset macos-arm64-local --target McpServer`.
 
 ### Linux
 
@@ -107,17 +130,20 @@ The engine hosts .NET 10: the managed assemblies target `net10.0` and run on the
 
 | Requirement | Notes | Where |
 |---|---|---|
-| **Xcode**, full install | The presets use ad-hoc signing; no developer account needed. | Mac App Store |
-| **CMake 3.25 or newer**, **Ninja** and **pkg-config** | vcpkg needs `pkg-config` to build ports such as `clipper2`. | `brew install cmake ninja pkg-config` |
+| **Xcode**, full install | The Xcode presets need a working `xcodebuild`. Ad-hoc signing requires no developer account. | Mac App Store |
+| **CMake 3.25 or newer** and **pkg-config** | vcpkg needs `pkg-config` on `PATH` for ports such as `clipper2`. Homebrew provides it through [pkgconf](https://formulae.brew.sh/formula/pkgconf). | `brew install cmake pkgconf` |
+| **Ninja** *(Ninja presets only)* | Required for `macos-arm64-ninja` and `macos-x64-ninja`. | `brew install ninja` |
 | **MoltenVK** | The Editor and Player builds copy `libMoltenVK.dylib` into their app bundles and fail without it. Homebrew's `molten-vk` is enough to build. The Vulkan SDK for macOS also includes MoltenVK and adds the validation layers; it is detected under `~/VulkanSDK/<version>`, or set `VULKAN_SDK` if it is elsewhere. | `brew install molten-vk`, or [vulkan.lunarg.com](https://vulkan.lunarg.com/) |
 | **.NET 10 SDK** | C# scripting host and managed assemblies; the arm64 build on Apple Silicon. Not needed with `-DENABLE_SCRIPTING=OFF` ([Building without .NET](#building-without-net)). | `brew install --cask dotnet-sdk@10` (the unversioned `dotnet-sdk` cask is the newest major version), or [dotnet.microsoft.com](https://dotnet.microsoft.com/download/dotnet/10.0) |
 | **Node.js 20 or newer** *(optional)* | Same use as on Windows. `GameEngineCli` needs the nodejs.org installer: Homebrew's `node` uses a shared libnode, which cannot build a single executable. With both installed, configure with `-DGE_NODE_EXECUTABLE=/usr/local/bin/node`. | [nodejs.org](https://nodejs.org/), or `brew install node` without `GameEngineCli` |
-| **Python 3.10 or newer** *(optional)* | Same use as on Windows, and the macOS editor's Steam Deck export. The `python3` that ships with Xcode is 3.9, which is too old. | `brew install python` |
+| **Python 3.10 or newer** *(optional)* | Same use as on Windows, and the macOS editor's Steam Deck export. Check the version with `python3 --version`. | `brew install python` |
 
-Homebrew installs into `/opt/homebrew` on Apple Silicon; add `eval "$(/opt/homebrew/bin/brew shellenv)"` to `~/.zprofile` so new shells find its tools. To check:
+On Apple Silicon, add `eval "$(/opt/homebrew/bin/brew shellenv)"` to `~/.zprofile` so new shells find Homebrew tools. Run the checks that apply to your build.
 
 ```bash
-xcode-select -p && cmake --version && ninja --version && pkg-config --version && dotnet --list-sdks
+xcodebuild -version && cmake --version && pkg-config --version
+dotnet --list-sdks    # expect 10.0.x when scripting is enabled
+ninja --version        # Ninja presets only
 node --version && python3 --version    # optional tools
 ```
 
@@ -164,7 +190,8 @@ On every platform (`cmake --list-presets` lists every configuration):
 
 ### macOS
 
-- To open a project directly: `build/macos-arm64-local/bin/Debug/Apps/Editor/Editor.app/Contents/MacOS/Editor --project ~/GameProjects/MyGame`.
+- The default vcpkg manifest installs `glslc` through `shaderc`. Check the configure output for `Found glslc`. The Editor target compiles and stages the shaders automatically.
+- To open a project directly, run `build/macos-arm64-local/bin/DebugFast/Apps/Editor/Editor.app/Contents/MacOS/Editor --project ~/GameProjects/MyGame`.
 - IDE: `open build/macos-arm64-local/*.xcodeproj`, select the **Editor** scheme, press **⌘R**.
 - The Ninja presets (`macos-arm64-ninja`, `macos-x64-ninja`) are faster for command-line iteration and emit `compile_commands.json`. If you delete the `.app` in a Ninja tree, configure again to regenerate its `Info.plist`.
 - Every macOS build targets macOS 15.0, whichever SDK compiles it: the Editor and the Player run on macOS 15 or later. The engine sets it in the root `CMakeLists.txt` (`CMAKE_OSX_DEPLOYMENT_TARGET`; an existing build tree picks it up on its next configure) and the vcpkg ports in `cmake/triplets/arm64-osx.cmake` and `x64-osx.cmake`. A call to an API newer than macOS 15 needs an `@available` (Objective-C) or `__builtin_available` (C++) check and a fallback.
@@ -372,4 +399,5 @@ Select a subset with `-DVCPKG_MANIFEST_FEATURES="physics;nav;ui-extras;tests"` (
 - **Editor misbehaves after a build**: a build overwrites the staged runtime in place; restart any editor that was running from that build directory.
 - **Example window opens then closes**: run it from `build/<preset>/bin/<Config>/Demos`; shaders resolve relative to the working directory.
 - **`Failed to create window surface! Error: -7`**: the Vulkan instance has no window-surface extension. On macOS, install the Vulkan SDK and configure again (set `VULKAN_SDK` if it is not under `~/VulkanSDK/<version>`). On Linux, install the windowing packages from *Prerequisites*; for a Wayland session see the note there.
+- **macOS `glslc: error: cannot open input file` after a pull or rebase.** If the named shader was removed or renamed, the generated Xcode project may still reference the old file. Close the Editor and Player, run `cmake --preset macos-arm64-local` from the repository root, then rebuild with `cmake --build --preset macos-arm64-local --config DebugFast --target Editor -j 8`. On Intel, use `macos-x64-local` in both commands. If CMake reports that packages were rebuilt at the same version with a different ABI, save anything you need from `build/<preset>`, delete only that preset's build directory, then repeat both commands.
 - **macOS: `[PipeTransport] Socket path too long` or `Timeout waiting for CompileServerHost`**: the C# compile server's socket path is too long for macOS. Before launching the editor: `export GE_PIPE_PATH=/tmp/gameengine-compile-server`.

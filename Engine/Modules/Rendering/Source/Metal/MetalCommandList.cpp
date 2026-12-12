@@ -1817,8 +1817,8 @@ void MetalCommandList::SetScissor(uint32_t x, uint32_t y, uint32_t width, uint32
     MTL::ScissorRect rect{};
     rect.x = std::min(x, m_RenderTargetWidth);
     rect.y = std::min(y, m_RenderTargetHeight);
-    rect.width = std::min<uint32_t>(width, m_RenderTargetWidth - rect.x);
-    rect.height = std::min<uint32_t>(height, m_RenderTargetHeight - rect.y);
+    rect.width = std::min<uint64_t>(width, m_RenderTargetWidth - rect.x);
+    rect.height = std::min<uint64_t>(height, m_RenderTargetHeight - rect.y);
     m_RenderEncoder->setScissorRect(rect);
 }
 
